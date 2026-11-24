@@ -1,10 +1,11 @@
 import {
   type AddProjectRemoteSource,
+  type ExistingFolderSelection,
   type NewProjectPublishTarget,
 } from "@t3tools/client-runtime/operations/projects";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
-import type { SourceControlProviderKind } from "@t3tools/contracts";
-import { FolderGit2Icon, LinkIcon } from "lucide-react";
+import type { EnvironmentId, SourceControlProviderKind } from "@t3tools/contracts";
+import { FolderGit2Icon, LinkIcon, XIcon } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { T, useGT } from "gt-react";
 
@@ -12,9 +13,127 @@ import { sourceControlIcon } from "~/sourceControlPresentation";
 import { ITEM_ICON_CLASS } from "./CommandPalette.logic";
 import { CommandPaletteTitleIcon } from "./CommandPaletteResults";
 import { Button } from "./ui/button";
+import { Checkbox } from "./ui/checkbox";
 import { Kbd, KbdGroup } from "./ui/kbd";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "./ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
+
+export function ProjectFolderCheckbox(props: {
+  readonly path: string;
+  readonly checked: boolean;
+  readonly disabled: boolean;
+  readonly onToggle: () => void;
+}) {
+  const gt = useGT();
+  const label = gt("Select {path}", { path: props.path });
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Checkbox
+            checked={props.checked}
+            disabled={props.disabled}
+            aria-label={label}
+            tabIndex={-1}
+            onPointerDown={(event) => event.stopPropagation()}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={(event) => event.stopPropagation()}
+            onCheckedChange={props.onToggle}
+          />
+        }
+      />
+      <TooltipPopup>
+        {gt("{action} ({shortcut})", { action: label, shortcut: "Shift Enter" })}
+      </TooltipPopup>
+    </Tooltip>
+  );
+}
+
+export function SelectedProjectFolders(props: {
+  readonly folders: ReadonlyArray<ExistingFolderSelection>;
+  readonly failures: ReadonlyMap<string, string>;
+  readonly environmentLabels: ReadonlyMap<EnvironmentId, string>;
+  readonly browseEnvironmentId: EnvironmentId | null;
+  readonly environments: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly label: string;
+  }>;
+  readonly pending: boolean;
+  readonly onRemove: (folder: ExistingFolderSelection) => void;
+  readonly onEnvironmentChange: (environmentId: EnvironmentId) => void;
+}) {
+  const gt = useGT();
+  return (
+    <div className="shrink-0 border-b border-border/50 px-3 py-2">
+      <div className="flex min-w-0 items-center justify-between gap-2">
+        <span className="text-xs text-muted-foreground">
+          {gt("{count, plural, one {# folder selected} other {# folders selected}}", {
+            count: props.folders.length,
+          })}
+        </span>
+        {props.environments.length > 1 ? (
+          <Select
+            value={props.browseEnvironmentId}
+            disabled={props.pending}
+            onValueChange={(value) => {
+              if (value !== null) props.onEnvironmentChange(value);
+            }}
+          >
+            <SelectTrigger
+              size="xs"
+              className="w-auto max-w-52"
+              aria-label={gt("Browse environment")}
+            >
+              <SelectValue>
+                {
+                  props.environments.find(
+                    (environment) => environment.environmentId === props.browseEnvironmentId,
+                  )?.label
+                }
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup>
+              {props.environments.map((environment) => (
+                <SelectItem key={environment.environmentId} value={environment.environmentId}>
+                  {environment.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        ) : null}
+      </div>
+      <ul className="max-h-28 overflow-auto">
+        {props.folders.map((folder) => {
+          const error = props.failures.get(folder.projectId);
+          return (
+            <li key={folder.projectId} className="flex min-w-0 items-center justify-between gap-2">
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-xs">
+                  {props.environmentLabels.get(folder.environmentId) ?? folder.environmentId} ·{" "}
+                  {folder.workspaceRoot}
+                </span>
+                {error ? (
+                  <span role="alert" className="block text-xs text-destructive">
+                    {error}
+                  </span>
+                ) : null}
+              </span>
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                disabled={props.pending}
+                aria-label={gt("Remove {path}", { path: folder.workspaceRoot })}
+                onClick={() => props.onRemove(folder)}
+              >
+                <XIcon />
+              </Button>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
 
 export function remoteProjectSourceIcon(
   source: AddProjectRemoteSource,
@@ -126,7 +245,8 @@ export function NewProjectPublishHostPicker(props: {
 
 export function NewProjectSummary(props: {
   readonly name: string;
-  readonly pathPreview: string;
+  readonly pathPreview: string | null;
+  readonly autoWorkspaces: boolean;
   readonly projectsRoot: string | null;
   readonly environmentLabel: string | null;
 }) {
@@ -143,16 +263,18 @@ export function NewProjectSummary(props: {
             {props.name.length > 0 ? props.name : gt("New project")}
           </span>
           <span className="truncate text-muted-foreground/85 text-xs">
-            {props.name.length > 0
-              ? environment === null
-                ? gt("Creates {path}", { path: props.pathPreview })
-                : gt("Creates {path} on {environment}", { path: props.pathPreview, environment })
-              : environment === null
-                ? gt("Goes in {root}", { root: String(props.projectsRoot) })
-                : gt("Goes in {root} on {environment}", {
-                    root: String(props.projectsRoot),
-                    environment,
-                  })}
+            {props.autoWorkspaces
+              ? gt("Let the model choose workspaces")
+              : props.name.length > 0 && props.pathPreview !== null
+                ? environment === null
+                  ? gt("Creates {path}", { path: props.pathPreview })
+                  : gt("Creates {path} on {environment}", { path: props.pathPreview, environment })
+                : environment === null
+                  ? gt("Goes in {root}", { root: String(props.projectsRoot) })
+                  : gt("Goes in {root} on {environment}", {
+                      root: String(props.projectsRoot),
+                      environment,
+                    })}
           </span>
         </span>
       </div>

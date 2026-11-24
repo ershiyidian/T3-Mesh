@@ -33,13 +33,48 @@ import * as ProviderHostLive from "./ProviderHostLive.ts";
 import { ProviderInstanceRegistryMutator } from "./ProviderInstanceRegistryMutator.ts";
 
 const projectId = ProjectId.make("project-a");
-const instanceId = ProviderInstanceId.make("codex_work");
+const instanceId = ProviderInstanceId.make("codex");
+const geminiInstanceId = ProviderInstanceId.make("gemini-web");
 
 function settingsWith(overrides: Partial<ServerSettings>): ServerSettings {
   return { ...DEFAULT_SERVER_SETTINGS, ...overrides };
 }
 
 describe("deriveProviderInstanceConfigMap", () => {
+  it("registers managed Codex and Gemini Web without launching legacy local commands", () => {
+    const claude = ProviderInstanceId.make("claudeAgent");
+    const pi = ProviderInstanceId.make("pi");
+    const anotherAcpAgent = ProviderInstanceId.make("another-agent");
+    const settings = settingsWith({
+      providerInstances: {
+        [instanceId]: {
+          driver: ProviderDriverKind.make("codex"),
+          config: { setupMode: "existing" },
+        },
+        [geminiInstanceId]: {
+          driver: ProviderDriverKind.make("acpRegistry"),
+          config: {
+            source: "local",
+            commandPath: "obsolete-adapter",
+            commandArgs: ["old-argument"],
+          },
+        },
+        [claude]: { driver: ProviderDriverKind.make("claudeAgent") },
+        [pi]: { driver: ProviderDriverKind.make("pi") },
+        [anotherAcpAgent]: { driver: ProviderDriverKind.make("acpRegistry") },
+      },
+      projectSettingsOverrides: {
+        [projectId]: { providerInstances: { [pi]: { enabled: true } } },
+      },
+    });
+
+    const merged = deriveProviderInstanceConfigMap(settings);
+
+    expect(Object.keys(merged)).toEqual([instanceId, geminiInstanceId]);
+    expect(merged[instanceId]?.config).toEqual({ setupMode: "managed" });
+    expect(merged[geminiInstanceId]?.config).toEqual({ source: "local" });
+  });
+
   it("turns a machine-disabled instance on when a project enables it", () => {
     const settings = settingsWith({
       providerInstances: {
@@ -52,7 +87,10 @@ describe("deriveProviderInstanceConfigMap", () => {
 
     const merged = deriveProviderInstanceConfigMap(settings);
 
-    expect(merged[instanceId]).toEqual({ driver: ProviderDriverKind.make("codex"), enabled: true });
+    expect(merged[instanceId]).toMatchObject({
+      driver: ProviderDriverKind.make("codex"),
+      enabled: true,
+    });
   });
 
   it("clears a nested config.enabled:false flag when a project enables the instance", () => {
@@ -70,7 +108,7 @@ describe("deriveProviderInstanceConfigMap", () => {
 
     const merged = deriveProviderInstanceConfigMap(settings);
 
-    expect(merged[instanceId]).toEqual({
+    expect(merged[instanceId]).toMatchObject({
       driver: ProviderDriverKind.make("codex"),
       enabled: true,
       config: { enabled: true },
@@ -78,16 +116,17 @@ describe("deriveProviderInstanceConfigMap", () => {
   });
 
   it("does not revive an instance a project override references but settings no longer configure", () => {
+    const removedInstance = ProviderInstanceId.make("codex-work");
     const settings = settingsWith({
       providerInstances: {},
       projectSettingsOverrides: {
-        [projectId]: { providerInstances: { [instanceId]: { enabled: true } } },
+        [projectId]: { providerInstances: { [removedInstance]: { enabled: true } } },
       },
     });
 
     const merged = deriveProviderInstanceConfigMap(settings);
 
-    expect(merged[instanceId]).toBeUndefined();
+    expect(merged[removedInstance]).toBeUndefined();
   });
 
   it("ignores a project override that disables an instance, leaving the machine's config in charge", () => {
@@ -102,7 +141,7 @@ describe("deriveProviderInstanceConfigMap", () => {
 
     const merged = deriveProviderInstanceConfigMap(settings);
 
-    expect(merged[instanceId]).toBe(settings.providerInstances[instanceId]);
+    expect(merged[instanceId]).toMatchObject(settings.providerInstances[instanceId]!);
   });
 });
 

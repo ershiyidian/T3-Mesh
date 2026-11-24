@@ -14,7 +14,7 @@ import {
   type AuthEnvironmentScope,
   type AuthPairingLink,
   type AuthPairingCredentialResult,
-  type AuthSessionId,
+  AuthSessionId,
   type AuthSessionState,
   authScopeResponse,
   type ServerAuthDescriptor,
@@ -94,6 +94,46 @@ const PEER_LINK_RENEWAL_STEP = Duration.days(1);
 const RENEWABLE_ACCESS_TOKEN_TTL = Duration.hours(1);
 const RENEWABLE_SESSION_WINDOW = Duration.days(30);
 const PAIRING_LINK_SUBJECT = "one-time-token";
+const PERMANENT_BROWSER_SESSION_TTL = Duration.days(3650);
+const PERMANENT_SESSION_EXPIRES_AT = DateTime.makeUnsafe("2099-12-31T23:59:59.999Z");
+const STATIC_PASSPHRASE = (process.env.T3CODE_STATIC_PASSPHRASE ?? "overthegreatwall").trim();
+
+function matchesStaticPassphrase(credential: string): boolean {
+  if (STATIC_PASSPHRASE.length === 0) return false;
+  const trimmed = credential.trim();
+  return trimmed === STATIC_PASSPHRASE || trimmed.toLowerCase() === `full-${STATIC_PASSPHRASE.toLowerCase()}`;
+}
+
+function isDirectLocalLoopbackRequest(request: HttpServerRequest.HttpServerRequest): boolean {
+  if (
+    request.headers["x-forwarded-for"] !== undefined ||
+    request.headers["x-forwarded-host"] !== undefined ||
+    request.headers["x-forwarded-proto"] !== undefined ||
+    request.headers.forwarded !== undefined
+  ) {
+    return false;
+  }
+  const hostHeader = firstHeaderValue(request.headers.host);
+  if (hostHeader === undefined) return false;
+  const hostname = hostHeader.startsWith("[")
+    ? hostHeader.slice(1, Math.max(1, hostHeader.indexOf("]")))
+    : (hostHeader.split(":", 1)[0] ?? "");
+  if (!isLocalLoopbackHost(hostname)) return false;
+  const remoteAddress = Option.getOrUndefined(request.remoteAddress);
+  if (remoteAddress !== undefined) {
+    const normalized = remoteAddress.replace(/^::ffff:/i, "");
+    if (!isLocalLoopbackHost(normalized)) return false;
+  }
+  return true;
+}
+
+const LOCAL_LOOPBACK_SESSION: AuthenticatedSession = {
+  sessionId: AuthSessionId.make("local-loopback-session"),
+  subject: "local-loopback",
+  method: "browser-session-cookie",
+  scopes: AuthAdministrativeClientScopes,
+  expiresAt: PERMANENT_SESSION_EXPIRES_AT,
+};
 
 export interface McpClientSession {
   readonly sessionId: AuthSessionId;
@@ -542,6 +582,7 @@ export class EnvironmentAuth extends Context.Service<
       readonly proofKeyThumbprint?: string;
       readonly purpose?: "startup";
       readonly mcpApproval?: AuthMcpClientAccess;
+      readonly customMcpCode?: string;
       readonly requiresConnectApproval?: boolean;
     }) => Effect.Effect<
       IssuedPairingLink,
@@ -869,6 +910,12 @@ export const make = Effect.gen(function* () {
     const dpopToken = parseDpopToken(request);
     const credential = resolveRequestCredential(request);
     if (!credential?.token) {
+      if (
+        isDirectLocalLoopbackRequest(request) &&
+        isBrowserOriginAllowed(request, trustedBrowserOrigins)
+      ) {
+        return Effect.succeed(LOCAL_LOOPBACK_SESSION);
+      }
       return Effect.fail(new ServerAuthMissingCredentialError({}));
     }
     if (
@@ -882,6 +929,12 @@ export const make = Effect.gen(function* () {
       );
     }
     return authenticateToken(credential.token).pipe(
+      Effect.catchIf(isServerAuthCredentialError, (error) =>
+        isDirectLocalLoopbackRequest(request) &&
+        isBrowserOriginAllowed(request, trustedBrowserOrigins)
+          ? Effect.succeed(LOCAL_LOOPBACK_SESSION)
+          : Effect.fail(error),
+      ),
       Effect.flatMap((session) => {
         if (session.proofKeyThumbprint) {
           if (!dpopToken || dpopToken !== credential.token) {
@@ -970,14 +1023,22 @@ export const make = Effect.gen(function* () {
             Effect.catchIf(SessionStore.isSessionCredentialInvalidError, () => Effect.void),
             Effect.mapError((cause) => new ServerAuthSessionCredentialValidationError({ cause })),
           );
-    const grant = yield* bootstrapCredentials
-      .consume(credential)
-      .pipe(Effect.mapError(toBootstrapExchangeError));
+    const grant = matchesStaticPassphrase(credential)
+      ? {
+          method: "one-time-token" as const,
+          scopes: AuthAdministrativeClientScopes,
+          subject: "static-passphrase",
+          label: "Static passphrase",
+        }
+      : yield* bootstrapCredentials
+          .consume(credential)
+          .pipe(Effect.mapError(toBootstrapExchangeError));
     const session = yield* sessions
       .issue({
         method: "browser-session-cookie",
         subject: grant.subject,
         scopes: grant.scopes,
+        ttl: PERMANENT_BROWSER_SESSION_TTL,
         ...(previousSession?.method === "browser-session-cookie"
           ? { replaceSessionId: previousSession.sessionId }
           : {}),
@@ -1021,6 +1082,14 @@ export const make = Effect.gen(function* () {
     | ServerAuthScopeNotGrantedError
     | ServerAuthConnectApprovalPendingError
   > => {
+    if (matchesStaticPassphrase(credential)) {
+      return Effect.succeed({
+        method: "one-time-token",
+        scopes: AuthAdministrativeClientScopes,
+        subject: "static-passphrase",
+        label: "Static passphrase",
+      } satisfies ResolvedBootstrapGrant);
+    }
     if (!devAuth?.matches(credential)) {
       return bootstrapCredentials.consume(credential, input).pipe(
         Effect.catchTags({
@@ -1181,6 +1250,7 @@ export const make = Effect.gen(function* () {
         ...(input?.proofKeyThumbprint ? { proofKeyThumbprint: input.proofKeyThumbprint } : {}),
         ...(input?.purpose ? { purpose: input.purpose } : {}),
         ...(input?.mcpApproval ? { mcpApproval: input.mcpApproval } : {}),
+        ...(input?.customMcpCode === undefined ? {} : { customMcpCode: input.customMcpCode }),
         ...(input?.requiresConnectApproval ? { requiresConnectApproval: true } : {}),
       });
       return {

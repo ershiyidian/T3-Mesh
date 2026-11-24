@@ -1,10 +1,13 @@
+import * as NodeOS from "node:os";
 import { type RemoteOpenTarget } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import { readTailscaleSshEnabled, readTailscaleStatus } from "@t3tools/tailscale";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { makeStaleWhileRevalidate } from "./staleWhileRevalidate.ts";
@@ -23,6 +26,11 @@ export class RemoteOpenTargets extends Context.Service<
 export const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const net = yield* NetService.NetService;
+  const easyTierInterface = yield* Config.String("T3CODE_EASYTIER_INTERFACE").pipe(
+    Config.option,
+    Config.map((value) => Option.getOrUndefined(value)?.trim()),
+    Effect.orDie,
+  );
 
   const discoverTargets = Effect.gen(function* () {
     // Check both loopback families: sshd can be bound IPv6-only.
@@ -41,6 +49,19 @@ export const make = Effect.gen(function* () {
       tailscaleStatus?.running === false ? null : (tailscaleStatus?.magicDnsName ?? null);
 
     const targets: Array<RemoteOpenTarget> = [];
+    const meshAddress =
+      easyTierInterface === undefined
+        ? undefined
+        : NodeOS.networkInterfaces()[easyTierInterface]?.find(
+            (address) => address.family === "IPv4" && !address.internal,
+          )?.address;
+    if (meshAddress !== undefined && (yield* net.hasListenerOnHost(SSH_PORT, meshAddress))) {
+      targets.push({
+        kind: "easytier",
+        host: meshAddress,
+        ...(username === null ? {} : { username }),
+      });
+    }
 
     if (!sshdListening) {
       // sshd may listen only on the tailnet address (ListenAddress), and Tailscale SSH

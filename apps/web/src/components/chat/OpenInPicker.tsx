@@ -298,7 +298,9 @@ export const OpenInPicker = memo(function OpenInPicker({
   const primaryOption = options.find(({ value }) => value === preferredEditor) ?? null;
   const primaryLabel = isPanel
     ? primaryOption
-      ? gt("Open in {editor}", { editor: primaryOption.label })
+      ? remote.mode === "remote-links"
+        ? gt("Open in {editor} via SSH", { editor: primaryOption.label })
+        : gt("Open in {editor}", { editor: primaryOption.label })
       : gt("Open in editor")
     : gt("Open", { $context: "verb, opens the project in the preferred editor" });
 

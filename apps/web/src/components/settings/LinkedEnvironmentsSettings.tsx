@@ -62,10 +62,12 @@ export function LinkedEnvironmentsSettings({
   environmentId,
   environmentLabel,
   isSearchTarget,
+  embedded = false,
 }: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string | null;
   readonly isSearchTarget: boolean;
+  readonly embedded?: boolean;
 }) {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
@@ -90,26 +92,19 @@ export function LinkedEnvironmentsSettings({
   const search = searchableSetting("linked-environments");
   // A batch needs at least two other machines this app has saved.
   const otherMachines = useEnvironments().environments.length - 1;
-  return (
-    <SettingsSection
-      {...(isSearchTarget ? { id: search.id } : {})}
-      title={environmentLabel === null ? search.title : `${search.title} · ${environmentLabel}`}
-      headerAction={
-        canLink ? (
-          <div className="flex items-center gap-2">
-            {otherMachines > 1 ? (
-              <LinkSeveralEnvironmentsAction environmentId={environmentId} />
-            ) : null}
-            <LinkEnvironmentAction environmentId={environmentId} />
-          </div>
-        ) : null
-      }
-    >
+  const actions = canLink ? (
+    <div className="flex items-center gap-2">
+      {otherMachines > 1 ? <LinkSeveralEnvironmentsAction environmentId={environmentId} /> : null}
+      <LinkEnvironmentAction environmentId={environmentId} />
+    </div>
+  ) : null;
+  const rows = (
+    <>
       {links.error ? (
         <SettingsRow title={gt("Could not load linked environments")} description={links.error} />
       ) : !links.data ? (
         <SettingsRow title={gt("Loading linked environments…")} role="status" />
-      ) : links.data.links.length === 0 ? (
+      ) : links.data.links.length === 0 && !embedded ? (
         <SettingsRow
           title={gt("No linked environments")}
           description={gt(
@@ -125,6 +120,25 @@ export function LinkedEnvironmentsSettings({
           />
         ))
       )}
+    </>
+  );
+  if (embedded) {
+    return (
+      <div id={isSearchTarget ? search.id : undefined}>
+        {rows}
+        {actions ? (
+          <div className="flex justify-end border-t border-border px-4 py-2">{actions}</div>
+        ) : null}
+      </div>
+    );
+  }
+  return (
+    <SettingsSection
+      {...(isSearchTarget ? { id: search.id } : {})}
+      title={environmentLabel === null ? search.title : `${search.title} · ${environmentLabel}`}
+      headerAction={actions}
+    >
+      {rows}
     </SettingsSection>
   );
 }

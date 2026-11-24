@@ -446,6 +446,21 @@ export const ProjectReadFileInput = Schema.Struct({
 });
 export type ProjectReadFileInput = typeof ProjectReadFileInput.Type;
 
+export const WorkspaceDirectoryEntry = Schema.Struct({
+  fileName: Schema.String,
+  isDirectory: Schema.Boolean,
+  isFile: Schema.Boolean,
+});
+export type WorkspaceDirectoryEntry = typeof WorkspaceDirectoryEntry.Type;
+
+export const WorkspacePathMetadata = Schema.Struct({
+  isDirectory: Schema.Boolean,
+  isFile: Schema.Boolean,
+  createdAtMs: Schema.Int,
+  modifiedAtMs: Schema.Int,
+});
+export type WorkspacePathMetadata = typeof WorkspacePathMetadata.Type;
+
 export const ProjectReadFileResult = Schema.Struct({
   relativePath: Schema.NonEmptyString,
   contents: Schema.String,
@@ -532,6 +547,8 @@ export type ProjectEnsureScratchResult = typeof ProjectEnsureScratchResult.Type;
 
 export const ProjectCreateNewInput = Schema.Struct({
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
+  initializeGit: Schema.optionalKey(Schema.Boolean),
+  autoWorkspaces: Schema.optionalKey(Schema.Boolean),
 });
 export type ProjectCreateNewInput = typeof ProjectCreateNewInput.Type;
 

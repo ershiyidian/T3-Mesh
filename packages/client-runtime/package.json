@@ -199,6 +199,10 @@
       "types": "./src/state/auth.ts",
       "default": "./src/state/auth.ts"
     },
+    "./state/mesh-checkpoints": {
+      "types": "./src/state/meshCheckpoints.ts",
+      "default": "./src/state/meshCheckpoints.ts"
+    },
     "./state/assets": {
       "types": "./src/state/assets.ts",
       "default": "./src/state/assets.ts"

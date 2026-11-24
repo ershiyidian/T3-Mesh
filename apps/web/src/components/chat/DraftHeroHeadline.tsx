@@ -4,7 +4,7 @@ import { resolveEnvironmentMachineKind, type ScopedProjectRef } from "@t3tools/c
 import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { T, useGT, Var } from "gt-react";
-import { FolderPlusIcon } from "lucide-react";
+import { FolderPlusIcon, MessageSquareDashedIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
 import { useRef, useState } from "react";
 
@@ -50,6 +50,7 @@ import { DraftHeroProjectHeading } from "./DraftHeroProjectHeading";
 import { TriageDraftHero } from "./TriageDraftHero";
 
 const ADD_PROJECT_VALUE = "add-project";
+const AUTO_WORKSPACES_VALUE = "auto-workspaces";
 
 interface PickerItem {
   readonly value: string;
@@ -144,6 +145,9 @@ export function DraftHeroHeadline({
   // Pinning from a row keeps rows in place while the picker is open.
   const pickerItems: readonly PickerItem[] = useOrderWhileOpen(
     [
+      ...(scratchWorkspaceRoot === null
+        ? []
+        : [{ value: AUTO_WORKSPACES_VALUE, label: gt("Auto") }]),
       ...menuEntries.map(({ group }) => ({ value: group.projectKey, label: group.displayName })),
       { value: ADD_PROJECT_VALUE, label: gt("Add project") },
     ],
@@ -159,7 +163,10 @@ export function DraftHeroHeadline({
             item.value !== ADD_PROJECT_VALUE &&
             pickerFilter.contains(item, pickerSearch, (candidate) => candidate.label),
         );
-  const selectedPickerItem = pickerItems.find((item) => item.value === activeProjectKey) ?? null;
+  const selectedPickerItem =
+    pickerItems.find(
+      (item) => item.value === (isScratchDraft ? AUTO_WORKSPACES_VALUE : activeProjectKey),
+    ) ?? null;
 
   // The picker can change the draft's target while the no-project home is
   // still being opened; a stale continuation must not retarget it again. Picking
@@ -225,6 +232,10 @@ export function DraftHeroHeadline({
           openAddProject();
           return;
         }
+        if (item.value === AUTO_WORKSPACES_VALUE) {
+          void startScratch();
+          return;
+        }
         const entry = projectEntryByKey.get(item.value);
         if (!entry || item.value === activeProjectKey) {
           return;
@@ -243,9 +254,7 @@ export function DraftHeroHeadline({
           }
         >
           <DraftProjectName
-            value={
-              isScratchDraft ? gt("No project") : (activeProjectTitle ?? gt("Choose a project"))
-            }
+            value={isScratchDraft ? gt("Auto") : (activeProjectTitle ?? gt("Choose a project"))}
             singleLine
           />
         </TooltipTrigger>
@@ -280,6 +289,8 @@ export function DraftHeroHeadline({
               <ComboboxItem key={item.value} hideIndicator value={item}>
                 {item.value === ADD_PROJECT_VALUE ? (
                   <FolderPlusIcon className="size-4 shrink-0" />
+                ) : item.value === AUTO_WORKSPACES_VALUE ? (
+                  <MessageSquareDashedIcon className="size-4 shrink-0" />
                 ) : entry ? (
                   <ProjectFavicon project={entry.group} className="size-4 shrink-0" />
                 ) : null}
@@ -339,7 +350,7 @@ export function DraftHeroHeadline({
             />
           }
         >
-          <T>or start without a project</T>
+          <T>or let the model choose</T>
         </TooltipTrigger>
         {noProjectShortcut ? <TooltipPopup side="bottom">{noProjectShortcut}</TooltipPopup> : null}
       </Tooltip>

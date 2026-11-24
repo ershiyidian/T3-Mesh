@@ -73,6 +73,7 @@ import {
   type ResponseContextRecord,
   type ChatFileAttachment,
   isProviderNativeSubagentThread,
+  MESH_CODEX,
   type EnvironmentId,
   type MessageId,
   type ModelSelection,
@@ -259,6 +260,7 @@ import { collectInlineContextIds } from "../lib/composerContextReferences";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
 import { useKnownTerminalSessions, useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useEnvironmentQueryRefresh } from "../state/query";
+import { useCheckpointEnvironments } from "../state/meshCheckpoints";
 import { useEnvironmentScope } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
 import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
@@ -321,6 +323,7 @@ import {
 } from "./chat/PanelLayoutControls";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { ThreadDetailsPanel } from "./chat/ThreadDetailsPanel";
+import { ThreadWorkspacesControl } from "./chat/ThreadWorkspacesControl";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
   resolveEffectiveEnvMode,
@@ -1360,11 +1363,22 @@ export default function ChatView(props: ChatViewProps) {
         return environment ? [environment] : [];
       })
     : EMPTY_AUTO_UPDATE_ENVIRONMENTS;
+  const recoveryDestinations = useCheckpointEnvironments(
+    activeEnvironmentUnavailable &&
+      serverThread?.modelSelection.instanceId === MESH_CODEX.instanceId
+      ? environments.filter(
+          (environment) =>
+            environment.environmentId !== serverThread.environmentId &&
+            environment.connection.phase === "connected",
+        )
+      : EMPTY_AUTO_UPDATE_ENVIRONMENTS,
+  );
   const systemComposerBannerItems = useSystemComposerBanners({
     activeEnvironment,
     activeEnvironmentUnavailable,
     activeEnvironmentUnavailableState,
     activeThreadEnvironmentId: activeThread?.environmentId ?? null,
+    recoverableThread: recoveryDestinations.length > 0 ? activeThreadRef : null,
     serverConfig,
     hasMultipleRegisteredEnvironments: environments.length > 1,
     automaticEnvironment,
@@ -3902,7 +3916,18 @@ export default function ChatView(props: ChatViewProps) {
                                   }
                                   availableEnvironments={logicalProjectEnvironments}
                                   {...(isServerThread
-                                    ? {}
+                                    ? {
+                                        trailing: (
+                                          <ThreadWorkspacesControl
+                                            key={activeThread.id}
+                                            threadRef={{
+                                              environmentId: activeThread.environmentId,
+                                              threadId: activeThread.id,
+                                            }}
+                                            panel={false}
+                                          />
+                                        ),
+                                      }
                                     : {
                                         trailing: (
                                           <ComposerContextPermissions

@@ -202,6 +202,7 @@ export const buildRemoteOpenUrl = (input: {
   readonly username?: string;
   readonly absolutePath: string;
   readonly isFile?: boolean;
+  readonly position?: { readonly line: number; readonly column?: number };
 }): string | undefined => {
   const scheme = remoteSchemeForEditor(input.editor);
   if (scheme === undefined) {
@@ -247,10 +248,11 @@ export const buildRemoteOpenUrl = (input: {
       ).join("")
     : plainDestination;
   // VS Code opens a bare vscode-remote path as a folder; a trailing position makes it open the file.
-  return `${scheme}://vscode-remote/ssh-remote+${encodeURIComponent(destination)}${encodedPath}${input.isFile ? ":1:1" : ""}`;
+  const position = input.position ?? (input.isFile ? { line: 1 } : undefined);
+  return `${scheme}://vscode-remote/ssh-remote+${encodeURIComponent(destination)}${encodedPath}${position === undefined ? "" : `:${position.line}:${position.column ?? 1}`}`;
 };
 
-export const RemoteOpenTargetKind = Schema.Literals(["tailscale", "mdns"]);
+export const RemoteOpenTargetKind = Schema.Literals(["tailscale", "easytier", "mdns"]);
 export type RemoteOpenTargetKind = typeof RemoteOpenTargetKind.Type;
 
 export const RemoteOpenTarget = Schema.Struct({

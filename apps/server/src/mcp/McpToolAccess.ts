@@ -23,6 +23,7 @@ import {
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as MeshFederation from "./MeshFederation.ts";
 import {
   assertFullAccessNamingLink,
   assertNotLinked,
@@ -427,6 +428,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
 ) {
   // Optional so toolkits that never leave this environment build without it.
   const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
+  const federation = yield* Effect.serviceOption(MeshFederation.MeshFederation);
   const handlers: Record<string, unknown> = { ...checked };
   for (const [name, declaration] of Object.entries<Declaration<unknown>>(declarations)) {
     const tool = toolkit.tools[name];
@@ -451,17 +453,38 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
     const here = handlers[name] as (
       params: object,
     ) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>;
-    handlers[name] = ({ environmentId, ...params }: { readonly environmentId?: EnvironmentId }) =>
+    handlers[name] = ({
+      environmentId,
+      workspace,
+      ...rawParams
+    }: {
+      readonly environmentId?: EnvironmentId;
+      readonly workspace?: string;
+      readonly [key: string]: unknown;
+    }) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
-        const target = PeerForwarding.remoteTarget(scope, environmentId);
+        let resolvedEnvironmentId = environmentId;
+        let params: Record<string, unknown> = rawParams;
+        if (typeof workspace === "string" && workspace.trim().length > 0) {
+          if (Option.isNone(federation)) {
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: "Mesh federation service is unavailable on this environment.",
+            });
+          }
+          const resolved = yield* federation.value.resolveWorkspace(workspace);
+          resolvedEnvironmentId = resolved.environmentId;
+          params = { ...rawParams, projectId: resolved.projectId };
+        }
+        const target = PeerForwarding.remoteTarget(scope, resolvedEnvironmentId);
         if (target === undefined) return yield* here(params);
         if (scope.linkedEnvironments === false) return yield* PeerForwarding.linkedEnvironmentsOff;
         yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
         const result = yield* forwarding.value.call(scope, tool, target, {
           ...params,
-          environmentId,
+          environmentId: resolvedEnvironmentId,
         });
         return forwarded === undefined ? result : yield* forwarded(params, target, result);
       });

@@ -164,7 +164,11 @@ import { readLocalApi } from "../localApi";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
 import { cn } from "../lib/utils";
-import { resolveRemoteOpenState, useRemoteOpenResolution } from "../remoteOpen";
+import {
+  resolveRemoteOpenState,
+  useRemoteCapableEditors,
+  useRemoteOpenResolution,
+} from "../remoteOpen";
 import { rightPanelHostRef, useRightPanelStore } from "../rightPanelStore";
 import { useOpenIssueLink } from "../lib/openIssueLink";
 import { issueTrackerEnvironment } from "../state/issueTrackers";
@@ -602,6 +606,9 @@ function useChatMarkdownState({
   const canOperatePreview = useEnvironmentScope(environmentId, AuthPreviewOperateScope);
   const isClientHost = useAtomValue(clientHostEnvironmentAtom(environmentId));
   const remoteOpen = useRemoteOpenResolution(environmentId);
+  const remoteEditors = useRemoteCapableEditors();
+  const canOpenRemoteEditor =
+    remoteOpen.isResolved && remoteOpen.state.mode === "remote-links" && remoteEditors.length > 0;
   const canUseShellActions =
     canOperateHost &&
     canUseMarkdownFileShellActions(environmentId, remoteOpen.state.mode, remoteOpen.isResolved);
@@ -692,7 +699,9 @@ function useChatMarkdownState({
         ? issueTrackerEnvironment.connections({ environmentId, input: {} })
         : null,
     ).data ?? undefined;
-  const [preferredEditor] = usePreferredEditor(availableEditors);
+  const [preferredEditor] = usePreferredEditor(
+    remoteOpen.state.mode === "remote-links" ? remoteEditors : availableEditors,
+  );
   const preferredEditorMenuLabel = openInEditorMenuLabel(preferredEditor, messages);
   const openInPreferredEditor = useOpenInPreferredEditor(environmentId, availableEditors, cwd);
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, {
@@ -979,10 +988,11 @@ function useChatMarkdownState({
                   environmentId,
                   input: { cwd: (await resolveHostPath()).absolutePath, editor: "file-manager" },
                 })
-            : canUseShellActions
+            : canUseShellActions || canOpenRemoteEditor
               ? async () =>
                   openInPreferredEditor(
                     markdownFileEditorTarget(fileLinkMeta, await resolveHostPath()),
+                    true,
                   )
               : undefined
         }

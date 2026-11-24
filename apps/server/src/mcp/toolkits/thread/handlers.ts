@@ -14,6 +14,7 @@ import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
+  assertFullAccess,
   dispatchFailure,
   newCommandId,
   readCaller,
@@ -216,7 +217,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
   ),
   t3_thread_configure: McpToolAccess.either(
-    (input) => input.modelSelection === undefined,
+    (input) => input.modelSelection === undefined && input.additionalWorkspaces === undefined,
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
         const {
@@ -227,11 +228,30 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           modelSelection: thread.modelSelection,
           runtimeMode: thread.runtimeMode,
           interactionMode: thread.interactionMode,
+          additionalWorkspaces: thread.additionalWorkspaces ?? [],
         };
       }),
     ),
     writesThread((input) =>
       Effect.gen(function* () {
+        if (input.additionalWorkspaces !== undefined) {
+          if (input.modelSelection !== undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "Set modelSelection or additionalWorkspaces in one call.",
+            });
+          }
+          yield* assertFullAccess(
+            yield* readCaller(),
+            "Ask the user to save the proposed selection in the thread's Workspaces control. Only full access can change it directly.",
+          );
+          const additionalWorkspaces = input.additionalWorkspaces;
+          return yield* dispatch(input.threadId, (common) => ({
+            ...common,
+            type: "thread.metadata.update",
+            additionalWorkspaces,
+          }));
+        }
         const modelSelection = yield* required(input.modelSelection, "modelSelection");
         const {
           threads,

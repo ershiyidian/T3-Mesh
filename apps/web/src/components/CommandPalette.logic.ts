@@ -246,6 +246,7 @@ export interface CommandPaletteView {
   readonly addonIcon: ReactNode;
   readonly groups: ReadonlyArray<CommandPaletteGroup>;
   readonly initialQuery?: string;
+  readonly folderPicker?: true;
 }
 
 // Child search unmounts the palette; retain search data without its view closures.
@@ -738,6 +739,7 @@ export function buildBrowseGroups(
     directoryIcon: ReactNode;
     browseUp: () => void | Promise<void>;
     browseTo: (name: string) => void | Promise<void>;
+    renderSelection?: (entry: FilesystemBrowseEntry) => ReactNode;
   },
   resolve: MessageResolver = m,
 ): CommandPaletteGroup[] {
@@ -764,6 +766,7 @@ export function buildBrowseGroups(
       searchTerms: [input.browseQuery, entry.fullPath, entry.name],
       title: entry.name,
       icon: input.directoryIcon,
+      ...(input.renderSelection ? { titleTrailingContent: input.renderSelection(entry) } : {}),
       keepOpen: true,
       run: async () => {
         await input.browseTo(entry.name);

@@ -1130,6 +1130,12 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
           ? expandHomePath(codexSettings.homePath, yield* HostProcess.HomeDirectory)
           : undefined,
       );
+  const catalogWarning =
+    snapshot.models === undefined
+      ? "Codex did not return its model catalog in time."
+      : managedAuth?.type === "apiKey" && snapshot.models.length === 0
+        ? "Codex did not return any models for the configured API."
+        : undefined;
   // Sign-in guidance still applies when Codex itself says it needs an OpenAI login.
   const usageLimits =
     !snapshot.nativeUsage && !accountStatus.message
@@ -1175,14 +1181,14 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     probe: {
       installed: true,
       version: snapshot.version ?? null,
-      status: snapshot.models === undefined ? "warning" : accountStatus.status,
+      status: catalogWarning ? "warning" : accountStatus.status,
       auth: snapshot.endpoint
         ? { ...accountStatus.auth, endpoint: snapshot.endpoint }
         : accountStatus.auth,
       ...(accountStatus.message
         ? { message: accountStatus.message }
-        : snapshot.models === undefined
-          ? { message: "Codex did not return its model catalog in time." }
+        : catalogWarning
+          ? { message: catalogWarning }
           : {}),
       ...(managedAuth ? {} : { usageLimits }),
     },

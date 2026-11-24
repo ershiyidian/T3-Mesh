@@ -11,10 +11,12 @@ import {
   addProjectRemoteSourceLabel,
   addProjectRemoteSourcePathHint,
   addProjectRemoteSourceProvider,
+  addExistingProjectFolders,
   buildAddProjectRemoteSourceReadiness,
   buildProjectCreateCommand,
   canCreateProjectInEnvironment,
   findExistingAddProject,
+  findSelectedFolder,
   getAddProjectInitialQuery,
   getCloneDestinationBrowsePath,
   getCloneDestinationPath,
@@ -33,6 +35,7 @@ import {
   sortAddProjectProviderSources,
   type OfferedSourceControlProviders,
   type AddProjectRemoteSource,
+  type ExistingFolderSelection,
 } from "@t3tools/client-runtime/operations/projects";
 import {
   connectionStatusText,
@@ -81,7 +84,9 @@ import { cn } from "../../lib/cn";
 import { m } from "../../i18n/messages";
 import { useProjects, useServerConfigs, waitForProject } from "../../state/entities";
 import { filesystemEnvironment } from "../../state/filesystem";
-import { projectEnvironment } from "../../state/projects";
+import { environmentProjects, projectEnvironment } from "../../state/projects";
+import { appAtomRegistry } from "../../state/atom-registry";
+import { Menu } from "../../components/ui/Menu";
 import { useEnvironmentQuery } from "../../state/query";
 import { environmentSession, useEnvironmentScope, readEnvironmentScope } from "../../state/session";
 import { useEnvironmentPresentation } from "../../state/presentation";
@@ -118,6 +123,7 @@ interface EnvironmentOption {
   readonly machine: EnvironmentMachineKind;
   readonly baseDirectory: string | null;
   readonly newProjectsRoot: string | null;
+  readonly automaticProjectsRoot: string | null;
   readonly connectionState: EnvironmentConnectionPhase;
   readonly connectionError: string | null;
   readonly i18nConnectionError?: MarkedText;
@@ -463,6 +469,7 @@ function useEnvironmentOptions(
         machine: resolveEnvironmentMachineKind(config ?? null),
         baseDirectory: config?.settings.addProjectBaseDirectory ?? null,
         newProjectsRoot: config?.newProjectsRoot ?? null,
+        automaticProjectsRoot: config?.automaticProjectsRoot ?? null,
         connectionState: runtime?.connectionState ?? "available",
         connectionError: runtime?.connectionError ?? null,
         ...(runtime?.i18nConnectionError === undefined
@@ -666,7 +673,7 @@ export function AddProjectSourceScreen(props: { readonly environmentId?: string 
             {selectedEnvironment.newProjectsRoot !== null ? (
               <ListRow
                 title={gt("New project")}
-                subtitle={gt("Start a new Git repository from a name")}
+                subtitle={gt("Create an empty folder")}
                 disabled={!isConnected}
                 icon={
                   <SymbolView
@@ -1046,6 +1053,7 @@ function FolderBrowser(props: {
   }) => Promise<boolean>;
   readonly pinnedDirectoryName?: string;
   readonly cloning?: boolean;
+  readonly renderSelection?: (path: string) => ReactNode;
 }) {
   const messages = useMessages();
   const browsePath = getFilesystemBrowsePath(props.pathInput, props.environment.platform);
@@ -1143,7 +1151,7 @@ function FolderBrowser(props: {
               />
             }
             isFirst={index === 0 && !browsePath.canBrowseUp}
-            right={null}
+            right={props.renderSelection?.(entry.fullPath) ?? null}
             onPress={() => {
               void props.navigateToBrowsePath({
                 browseDirectoryPath: browsePath.directoryPath,
@@ -1157,11 +1165,15 @@ function FolderBrowser(props: {
   );
 }
 
-export function AddProjectNewScreen(props: { readonly environmentId?: string | string[] }) {
+export function AddProjectNewScreen(props: {
+  readonly environmentId?: string | string[];
+  readonly autoWorkspaces?: boolean;
+}) {
   const openNewTaskDraft = useOpenNewTaskDraft();
   const navigation = useNavigation();
   const environmentOptions = useEnvironmentOptions().filter(
-    (option) => option.newProjectsRoot !== null,
+    (option) =>
+      (props.autoWorkspaces ? option.automaticProjectsRoot : option.newProjectsRoot) !== null,
   );
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState(
     () => stringParam(props.environmentId) as EnvironmentId | null,
@@ -1190,15 +1202,18 @@ export function AddProjectNewScreen(props: { readonly environmentId?: string | s
   const [name, setName] = useState("");
   const [publishes, setPublishes] = useState(false);
   const [publishKind, setPublishKind] = useState<SourceControlProviderKind | null>(null);
-  const publishTarget = getNewProjectPublishTarget(publishTargets, publishKind);
+  const publishTarget = props.autoWorkspaces
+    ? null
+    : getNewProjectPublishTarget(publishTargets, publishKind);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const trimmedName = name.trim();
   const gt = useGT();
+  const projectsRoot = props.autoWorkspaces
+    ? environment?.automaticProjectsRoot
+    : environment?.newProjectsRoot;
   const pathPreview =
-    environment?.newProjectsRoot != null
-      ? getNewProjectPathPreview(environment.newProjectsRoot, trimmedName)
-      : null;
+    projectsRoot == null ? null : getNewProjectPathPreview(projectsRoot, trimmedName);
 
   const showMachines =
     environmentOptions.length > 1 || (environment === null && environmentOptions.length > 0);
@@ -1247,7 +1262,11 @@ export function AddProjectNewScreen(props: { readonly environmentId?: string | s
     setIsSubmitting(true);
     const result = await createNew({
       environmentId: environment.environmentId,
-      input: { name: trimmedName },
+      input: {
+        name: trimmedName,
+        initializeGit: publishes && publishTarget !== null,
+        ...(props.autoWorkspaces ? { autoWorkspaces: true } : {}),
+      },
     });
     if (AsyncResult.isFailure(result)) {
       submittingRef.current = false;
@@ -1333,19 +1352,21 @@ export function AddProjectNewScreen(props: { readonly environmentId?: string | s
           />
           {pathPreview !== null ? (
             <Text className="px-1 text-sm leading-snug text-foreground-muted" numberOfLines={2}>
-              {trimmedName.length > 0
-                ? showMachines
-                  ? gt("Creates {path} on {environment}", {
-                      path: pathPreview,
-                      environment: environment.label,
-                    })
-                  : gt("Creates {path}", { path: pathPreview })
-                : showMachines
-                  ? gt("Goes in {path} on {environment}", {
-                      path: environment.newProjectsRoot,
-                      environment: environment.label,
-                    })
-                  : gt("Goes in {path}", { path: environment.newProjectsRoot })}
+              {props.autoWorkspaces
+                ? gt("Let the model choose workspaces")
+                : trimmedName.length > 0
+                  ? showMachines
+                    ? gt("Creates {path} on {environment}", {
+                        path: pathPreview,
+                        environment: environment.label,
+                      })
+                    : gt("Creates {path}", { path: pathPreview })
+                  : showMachines
+                    ? gt("Goes in {path} on {environment}", {
+                        path: projectsRoot ?? "",
+                        environment: environment.label,
+                      })
+                    : gt("Goes in {path}", { path: projectsRoot ?? "" })}
             </Text>
           ) : null}
           {machineRows}
@@ -1449,21 +1470,77 @@ export function AddProjectNewScreen(props: { readonly environmentId?: string | s
 }
 
 export function AddProjectLocalFolderScreen(props: { readonly environmentId?: string | string[] }) {
-  const environment = useEnvironmentFromParam(props.environmentId);
+  const [selectedEnvironmentId, setSelectedEnvironmentId] = useState(
+    () => stringParam(props.environmentId) as EnvironmentId | null,
+  );
+  const environmentOptions = useEnvironmentOptions(selectedEnvironmentId);
+  const environment = resolveAddProjectEnvironment(environmentOptions, selectedEnvironmentId);
   const canCreateProject = useEnvironmentScope(
     environment?.environmentId ?? null,
     AuthOrchestrationOperateScope,
   );
   const navigation = useNavigation();
   const createProject = useCreateProject(environment);
+  const addFolderProject = useAtomCommand(projectEnvironment.create, { reportFailure: false });
+  const updateFolderProject = useAtomCommand(projectEnvironment.update, { reportFailure: false });
   const { isBrowseNavigating, navigateToBrowsePath, pathInput, setPathInput, resolveHomePath } =
     useBrowsePathInput(environment);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [selectedFolders, setSelectedFolders] = useState<ReadonlyArray<ExistingFolderSelection>>(
+    [],
+  );
+  const [folderFailures, setFolderFailures] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
+  const submittingFolders = useRef(false);
   const gt = useGT();
+  const canSubmitPath =
+    environment !== null && pathInput !== getAddProjectInitialQuery(environment.baseDirectory);
+
+  function toggleFolder(workspaceRoot: string) {
+    if (!environment || isSubmitting) return;
+    const existing = findSelectedFolder(selectedFolders, environment.environmentId, workspaceRoot);
+    setSelectedFolders(
+      existing
+        ? selectedFolders.filter((folder) => folder !== existing)
+        : [
+            ...selectedFolders,
+            {
+              environmentId: environment.environmentId,
+              workspaceRoot,
+              projectId: ProjectId.make(uuidv4()),
+              commandId: CommandId.make(uuidv4()),
+            },
+          ],
+    );
+  }
+
+  async function submitFolders() {
+    if (submittingFolders.current || selectedFolders.length === 0) return;
+    submittingFolders.current = true;
+    setIsSubmitting(true);
+    const failures = await addExistingProjectFolders(selectedFolders, {
+      projects: () => appAtomRegistry.get(environmentProjects.projectsAtom),
+      create: addFolderProject,
+      update: updateFolderProject,
+    });
+    submittingFolders.current = false;
+    setIsSubmitting(false);
+    setSelectedFolders(failures.map(({ folder }) => folder));
+    setFolderFailures(
+      new Map(failures.map(({ folder, error }) => [folder.projectId, errorMessage(error)])),
+    );
+    if (failures.length === 0 && navigation.canGoBack()) navigation.goBack();
+  }
 
   const submitPath = async () => {
     if (!environment || isBrowseNavigating || isSubmitting) return;
+    if (selectedFolders.length > 0) {
+      await submitFolders();
+      return;
+    }
+    if (!canSubmitPath) return;
     setError(null);
     const resolved = resolveAddProjectPath(
       {
@@ -1493,23 +1570,157 @@ export function AddProjectLocalFolderScreen(props: { readonly environmentId?: st
   return (
     <AddProjectShell title={gt("Local folder")}>
       {error ? <ErrorBanner message={error} /> : null}
+      {environmentOptions.length > 1 ? (
+        <Menu
+          title={gt("Browse environment")}
+          actions={environmentOptions.map((option) => ({
+            id: option.environmentId,
+            title: option.label,
+            state: option.environmentId === environment?.environmentId ? "on" : "off",
+          }))}
+          onPressAction={({ nativeEvent }) => {
+            const target = environmentOptions.find(
+              (option) => option.environmentId === nativeEvent.event,
+            );
+            if (target && !isSubmitting) setSelectedEnvironmentId(target.environmentId);
+          }}
+        >
+          <View className="flex-row items-center gap-2 px-2 py-2">
+            <Text className="text-sm text-primary-text">
+              {environment?.label ?? gt("Browse environment")}
+            </Text>
+            <SymbolView
+              name="chevron.down"
+              size={12}
+              tintColorClassName="accent-icon-muted"
+              type="monochrome"
+            />
+          </View>
+        </Menu>
+      ) : null}
+      {environment && environment.automaticProjectsRoot !== null && selectedFolders.length === 0 ? (
+        <ListSection>
+          <ListRow
+            isFirst
+            title={gt("Auto")}
+            subtitle={gt("Let the model choose workspaces")}
+            icon={
+              <SymbolView
+                name="folder"
+                size={Platform.OS === "android" ? 24 : 17}
+                tintColorClassName="accent-icon"
+                type="monochrome"
+              />
+            }
+            disabled={!canCreateProject || environment.connectionState !== "connected"}
+            onPress={() =>
+              navigation.dispatch(
+                StackActions.push("AddProjectNew", {
+                  environmentId: environment.environmentId,
+                  autoWorkspaces: true,
+                }),
+              )
+            }
+          />
+        </ListSection>
+      ) : null}
+      {selectedFolders.length > 0 ? (
+        <>
+          <SectionTitle>
+            {gt("{count, plural, one {# folder selected} other {# folders selected}}", {
+              count: selectedFolders.length,
+            })}
+          </SectionTitle>
+          <ListSection>
+            {selectedFolders.map((folder, index) => (
+              <ListRow
+                key={folder.projectId}
+                title={gt("Remove {path}", { path: folder.workspaceRoot })}
+                subtitle={
+                  folderFailures.get(folder.projectId) ??
+                  environmentOptions.find((option) => option.environmentId === folder.environmentId)
+                    ?.label ??
+                  folder.environmentId
+                }
+                icon={
+                  <SymbolView
+                    name="xmark"
+                    size={16}
+                    tintColorClassName="accent-icon-muted"
+                    type="monochrome"
+                  />
+                }
+                disabled={isSubmitting}
+                isFirst={index === 0}
+                right={null}
+                onPress={() =>
+                  setSelectedFolders((folders) => folders.filter((item) => item !== folder))
+                }
+              />
+            ))}
+          </ListSection>
+          <PrimaryActionButton
+            label={gt("Add selected")}
+            disabled={isSubmitting}
+            loading={isSubmitting}
+            onPress={submitFolders}
+          />
+        </>
+      ) : null}
       {environment ? (
         <>
           {!canCreateProject ? (
             <ErrorBanner message={gt("This connection cannot add projects.")} />
           ) : null}
           <ProjectPathInput value={pathInput} onChangeText={setPathInput} onSubmit={submitPath} />
-          <PrimaryActionButton
-            label={gt("Add project")}
-            disabled={!canCreateProject || isBrowseNavigating || isSubmitting}
-            onPress={submitPath}
-            loading={isSubmitting}
-          />
+          {selectedFolders.length === 0 ? (
+            <PrimaryActionButton
+              label={gt("Add project")}
+              disabled={
+                !canCreateProject ||
+                !canSubmitPath ||
+                isBrowseNavigating ||
+                isSubmitting ||
+                environment.connectionState !== "connected"
+              }
+              onPress={submitPath}
+              loading={isSubmitting}
+            />
+          ) : null}
           <FolderBrowser
             environment={environment}
             navigateToBrowsePath={navigateToBrowsePath}
             pathInput={pathInput}
             setPathInput={setPathInput}
+            {...(canCreateProject && environment.connectionState === "connected"
+              ? {
+                  renderSelection: (path: string) => {
+                    const selected =
+                      findSelectedFolder(selectedFolders, environment.environmentId, path) !==
+                      undefined;
+                    return (
+                      <Pressable
+                        accessibilityRole="checkbox"
+                        accessibilityLabel={gt("Select {path}", { path })}
+                        accessibilityState={{ checked: selected, disabled: isSubmitting }}
+                        className="min-h-10 min-w-10 items-center justify-center"
+                        disabled={isSubmitting}
+                        onPress={(event) => {
+                          event.stopPropagation();
+                          toggleFolder(path);
+                        }}
+                      >
+                        <SymbolView
+                          name={selected ? "checkmark.circle.fill" : "circle"}
+                          size={21}
+                          tintColorClassName="accent-icon"
+                          type="monochrome"
+                        />
+                      </Pressable>
+                    );
+                  },
+                }
+              : {})}
           />
         </>
       ) : (

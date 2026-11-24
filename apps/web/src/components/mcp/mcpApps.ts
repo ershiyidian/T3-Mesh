@@ -8,6 +8,7 @@ import museLogo from "./logos/muse.png";
 import openClawLogo from "./logos/openclaw.png";
 import pokeLogo from "./logos/poke.png";
 import { msg } from "gt-react";
+import { MESH_GEMINI_WEB } from "@t3tools/contracts";
 
 import { m, type MessageResolver } from "~/i18n/messages";
 
@@ -106,14 +107,12 @@ export const MCP_APPS: readonly McpApp[] = [
     id: "gemini",
     name: "Gemini",
     logo: geminiLogo,
-    handoff: { kind: "copy-url", link: "https://gemini.google.com/apps" },
+    handoff: { kind: "copy-url", link: MESH_GEMINI_WEB.connectorsUrl },
     steps: [
-      msg("In Gemini, open Settings, then Connected apps."),
-      msg("Choose Custom apps, then Add, and paste the URL."),
+      msg("Open the Connectors page in Gemini."),
+      msg("Choose Create custom app and paste the MCP server URL."),
     ],
     docs: "https://support.google.com/gemini/answer/17209137",
-    // Gemini's sign-in and its tool schema checks do not work with T3 Code yet.
-    hidden: true,
   },
   {
     id: "muse",

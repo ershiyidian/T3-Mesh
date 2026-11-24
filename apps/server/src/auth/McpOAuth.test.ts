@@ -419,8 +419,10 @@ it.live("signs in a hosted agent with an https callback that asked for a client 
       const client = (yield* json<unknown>(registered)) as {
         client_id: string;
         token_endpoint_auth_method: string;
+        client_secret: string;
       };
-      expect(client.token_endpoint_auth_method).toBe("none");
+      expect(client.token_endpoint_auth_method).toBe("client_secret_post");
+      expect(client.client_secret).toMatch(/^[A-Za-z0-9_-]{43}$/u);
 
       const params = authorizeParams(client.client_id, callbackUrl);
       const details = yield* handler(postJson("/oauth/mcp/approval", params)).pipe(
@@ -437,6 +439,22 @@ it.live("signs in a hosted agent with an https callback that asked for a client 
       const callback = new URL(approved.redirectTo!);
       expect(`${callback.origin}${callback.pathname}`).toBe(callbackUrl);
 
+      const rejected = yield* handler(
+        at(
+          "/oauth/mcp/token",
+          form({
+            grant_type: "authorization_code",
+            code: callback.searchParams.get("code")!,
+            redirect_uri: callbackUrl,
+            client_id: client.client_id,
+            client_secret: "wrong-secret",
+            code_verifier: verifier,
+          }),
+        ),
+      );
+      expect(rejected.status).toBe(400);
+      expect(yield* json<unknown>(rejected)).toMatchObject({ error: "invalid_client" });
+
       const tokenResponse = yield* handler(
         at(
           "/oauth/mcp/token",
@@ -445,7 +463,7 @@ it.live("signs in a hosted agent with an https callback that asked for a client 
             code: callback.searchParams.get("code")!,
             redirect_uri: callbackUrl,
             client_id: client.client_id,
-            client_secret: "unused",
+            client_secret: client.client_secret,
             code_verifier: verifier,
           }),
         ),

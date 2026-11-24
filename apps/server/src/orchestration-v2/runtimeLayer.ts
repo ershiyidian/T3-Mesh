@@ -252,7 +252,7 @@ const layerOrchestratorProvided = Orchestrator.layer.pipe(
 );
 
 // One scanner serves the wizard's scan and imports, so imports can reuse its candidates.
-const layerAgentSessionScannerProvided = AgentSessionScanner.layer.pipe(
+const layerAgentSessionScannerProvided = AgentSessionScanner.layerMesh.pipe(
   Layer.provide(ProviderSessionRuntime.layer),
 );
 const layerAgentSessionImporterProvided = AgentSessionImporter.layer.pipe(

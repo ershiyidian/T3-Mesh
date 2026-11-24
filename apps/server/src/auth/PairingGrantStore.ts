@@ -256,6 +256,7 @@ export class PairingGrantStore extends Context.Service<
       readonly purpose?: "startup";
       /** Issues a hidden `<LEVEL>-` code that only an agent sign-in at this level can spend. */
       readonly mcpApproval?: AuthMcpClientAccess;
+      readonly customMcpCode?: string;
       /** Spendable only after someone trusts `proofKeyThumbprint` as a T3 Connect device. */
       readonly requiresConnectApproval?: boolean;
     }) => Effect.Effect<IssuedBootstrapCredential, BootstrapCredentialInternalError>;
@@ -466,9 +467,15 @@ const make = Effect.gen(function* () {
             new PairingCredentialRandomGenerationError({ operation: "generate-id", cause }),
         ),
       );
-    const token = yield* generatePairingToken;
     const mcpApproval = input?.mcpApproval;
-    const credential = mcpApproval ? mcpApprovalCode(mcpApproval, token) : token;
+    const token =
+      mcpApproval && input?.customMcpCode !== undefined
+        ? input.customMcpCode
+        : yield* generatePairingToken;
+    const credential =
+      mcpApproval && input?.customMcpCode === undefined
+        ? mcpApprovalCode(mcpApproval, token)
+        : token;
     const isDevStartupToken = config.devUrl !== undefined && input?.purpose === "startup";
     const ttl =
       input?.ttl ??
@@ -494,6 +501,7 @@ const make = Effect.gen(function* () {
         subject,
         label: input?.label ?? null,
         proofKeyThumbprint: input?.proofKeyThumbprint ?? null,
+        ...(mcpApproval && input?.customMcpCode !== undefined ? { reissueSpent: true } : {}),
         ...(input?.requiresConnectApproval ? { requiresConnectApproval: true } : {}),
         createdAt: now,
         expiresAt: expiresAt,

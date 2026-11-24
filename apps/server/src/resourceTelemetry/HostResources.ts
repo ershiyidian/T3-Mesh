@@ -12,7 +12,10 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 export class HostResources extends Context.Service<
   HostResources,
-  { readonly read: Effect.Effect<HostResourcesSnapshot> }
+  {
+    readonly read: Effect.Effect<HostResourcesSnapshot>;
+    readonly readWithGpu: Effect.Effect<HostResourcesSnapshot>;
+  }
 >()("t3/resourceTelemetry/HostResources") {}
 
 // Linux CPU list syntax, as in Cpus_allowed_list: "0-3,8,10-11".
@@ -186,7 +189,40 @@ const make = Effect.fn("makeHostResources")(function* () {
     lookup: (_key: "host") => sample(),
     timeToLive: "5 seconds",
   });
-  return HostResources.of({ read: Cache.get(cache, "host") });
+  const gpu = yield* Cache.make({
+    capacity: 1,
+    timeToLive: "5 seconds",
+    lookup: (_key: "gpu") =>
+      spawner
+        .string(
+          ChildProcess.make(
+            "nvidia-smi",
+            ["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            { stdin: "ignore", stderr: "ignore" },
+          ),
+        )
+        .pipe(
+          Effect.map((output) =>
+            output
+              .trim()
+              .split(/\r?\n/u)
+              .filter(Boolean)
+              .map((line) => {
+                const usage = Number(line.trim());
+                return Number.isInteger(usage) && usage >= 0 && usage <= 100 ? usage : null;
+              }),
+          ),
+          Effect.timeout("2 seconds"),
+          Effect.orElseSucceed(() => []),
+        ),
+  });
+  const read = Cache.get(cache, "host");
+  return HostResources.of({
+    read,
+    readWithGpu: Effect.all([read, Cache.get(gpu, "gpu")], { concurrency: 2 }).pipe(
+      Effect.map(([host, gpuUtilization]) => ({ ...host, gpuUtilization })),
+    ),
+  });
 });
 
 export const layer = Layer.effect(HostResources, make());

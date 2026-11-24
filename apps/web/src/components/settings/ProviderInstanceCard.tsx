@@ -706,6 +706,7 @@ interface ProjectOverrideControl {
 interface ProviderInstanceCardProps {
   readonly instanceId: ProviderInstanceId;
   readonly instance: ProviderInstanceConfig;
+  readonly fixedDisplayName?: boolean;
   readonly driverOption: ProviderClientDefinition | undefined;
   readonly liveProvider: ServerProvider | undefined;
   readonly mode: "list" | "editor";
@@ -780,6 +781,7 @@ function useCustomModelSaves(
 export function ProviderInstanceCard({
   instanceId,
   instance,
+  fixedDisplayName,
   driverOption,
   liveProvider,
   mode,
@@ -1361,7 +1363,7 @@ export function ProviderInstanceCard({
       <SettingsSection title={displayName} icon={titleIconNode} headerAction={editorHeaderAction}>
         <SettingsRow title={gt("Status")} status={statusContent} />
         <SettingsRow
-          title={gt("Display name")}
+          title={fixedDisplayName ? gt("Accent color") : gt("Display name")}
           control={
             <div
               inert={readOnly}
@@ -1377,15 +1379,17 @@ export function ProviderInstanceCard({
                 value={accentColor}
                 onCommit={updateAccentColor}
               />
-              <DraftInput
-                id={`provider-instance-${instanceId}-display-name`}
-                size="sm"
-                className="min-w-0 flex-1 @min-[32rem]/settings-row:w-56"
-                value={instance.displayName ?? ""}
-                onCommit={updateDisplayName}
-                placeholder={driverOption?.label ?? gt("Instance label")}
-                spellCheck={false}
-              />
+              {fixedDisplayName ? null : (
+                <DraftInput
+                  id={`provider-instance-${instanceId}-display-name`}
+                  size="sm"
+                  className="min-w-0 flex-1 @min-[32rem]/settings-row:w-56"
+                  value={instance.displayName ?? ""}
+                  onCommit={updateDisplayName}
+                  placeholder={driverOption?.label ?? gt("Instance label")}
+                  spellCheck={false}
+                />
+              )}
             </div>
           }
         />

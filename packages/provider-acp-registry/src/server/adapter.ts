@@ -20,7 +20,11 @@ import {
   makeCopilotSubagentRouting,
 } from "./copilotAcp.ts";
 import { prefersHttpMcpTransport } from "./mcpTransport.ts";
-import { defaultInstanceIdForDriver, ProviderDriverKind } from "@t3tools/contracts";
+import {
+  defaultInstanceIdForDriver,
+  MESH_GEMINI_WEB,
+  ProviderDriverKind,
+} from "@t3tools/contracts";
 import { readCustomModelEntries } from "@t3tools/shared/model";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -194,6 +198,8 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     yield* Effect.serviceOption(AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator),
   );
   const registryAgentId = options.settings.source === "local" ? "" : options.settings.agentId;
+  const isGeminiWeb =
+    options.settings.source === "local" && options.instanceId === MESH_GEMINI_WEB.instanceId;
   const startupKey =
     options.settings.source === "local" ? `local:${options.instanceId}` : registryAgentId;
   const isDevin = registryAgentId === "devin";
@@ -246,6 +252,23 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
     copilotRouting !== undefined || prefersHttpMcpTransport(options.settings);
   const flavor: AcpAdapterV2Flavor = {
     driver: ACP_REGISTRY_PROVIDER,
+    ...(isGeminiWeb
+      ? {
+          minimalPromptInstructions: true,
+          clientCapabilitiesMeta: { t3GeminiReplySnapshots: true },
+          normalizeSessionUpdate: (notification: EffectAcpSchema.SessionNotification) => {
+            const { update } = notification;
+            if (update.sessionUpdate !== "agent_message_chunk") return notification;
+            const messageId = update._meta?.t3GeminiReply;
+            return typeof messageId === "string"
+              ? {
+                  ...notification,
+                  update: { sessionUpdate: "agent_message", messageId, content: [update.content] },
+                }
+              : notification;
+          },
+        }
+      : {}),
     // Cancelling a Copilot prompt also kills the background agents it started.
     capabilities: isCopilot
       ? {

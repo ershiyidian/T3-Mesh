@@ -9,6 +9,8 @@ import {
   AuthOrchestrationReadScope,
   type EnvironmentId,
   type ServerProvider,
+  type ScopedThreadRef,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
@@ -36,6 +38,7 @@ import { OutdatedServerUpdateSection } from "./OutdatedServerUpdateSection";
 import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActionRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
+import { SettingsCheckpointSection } from "./SettingsCheckpointSection";
 import {
   canMaintainEnvironment,
   canUpdateEnvironmentProvider,
@@ -47,16 +50,32 @@ export function SettingsEnvironmentDetailRouteScreen({
   route,
 }: StaticScreenProps<{
   readonly environmentId: EnvironmentId;
+  readonly backupThreadId?: ThreadId;
+  readonly backupThreadTitle?: string;
+  readonly backupSource?: ScopedThreadRef;
 }>) {
   return (
     <EnvironmentDetail
       key={route.params.environmentId}
       environmentId={route.params.environmentId}
+      backupThreadId={route.params.backupThreadId}
+      backupThreadTitle={route.params.backupThreadTitle}
+      backupSource={route.params.backupSource}
     />
   );
 }
 
-function EnvironmentDetail({ environmentId }: { readonly environmentId: EnvironmentId }) {
+function EnvironmentDetail({
+  environmentId,
+  backupThreadId,
+  backupThreadTitle,
+  backupSource,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly backupThreadId?: ThreadId | undefined;
+  readonly backupThreadTitle?: string | undefined;
+  readonly backupSource?: ScopedThreadRef | undefined;
+}) {
   const gt = useGT();
   const messages = useMessages();
   const insets = useSafeAreaInsets();
@@ -190,14 +209,21 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
   }
 
   return (
-    <SettingsScreen title={environment?.environmentLabel ?? gt("Environment")}>
+    <SettingsScreen title={backupThreadTitle ?? environment?.environmentLabel ?? gt("Environment")}>
       <ScreenScrollView
         contentInsetAdjustmentBehavior="automatic"
         className="flex-1"
         contentContainerClassName="gap-6 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
-        {!environment ? (
+        {backupThreadId !== undefined || backupSource ? (
+          <SettingsCheckpointSection
+            environmentId={environmentId}
+            connected={connected && !outdated}
+            threadId={backupThreadId}
+            source={backupSource}
+          />
+        ) : !environment ? (
           <Text className="text-base text-foreground-muted">
             <T>This environment is no longer saved on this device.</T>
           </Text>
@@ -220,6 +246,10 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
               onAddRoute={() =>
                 navigation.navigate("SettingsEnvironmentNew", { routeFor: environmentId })
               }
+            />
+            <SettingsCheckpointSection
+              environmentId={environmentId}
+              connected={connected && !outdated}
             />
             {outdated ? (
               <OutdatedServerUpdateSection

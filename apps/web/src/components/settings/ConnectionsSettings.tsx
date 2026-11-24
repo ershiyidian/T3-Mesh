@@ -23,6 +23,7 @@ import {
   type DesktopWslState,
   EnvironmentId,
   resolveEnvironmentMachineKind,
+  type ScopedThreadRef,
 } from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
@@ -50,6 +51,7 @@ import { ConnectDeviceApprovalSettings } from "./ConnectDeviceApprovalSettings";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { LinkedEnvironmentsSettings } from "./LinkedEnvironmentsSettings";
+import { CheckpointRecoverySettings } from "./CheckpointRecoverySettings";
 import { usePeerLinkHosts } from "~/state/peerLinks";
 import { LoadBalancingSettings } from "./LoadBalancingSettings";
 import { PullRequestRoutingSettings } from "./PullRequestRoutingSettings";
@@ -173,11 +175,21 @@ function LocalVersionStatusLabel() {
 }
 
 /** Environments lists the machines this app connects to; access covers who may reach one of them. */
-export function ConnectionsSettings({ view }: { readonly view: "environments" | "access" }) {
+export function ConnectionsSettings({
+  view,
+  backupSource,
+}: {
+  readonly view: "environments" | "access";
+  readonly backupSource?: ScopedThreadRef | undefined;
+}) {
   return view === "access" ? (
     <AccessSettings />
   ) : (
-    <ConnectionsSettingsContent view="environments" accessEnvironmentId={null} />
+    <ConnectionsSettingsContent
+      view="environments"
+      accessEnvironmentId={null}
+      backupSource={backupSource}
+    />
   );
 }
 
@@ -259,10 +271,12 @@ function ConnectionsSettingsContent({
   view,
   accessEnvironmentId,
   accessEnvironmentPicker = null,
+  backupSource,
 }: {
   readonly view: "environments" | "access";
   readonly accessEnvironmentId: EnvironmentId | null;
   readonly accessEnvironmentPicker?: ReactNode;
+  readonly backupSource?: ScopedThreadRef | undefined;
 }) {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
@@ -1824,6 +1838,9 @@ function ConnectionsSettingsContent({
           </div>
         }
       >
+        {primaryEnvironment ? (
+          <SettingsRow title={primaryEnvironment.label} description={gt("Current connection")} />
+        ) : null}
         {listedEnvironments.map((environment) => (
           <SavedBackendListRow
             key={environment.environmentId}
@@ -1841,7 +1858,18 @@ function ConnectionsSettingsContent({
         <CloudRemoteEnvironmentRows
           primaryEnvironmentId={primaryEnvironmentId}
           savedEnvironments={savedEnvironments}
+          showEmpty={primaryEnvironment === null}
         />
+        {primaryEnvironmentId !== null &&
+        peerLinkHosts.some((environment) => environment.environmentId === primaryEnvironmentId) ? (
+          <LinkedEnvironmentsSettings
+            key={primaryEnvironmentId}
+            environmentId={primaryEnvironmentId}
+            environmentLabel={null}
+            isSearchTarget
+            embedded
+          />
+        ) : null}
       </SettingsSection>
       {hasCloudPublicConfig() ? (
         <RemoveT3ConnectEnvironmentDialog
@@ -1855,14 +1883,17 @@ function ConnectionsSettingsContent({
           }}
         />
       ) : null}
-      {peerLinkHosts.map((environment, index) => (
-        <LinkedEnvironmentsSettings
-          key={environment.environmentId}
-          environmentId={environment.environmentId}
-          environmentLabel={peerLinkHosts.length > 1 ? environment.label : null}
-          isSearchTarget={index === 0}
-        />
-      ))}
+      {peerLinkHosts
+        .filter((environment) => environment.environmentId !== primaryEnvironmentId)
+        .map((environment, index) => (
+          <LinkedEnvironmentsSettings
+            key={environment.environmentId}
+            environmentId={environment.environmentId}
+            environmentLabel={peerLinkHosts.length > 1 ? environment.label : null}
+            isSearchTarget={primaryEnvironmentId === null && index === 0}
+          />
+        ))}
+      <CheckpointRecoverySettings source={backupSource} />
       <LoadBalancingSettings environments={loadBalancingEnvironments} />
       <PullRequestRoutingSettings environments={loadBalancingEnvironments} />
     </SettingsPageContainer>

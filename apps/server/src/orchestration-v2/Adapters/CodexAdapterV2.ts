@@ -3,6 +3,7 @@ import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
 import { revertCodexThread } from "../../provider/CodexThreadRevert.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
+import { T3_AUTO_WORKSPACE_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import {
   mcpToolPresentation,
@@ -812,6 +813,8 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     /** ChatGPT token sharing does not accept service tiers. */
     readonly omitServiceTier?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
+    readonly autoWorkspace?: boolean;
+    readonly hasAdditionalWorkspaces?: boolean;
     /** Set only for a model that offers Cyber Access; custom models never do. */
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
@@ -863,7 +866,26 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     const additionalContext =
       t3Context === undefined && Object.keys(appContext).length === 0
         ? undefined
-        : { ...t3Context, ...appContext };
+        : {
+            ...t3Context,
+            ...appContext,
+            ...(input.hasT3Mcp === true && input.autoWorkspace === true
+              ? {
+                  t3_code_workspaces: {
+                    kind: "application" as const,
+                    value: T3_AUTO_WORKSPACE_INSTRUCTIONS,
+                  },
+                }
+              : input.hasT3Mcp === true && input.hasAdditionalWorkspaces === true
+                ? {
+                    t3_code_workspaces: {
+                      kind: "application" as const,
+                      value:
+                        "This thread has additional workspaces. Use t3_thread_configure to read their environment and project IDs, then target those IDs in workspace tools.",
+                    },
+                  }
+                : {}),
+          };
     return yield* decodeCodexTurnStartParams({
       threadId: input.nativeThreadId,
       input: input.codexInput,
@@ -7623,6 +7645,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               runtimePolicy: turnInput.runtimePolicy,
               modelSelection: turnInput.modelSelection,
               hasT3Mcp: mcpSession !== undefined,
+              ...(turnInput.autoWorkspace === true ? { autoWorkspace: true } : {}),
+              hasAdditionalWorkspaces: (turnInput.appThread.additionalWorkspaces?.length ?? 0) > 0,
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               omitServiceTier: adapterOptions.resolveRuntime !== undefined,

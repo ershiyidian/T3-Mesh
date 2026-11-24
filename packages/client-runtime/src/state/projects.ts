@@ -1,3 +1,4 @@
+import type { EnvironmentId, PeerLinkSummary, ScopedProjectRef } from "@t3tools/contracts";
 import {
   isExplicitRelativePath,
   isUncPath,
@@ -6,8 +7,59 @@ import {
   normalizeProjectPathForComparison,
   normalizeProjectPathForDispatch,
 } from "@t3tools/shared/path";
+import { scopeProjectRef, scopedProjectKey } from "../environment/scoped.ts";
+import type { EnvironmentProject } from "./shell.ts";
 
 export { normalizeProjectPathForComparison };
+
+export function threadWorkspaceOptions(input: {
+  readonly primary: ScopedProjectRef;
+  readonly saved: ReadonlyArray<ScopedProjectRef>;
+  readonly projects: ReadonlyArray<EnvironmentProject>;
+  readonly links: ReadonlyArray<PeerLinkSummary>;
+  readonly environments: ReadonlyArray<{
+    readonly environmentId: EnvironmentId;
+    readonly label: string;
+  }>;
+  readonly configs: ReadonlyMap<EnvironmentId, { readonly scratchWorkspaceRoot?: string | null }>;
+}) {
+  const options = new Map(
+    input.saved.map((ref) => [
+      scopedProjectKey(ref),
+      { ref, title: String(ref.projectId), detail: String(ref.environmentId) },
+    ]),
+  );
+  for (const link of input.links) {
+    for (const workspace of link.workspaces ?? []) {
+      const ref = scopeProjectRef(link.environmentId, workspace.id);
+      options.set(scopedProjectKey(ref), {
+        ref,
+        title: workspace.title,
+        detail: `${link.label} · ${workspace.workspaceRoot}`,
+      });
+    }
+  }
+  for (const project of input.projects) {
+    if (
+      project.archivedAt != null ||
+      (project.environmentId === input.primary.environmentId &&
+        project.id === input.primary.projectId) ||
+      isScratchProject(project, input.configs.get(project.environmentId)?.scratchWorkspaceRoot)
+    ) {
+      continue;
+    }
+    const ref = scopeProjectRef(project.environmentId, project.id);
+    const environment = input.environments.find(
+      (entry) => entry.environmentId === project.environmentId,
+    );
+    options.set(scopedProjectKey(ref), {
+      ref,
+      title: project.title,
+      detail: `${environment?.label ?? project.environmentId} · ${project.workspaceRoot}`,
+    });
+  }
+  return options;
+}
 
 export const isWindowsPlatform = (platform: string): boolean => {
   return /^win(dows)?/i.test(platform);

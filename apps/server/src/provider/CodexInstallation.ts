@@ -7,7 +7,7 @@ import {
 import { cliArchiveTarCommand, parseChecksums } from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -426,118 +426,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       );
     return output;
   }, Effect.scoped);
-  // Native Codex needs its adjacent host; launchers resolve their own payloads.
-  const hasCodeModeHost = Effect.fn("CodexInstallation.hasCodeModeHost")(
-    function* (realExecutablePath: string) {
-      if (/^(?:volta-shim|mise|aqua-proxy)(?:\.exe)?$/iu.test(path.basename(realExecutablePath)))
-        return true;
-      if (platform === "win32") {
-        if (path.extname(realExecutablePath).toLowerCase() !== ".exe") return true;
-        for (const extension of [".bunx", ".shim"]) {
-          const marker = yield* fs
-            .stat(realExecutablePath.slice(0, -4) + extension)
-            .pipe(Effect.option);
-          if (
-            Option.isSome(marker) &&
-            marker.value.type === "File" &&
-            Number(marker.value.size) > 0
-          )
-            return true;
-        }
-      } else {
-        const header = yield* fs.open(realExecutablePath, { flag: "r" }).pipe(
-          Effect.flatMap((file) => file.readAlloc(2)),
-          Effect.orElseSucceed(() => Option.none()),
-        );
-        if (Option.isSome(header) && header.value[0] === 0x23 && header.value[1] === 0x21)
-          return true;
-      }
-      const info = yield* fs.stat(
-        path.join(
-          path.dirname(realExecutablePath),
-          `codex-code-mode-host${platform === "win32" ? ".exe" : ""}`,
-        ),
-      );
-      return (
-        info.type === "File" &&
-        Number(info.size) > 0 &&
-        (platform === "win32" || (info.mode & 0o111) !== 0)
-      );
-    },
-    Effect.scoped,
-    Effect.orElseSucceed(() => false),
-  );
-  const localCache = new Map<string, { fingerprint: string; executable: CodexExecutable | null }>();
-  const resolveLocal = Effect.fn("CodexInstallation.resolveLocal")(
-    function* () {
-      const executablePath = yield* resolveCommandPath("codex", { env: environment }).pipe(
-        Effect.provideService(HostProcess.Platform, platform),
-        Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.provideService(Path.Path, path),
-      );
-      if (executablePath === null) return null;
-      // Keep launcher symlinks intact: version-manager shims dispatch by their invoked name.
-      const realExecutablePath = yield* fs.realPath(executablePath);
-      const realManaged = yield* fs.realPath(managedDirectory).pipe(Effect.option);
-      if (
-        realExecutablePath.startsWith(
-          `${Option.getOrElse(realManaged, () => managedDirectory)}${path.sep}`,
-        )
-      )
-        return null;
-      if (!(yield* hasCodeModeHost(realExecutablePath))) return null;
-      const info = yield* fs.stat(executablePath);
-      const fingerprint = `${realExecutablePath}:${info.size}:${Option.getOrUndefined(info.mtime)?.getTime()}:${Option.getOrUndefined(info.ino)}`;
-      const cached = localCache.get(executablePath);
-      const executable =
-        cached?.fingerprint === fingerprint
-          ? cached.executable
-          : yield* Effect.gen(function* () {
-              const output = yield* runCommand(executablePath, ["--version"]);
-              const version = /^codex-cli (\d+\.\d+\.\d+)$/u.exec(output.trim())?.[1];
-              if (!version) return null;
-              yield* runCommand(executablePath, ["app-server", "--help"]);
-              return {
-                executablePath,
-                source: "local",
-                version,
-                managedVersionDirectory: null,
-              } satisfies CodexExecutable;
-            }).pipe(
-              Effect.timeout("5 seconds"),
-              Effect.orElseSucceed(() => null),
-            );
-      localCache.set(executablePath, { fingerprint, executable });
-      if (!executable) return null;
-      const advisory = yield* compatibility(executable.version);
-      return advisory?.status === "supported" ? executable : null;
-    },
-    Effect.orElseSucceed(() => null),
-  );
-  const resolve = Effect.fn("CodexInstallation.resolve")(function* () {
-    const local = yield* resolveLocal();
-    return local ?? (yield* resolveManaged());
-  });
-  const reuseLocal = Effect.fn("CodexInstallation.reuseLocal")(function* () {
-    const local = yield* resolveLocal();
-    if (!local) return false;
-    yield* SubscriptionRef.update(
-      state,
-      (current) =>
-        ({
-          ...current,
-          phase: "succeeded",
-          source: "local",
-          operationId: null,
-          installedVersion: local.version,
-          executablePath: local.executablePath,
-          downloadedBytes: 0,
-          totalBytes: null,
-          message: null,
-        }) satisfies ProviderInstallState,
-    );
-    return true;
-  });
+  const resolve = resolveManaged;
   const withValidationTimeout = Effect.timeoutOrElse({
     duration: "90 seconds",
     orElse: () =>
@@ -813,7 +702,6 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       Effect.gen(function* () {
         const current = yield* SubscriptionRef.get(state);
         if (isRunning(current)) return current;
-        if (yield* reuseLocal()) return yield* SubscriptionRef.get(state);
         const installedVersion = yield* keptInstall(managedVersion(current));
         const release = selectManagedRelease(installedVersion, asset, upstream);
         if (!release && installedVersion === null) {
@@ -923,7 +811,6 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
                 message: null,
               }) satisfies ProviderInstallState,
           );
-          yield* reuseLocal();
         }).pipe(Effect.uninterruptible),
       );
     },
@@ -960,7 +847,6 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       canRemove = Option.isNone(remaining) || remaining.value.length > 0;
     }
     yield* SubscriptionRef.update(state, (current) => ({ ...current, canRemove }));
-    if (yield* reuseLocal()) return;
     if (!(yield* fs.exists(activePath))) return;
     const active = yield* readRecord(activePath, ActiveRelease);
     const installed = yield* completedRelease(active.version);

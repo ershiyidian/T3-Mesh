@@ -24,8 +24,10 @@ import { useState, type ComponentProps } from "react";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
 import { OpenInPicker } from "./OpenInPicker";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
+import { ThreadWorkspacesControl } from "./ThreadWorkspacesControl";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
+import { ThreadCheckpointBackupControl } from "./ThreadCheckpointBackupControl";
 import { ThreadServersPanel } from "./ThreadServersPanel";
 import {
   ThreadDetailsContext,
@@ -180,7 +182,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
-              {show.environment || show.openIn || show.scripts ? (
+              {show.environment || show.openIn || show.scripts || props.isServerThread ? (
                 <ThreadDetailsSection
                   headingId="thread-details-workspace-heading"
                   title={gt("Workspace")}
@@ -188,6 +190,13 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   showHeading={false}
                 >
                   <div className="flex flex-col">
+                    {props.isServerThread ? (
+                      <ThreadWorkspacesControl
+                        key={props.threadId}
+                        threadRef={activeThreadRef}
+                        panel
+                      />
+                    ) : null}
                     {show.environment ? (
                       <BranchToolbar
                         layout="panel"
@@ -281,6 +290,14 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   threadId={props.threadId}
                   showLineage={visible.lineage}
                   showSideChats={visible.sideChats}
+                />
+              ) : null}
+
+              {density === "full" && props.isServerThread && !props.draftId ? (
+                <ThreadCheckpointBackupControl
+                  key={JSON.stringify([props.environmentId, props.threadId])}
+                  environmentId={props.environmentId}
+                  threadId={props.threadId}
                 />
               ) : null}
 

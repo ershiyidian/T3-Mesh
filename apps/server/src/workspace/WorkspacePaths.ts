@@ -96,6 +96,7 @@ export class WorkspacePaths extends Context.Service<
     readonly resolveRelativePathWithinRoot: (input: {
       workspaceRoot: string;
       relativePath: string;
+      allowRoot?: boolean;
     }) => Effect.Effect<
       { absolutePath: string; relativePath: string },
       WorkspacePathOutsideRootError
@@ -187,6 +188,9 @@ const make = Effect.gen(function* () {
       const relativeToRoot = path
         .relative(input.workspaceRoot, absolutePath)
         .replaceAll(path.sep, "/");
+      if (input.allowRoot === true && relativeToRoot.length === 0) {
+        return { absolutePath, relativePath: "." };
+      }
       if (
         relativeToRoot.length === 0 ||
         relativeToRoot === "." ||

@@ -7,8 +7,10 @@ import {
   AgentSessionScanError,
   ClaudeSettings,
   CodexSettings,
+  MESH_CODEX,
   ProviderDriverKind,
   ProviderInstanceId,
+  resolveMeshSourceInstance,
   resolveProviderInstanceEnabled,
   type AgentSessionProjectCandidate,
   type AgentSessionProjectGit,
@@ -39,6 +41,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import { resolveCodexHomeLayout } from "../provider/Drivers/CodexHomeLayout.ts";
+import { resolveManagedCodexHomeLayout } from "../provider/CodexManagedHome.ts";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { piHome, resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
@@ -903,8 +906,7 @@ function sameTranscriptIdentity(left: TranscriptIdentity, right: TranscriptIdent
   );
 }
 
-/** @public */
-export const make = Effect.gen(function* () {
+const makeScanner = Effect.fn("AgentSessionScanner.make")(function* (scope: "mesh" | "standalone") {
   const fileSystem = yield* FileSystem.FileSystem;
   const processRunner = yield* ProcessRunner.ProcessRunner;
   // Concurrent client imports must not hold multiple selected-history budgets.
@@ -1794,11 +1796,22 @@ export const make = Effect.gen(function* () {
     let truncated = false;
     let metadataTruncated = false;
 
-    for (const source of ["claudeAgent", "codex", "pi"] as const) {
+    const sources =
+      scope === "mesh" ? (["codex"] as const) : (["claudeAgent", "codex", "pi"] as const);
+    const providerInstances =
+      scope === "mesh"
+        ? {
+            [MESH_CODEX.instanceId]: resolveMeshSourceInstance(
+              MESH_CODEX,
+              settings.providerInstances,
+            ),
+          }
+        : settings.providerInstances;
+    for (const source of sources) {
       const instances: Array<{
         readonly instanceId: ProviderInstanceId;
         readonly config: ProviderInstanceConfig;
-      }> = Object.entries(settings.providerInstances)
+      }> = Object.entries(providerInstances)
         .filter(
           ([, instance]) => instance.driver === source && resolveProviderInstanceEnabled(instance),
         )
@@ -1806,7 +1819,7 @@ export const make = Effect.gen(function* () {
           instanceId: ProviderInstanceId.make(instanceId),
           config,
         }));
-      if (!Object.hasOwn(settings.providerInstances, source)) {
+      if (!Object.hasOwn(providerInstances, source)) {
         const defaultInstance = {
           instanceId: ProviderInstanceId.make(source),
           config: { driver: ProviderDriverKind.make(source) },
@@ -1859,9 +1872,11 @@ export const make = Effect.gen(function* () {
             codexHome?.trim()
               ? { ...config.value, homePath: codexHome }
               : config.value;
-          const layout = yield* resolveCodexHomeLayout(codexSettings).pipe(
-            Effect.provideService(Path.Path, path),
-          );
+          const layout = yield* (
+            scope === "mesh"
+              ? resolveManagedCodexHomeLayout(serverConfig.stateDir, instanceId, config.value)
+              : resolveCodexHomeLayout(codexSettings)
+          ).pipe(Effect.provideService(Path.Path, path));
           homePath = layout.sharedHomePath;
         }
 
@@ -2324,6 +2339,13 @@ export const make = Effect.gen(function* () {
   return AgentSessionScanner.of({ scan, recentThreads });
 });
 
+/** @public */
+export const make = makeScanner("standalone");
+
 export const layer = Layer.effect(AgentSessionScanner, make).pipe(
+  Layer.provide(ProcessRunner.layer),
+);
+
+export const layerMesh = Layer.effect(AgentSessionScanner, makeScanner("mesh")).pipe(
   Layer.provide(ProcessRunner.layer),
 );

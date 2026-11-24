@@ -4008,6 +4008,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       interactionMode: command.interactionMode,
       branch: command.branch,
       worktreePath: command.worktreePath,
+      ...(command.additionalWorkspaces === undefined
+        ? {}
+        : { additionalWorkspaces: command.additionalWorkspaces }),
       activeProviderThreadId: null,
       pullRequests: [],
       ...(command.linkOrigin === undefined ? {} : { linkOrigin: command.linkOrigin }),
@@ -4015,6 +4018,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.linkOrigin === undefined || command.delegatedFrom === undefined
         ? {}
         : { delegatedFrom: command.delegatedFrom }),
+      ...(command.recoveredFrom === undefined ? {} : { recoveredFrom: command.recoveredFrom }),
       lineage: {
         parentThreadId: null,
         relationshipToParent: null,
@@ -5083,6 +5087,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 : {}),
             ...(command.branch === undefined ? {} : { branch: command.branch }),
             ...(command.worktreePath === undefined ? {} : { worktreePath: command.worktreePath }),
+            ...(command.additionalWorkspaces === undefined
+              ? {}
+              : { additionalWorkspaces: command.additionalWorkspaces }),
             ...(command.linkedPullRequest === undefined
               ? {}
               : {

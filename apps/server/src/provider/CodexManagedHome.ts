@@ -11,6 +11,7 @@ export const resolveManagedCodexHomeLayout = Effect.fn("resolveManagedCodexHomeL
   const path = yield* Path.Path;
   return yield* resolveCodexHomeLayout({
     ...config,
+    homePath: config.homePath.trim() || path.join(stateDir, "providers", "codex", "home"),
     shadowHomePath:
       config.shadowHomePath.trim() ||
       (instanceId === "codex"

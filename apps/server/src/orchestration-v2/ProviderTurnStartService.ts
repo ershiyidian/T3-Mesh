@@ -3,6 +3,8 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
   CommandId,
+  MESH_CODEX,
+  MESH_GEMINI_WEB,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   latestProviderTurnForAttempt,
   withMessageSenderNote,
@@ -39,6 +41,7 @@ import {
 } from "./Adapters/ClaudeAdapterV2.ts";
 import { withTurnStartReservation, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import { isAutomaticProjectRoot, scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -59,6 +62,10 @@ import {
   latestNativeContextUsage,
 } from "@t3tools/provider-core/server/handoffBudget";
 import { deliverContextHandoffs, withInlineContext } from "./ContextHandoffDelivery.ts";
+import {
+  readProviderSwitchAttachment,
+  saveProviderSwitchAttachment,
+} from "./ProviderSwitchAttachment.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -277,6 +284,8 @@ export const layer: Layer.Layer<
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const config = yield* ServerConfig.ServerConfig;
+    const scratchRoot = scratchFolderRoot(config.baseDir, path);
     const projects = yield* ProjectService.ProjectService;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -543,36 +552,63 @@ export const layer: Layer.Layer<
           .filter((transfer) => transfer.type === "subagent_result")
           .map((transfer) => transfer.id),
       );
-      const isPendingForRun = (handoff: OrchestrationV2ContextHandoff, anyProviderThread = false) =>
-        handoff.status === "ready" &&
-        (handoff.targetRunId === run.id ||
-          ((anyProviderThread || handoff.toProviderThreadId === run.providerThreadId) &&
-            projection.runs.some(
-              (source) =>
-                source.id === handoff.targetRunId &&
-                // A settled delivery retires history of this thread: the session that took it
-                // holds it, and a fresh session starts from a full summary of the thread. That
-                // summary lacks another thread's history (a fork source, a merge-back).
-                (((source.status === "failed" ||
-                  source.status === "interrupted" ||
-                  source.status === "cancelled") &&
-                  !(
-                    (handoff.delivery?.status === "injected" ||
-                      handoff.delivery?.status === "inline") &&
-                    handoff.fromProviderThreadIds.length > 0 &&
-                    handoff.fromProviderThreadIds.every((id) =>
-                      projection.providerThreads.some((candidate) => candidate.id === id),
-                    )
-                  )) ||
-                  (source.status === "completed" &&
-                    handoff.delivery === undefined &&
-                    // Compaction and /goal turns defer history to the next turn.
-                    projection.messages.some(
-                      (message) =>
-                        message.id === source.userMessageId &&
-                        (isCompactionCommandMessage(message) || parseGoalCommand(message) !== null),
-                    ))),
-            )));
+      const completedRunIds = new Set(
+        projection.runs
+          .filter((source) => source.status === "completed")
+          .map((source) => source.id),
+      );
+      const attachmentNeedsRetry = (handoff: OrchestrationV2ContextHandoff) =>
+        handoff.delivery?.attachmentRunId !== undefined &&
+        !completedRunIds.has(handoff.delivery.attachmentRunId);
+      const meshSwitchTransferIds = new Set(
+        projection.contextTransfers
+          .filter(
+            (transfer) =>
+              transfer.type === "provider_handoff" &&
+              ((transfer.sourceProviderInstanceId === MESH_CODEX.instanceId &&
+                transfer.targetProviderInstanceId === MESH_GEMINI_WEB.instanceId) ||
+                (transfer.sourceProviderInstanceId === MESH_GEMINI_WEB.instanceId &&
+                  transfer.targetProviderInstanceId === MESH_CODEX.instanceId)),
+          )
+          .map((transfer) => transfer.id),
+      );
+      const isMeshSwitchHandoff = (handoff: OrchestrationV2ContextHandoff) =>
+        handoff.transferId != null && meshSwitchTransferIds.has(handoff.transferId);
+      const isPendingForRun = (
+        handoff: OrchestrationV2ContextHandoff,
+        anyProviderThread = false,
+      ) => {
+        if (handoff.status !== "ready") return false;
+        if (handoff.targetRunId === run.id) return true;
+        if (!anyProviderThread && handoff.toProviderThreadId !== run.providerThreadId) return false;
+        if (handoff.delivery?.attachmentRunId !== undefined) return attachmentNeedsRetry(handoff);
+        return projection.runs.some(
+          (source) =>
+            source.id === handoff.targetRunId &&
+            // A settled delivery retires history of this thread: the session that took it
+            // holds it, and a fresh session starts from a full summary of the thread. That
+            // summary lacks another thread's history (a fork source, a merge-back).
+            (((source.status === "failed" ||
+              source.status === "interrupted" ||
+              source.status === "cancelled") &&
+              !(
+                (handoff.delivery?.status === "injected" ||
+                  handoff.delivery?.status === "inline") &&
+                handoff.fromProviderThreadIds.length > 0 &&
+                handoff.fromProviderThreadIds.every((id) =>
+                  projection.providerThreads.some((candidate) => candidate.id === id),
+                )
+              )) ||
+              (source.status === "completed" &&
+                handoff.delivery === undefined &&
+                // Compaction and /goal turns defer history to the next turn.
+                projection.messages.some(
+                  (message) =>
+                    message.id === source.userMessageId &&
+                    (isCompactionCommandMessage(message) || parseGoalCommand(message) !== null),
+                ))),
+        );
+      };
       const isSideChatHandoff = (handoff: OrchestrationV2ContextHandoff) =>
         projection.thread.lineage.sideChat === true &&
         ContextHandoffService.isSideChatContextHandoff(handoff);
@@ -1068,7 +1104,8 @@ export const layer: Layer.Layer<
           (handoff) =>
             handoff.toProviderThreadId === providerThread.id &&
             handoff.delivery?.nativeThreadId === loadedProviderThread.nativeThreadRef?.nativeId &&
-            handoff.delivery?.status !== "pending",
+            handoff.delivery?.status !== "pending" &&
+            !attachmentNeedsRetry(handoff),
         );
         const deliveredItemIds = new Set(
           settledHandoffs.flatMap((handoff) => handoff.delivery?.itemIds ?? []),
@@ -1564,7 +1601,10 @@ export const layer: Layer.Layer<
           resumedHandoffContext = context;
           resumedRetryHandoff = yield* prepareRetryHandoff(context);
           const fits = yield* deliverContextHandoffs({
-            handoffs: [...handoffs, ...resumedRetryHandoff.handoffs],
+            handoffs: [
+              ...handoffs.filter((handoff) => !isMeshSwitchHandoff(handoff)),
+              ...resumedRetryHandoff.handoffs,
+            ],
             providerThread: { ...resumed.success, id: providerThread.id },
             budget: context.budget,
             deferInline: isCompactionCommandMessage(providerMessage) || goalCommand,
@@ -1968,8 +2008,22 @@ export const layer: Layer.Layer<
       });
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
+          const switchHandoffs = effectiveHandoffs.filter(isMeshSwitchHandoff);
+          const nativeThreadId = runningProviderThread.nativeThreadRef?.nativeId ?? undefined;
+          const pendingAttachments =
+            compact || goalCommand
+              ? []
+              : switchHandoffs.filter(
+                  (handoff) =>
+                    handoff.delivery === undefined ||
+                    handoff.delivery.nativeThreadId !== nativeThreadId ||
+                    attachmentNeedsRetry(handoff),
+                );
           const delivery = yield* deliverContextHandoffs({
-            handoffs: [...effectiveHandoffs, ...retryHandoff.handoffs],
+            handoffs: [
+              ...effectiveHandoffs.filter((handoff) => !isMeshSwitchHandoff(handoff)),
+              ...retryHandoff.handoffs,
+            ],
             deferInline: compact || goalCommand,
             providerThread: runningProviderThread,
             budget,
@@ -1985,6 +2039,21 @@ export const layer: Layer.Layer<
                 }),
             persist: persistHandoff,
           });
+          const contextAttachment = yield* readProviderSwitchAttachment(
+            projectionStore,
+            projection,
+            pendingAttachments,
+            deliveredItemIds,
+          );
+          const file =
+            contextAttachment !== undefined && run.providerInstanceId === MESH_CODEX.instanceId
+              ? yield* saveProviderSwitchAttachment(
+                  fileSystem,
+                  config.attachmentsDir,
+                  projection.thread.id,
+                  contextAttachment,
+                )
+              : undefined;
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
           const start = compact ? session.compactThread! : session.startTurn;
           // Like history, the side chat context waits for a turn that sends a prompt.
@@ -1992,7 +2061,11 @@ export const layer: Layer.Layer<
             sideChatHandoff === undefined || compact || goalCommand
               ? ""
               : sideChatHandoff.summaryText;
-          const context = [delivery.context, sideChatContext, restartNote]
+          const attachmentNote =
+            contextAttachment === undefined
+              ? ""
+              : `Read the attached ${contextAttachment.name} for messages exchanged while this model source was away. Continue from the latest user message below.`;
+          const context = [delivery.context, sideChatContext, restartNote, attachmentNote]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -2006,6 +2079,11 @@ export const layer: Layer.Layer<
                   (missed) =>
                     !turnInput.message.attachments.some((current) => current.id === missed.id),
                 );
+          const attachments = [
+            ...missedAttachments,
+            ...turnInput.message.attachments,
+            ...(file === undefined ? [] : [file]),
+          ];
           // Like pending history, pending images need a prompt; native resume carries none.
           const prompted = context !== "" || missedAttachments.length > 0;
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
@@ -2020,10 +2098,11 @@ export const layer: Layer.Layer<
                   message: {
                     ...turnInput.message,
                     text,
-                    ...(missedAttachments.length === 0
-                      ? {}
-                      : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
+                    attachments,
                   },
+                  ...(contextAttachment === undefined || file !== undefined
+                    ? {}
+                    : { contextAttachment }),
                   ...(text === userText
                     ? {}
                     : { inlineContextLength: text.length - userText.length }),
@@ -2043,10 +2122,22 @@ export const layer: Layer.Layer<
             ),
           );
           // After provider acceptance, failed delivery bookkeeping must not stop live ingestion.
-          const nativeThreadId = runningProviderThread.nativeThreadRef?.nativeId;
           yield* Effect.forEach(
             [
               delivery.delivered,
+              ...(nativeThreadId === undefined
+                ? []
+                : pendingAttachments.map((handoff) =>
+                    persistHandoff({
+                      ...handoff,
+                      delivery: {
+                        nativeThreadId,
+                        status: "inline",
+                        attachmentRunId: run.id,
+                        itemIds: contextAttachment?.itemIds ?? [],
+                      },
+                    }),
+                  )),
               ...(sideChatContext === "" || sideChatHandoff === undefined || nativeThreadId == null
                 ? []
                 : [
@@ -2090,9 +2181,32 @@ export const layer: Layer.Layer<
         !noteContinuation
           ? session
           : makeDeliverySession(session, startWithHandoffs);
+      const autoWorkspace =
+        (runningRun.providerInstanceId === MESH_CODEX.instanceId ||
+          runningRun.providerInstanceId === MESH_GEMINI_WEB.instanceId) &&
+        (yield* projects.getById(projection.thread.projectId).pipe(
+          Effect.flatMap(
+            Option.match({
+              onNone: () => Effect.succeed(false),
+              onSome: (project) => {
+                if (
+                  path.resolve(project.workspaceRoot) === scratchRoot ||
+                  isAutomaticProjectRoot(config.baseDir, project.workspaceRoot, path)
+                )
+                  return Effect.succeed(true);
+                return fileSystem.realPath(scratchRoot).pipe(
+                  Effect.map((root) => path.resolve(project.workspaceRoot) === path.resolve(root)),
+                  Effect.orElseSucceed(() => false),
+                );
+              },
+            }),
+          ),
+          Effect.orElseSucceed(() => false),
+        ));
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
+        autoWorkspace,
         providerSessionId,
         session: deliverySession,
         run: runningRun,

@@ -7,11 +7,13 @@ import {
   type ChatAttachment,
   type MessageId,
   type ModelSelection,
+  type OrchestrationV2AdditionalWorkspaces,
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
   type OrchestrationV2DelegatedFrom,
   type OrchestrationV2LinkOrigin,
   type OrchestrationV2ProviderThreadNativeMetadata,
+  type OrchestrationV2RecoveredFrom,
   type OrchestrationV2ThreadProjection,
   type ProviderDriverKind,
   type ProviderInteractionMode,
@@ -93,6 +95,7 @@ export interface ThreadLaunchInput {
   readonly threadId?: ThreadId;
   readonly reuseExistingThread?: boolean;
   readonly projectId: ProjectId;
+  readonly additionalWorkspaces?: OrchestrationV2AdditionalWorkspaces | undefined;
   readonly title: string;
   readonly generateTitle?: boolean;
   readonly modelSelection: ModelSelection;
@@ -114,6 +117,7 @@ export interface ThreadLaunchInput {
   readonly linkOrigin?: OrchestrationV2LinkOrigin;
   /** The parent there, when that environment's agent delegated this as a task. */
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
+  readonly recoveredFrom?: OrchestrationV2RecoveredFrom;
 }
 
 type PreparationInput = Pick<
@@ -1365,12 +1369,18 @@ const make = Effect.gen(function* () {
                 commandId: input.commandId,
                 threadId: candidateThreadId,
                 expectedEmpty: true,
+                ...(input.additionalWorkspaces === undefined
+                  ? {}
+                  : { additionalWorkspaces: input.additionalWorkspaces }),
               })
             : threads.dispatch({
                 type: "thread.create",
                 commandId: input.commandId,
                 threadId: candidateThreadId,
                 projectId: input.projectId,
+                ...(input.additionalWorkspaces === undefined
+                  ? {}
+                  : { additionalWorkspaces: input.additionalWorkspaces }),
                 title: input.title,
                 modelSelection: input.modelSelection,
                 runtimeMode: input.runtimeMode,
@@ -1384,6 +1394,9 @@ const make = Effect.gen(function* () {
                 ...(input.delegatedFrom === undefined
                   ? {}
                   : { delegatedFrom: input.delegatedFrom }),
+                ...(input.recoveredFrom === undefined
+                  ? {}
+                  : { recoveredFrom: input.recoveredFrom }),
                 createdBy: input.createdBy,
                 creationSource: input.creationSource,
                 ...(initialMessage === undefined

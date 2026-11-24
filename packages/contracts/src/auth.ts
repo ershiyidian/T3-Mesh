@@ -557,7 +557,9 @@ export const AuthMcpAuthorizationServerMetadata = Schema.Struct({
   response_types_supported: Schema.Array(Schema.Literal("code")),
   grant_types_supported: Schema.Array(Schema.Literal("authorization_code")),
   code_challenge_methods_supported: Schema.Array(Schema.Literal("S256")),
-  token_endpoint_auth_methods_supported: Schema.Array(Schema.Literal("none")),
+  token_endpoint_auth_methods_supported: Schema.Array(
+    Schema.Literals(["none", "client_secret_post"]),
+  ),
   scopes_supported: Schema.Array(AuthEnvironmentScope),
   authorization_response_iss_parameter_supported: Schema.Boolean,
 });
@@ -584,7 +586,8 @@ export const AuthMcpRegisteredClient = Schema.Struct({
   redirect_uris: Schema.Array(Schema.String),
   grant_types: Schema.Array(Schema.Literal("authorization_code")),
   response_types: Schema.Array(Schema.Literal("code")),
-  token_endpoint_auth_method: Schema.Literal("none"),
+  token_endpoint_auth_method: Schema.Literals(["none", "client_secret_post"]),
+  client_secret: Schema.optionalKey(Schema.String),
 }).pipe(HttpApiSchema.status(201));
 export type AuthMcpRegisteredClient = typeof AuthMcpRegisteredClient.Type;
 
@@ -666,6 +669,7 @@ export const AuthMcpTokenRequest = Schema.Struct({
   redirect_uri: Schema.optionalKey(Schema.String),
   client_id: Schema.optionalKey(Schema.String),
   code_verifier: Schema.optionalKey(Schema.RedactedFromValue(Schema.String)),
+  client_secret: Schema.optionalKey(Schema.RedactedFromValue(Schema.String)),
   resource: Schema.optionalKey(Schema.String),
 }).pipe(HttpApiSchema.asFormUrlEncoded());
 export type AuthMcpTokenRequest = typeof AuthMcpTokenRequest.Type;

@@ -1,6 +1,6 @@
 import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
-import { McpSchema, Tool, Toolkit } from "effect/ai";
+import { Tool, Toolkit } from "effect/ai";
 
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolExposure from "../../McpToolExposure.ts";
@@ -17,7 +17,6 @@ const ToolSearchTool = Tool.make(McpToolExposure.TOOL_SEARCH, {
   dependencies: [McpInvocationContext.McpInvocationContext, McpToolExposure.McpToolExposure],
 })
   .annotate(Tool.Readonly, true)
-  .annotate(Tool.Destructive, false)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+  .annotate(Tool.Destructive, false);
 
 export const ToolSearchToolkit = Toolkit.make(ToolSearchTool);

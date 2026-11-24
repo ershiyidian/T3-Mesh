@@ -8,6 +8,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
+import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -24,6 +25,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
 import { subscribeChatGptHandoff } from "./provider/CodexChatGptHandoff.ts";
+import * as MeshCodexApi from "./provider/MeshCodexApi.ts";
 import {
   AcpRegistryOperationError,
   CommandId,
@@ -32,6 +34,8 @@ import {
   type AuthAccessStreamEvent,
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
+  HostResourcesSnapshot,
+  LinkedWorkspace,
   type AuthEnvironmentScope,
   type ScheduledTaskListResult,
   AuthSessionId,
@@ -1915,6 +1919,10 @@ export const layerWsRpc = (
             onSome: (root) => ({ scratchWorkspaceRoot: root }),
           }),
           newProjectsRoot: managedFolders.namedProjectsRoot,
+          automaticProjectsRoot: ManagedProjectFolders.automaticProjectsRoot(
+            config.baseDir,
+            yield* Path.Path,
+          ),
           ...(lastEventLoopStall === undefined ? {} : { lastEventLoopStall }),
           serverTime: DateTime.formatIso(yield* DateTime.now),
         };
@@ -2206,6 +2214,9 @@ export const layerWsRpc = (
                             ? {}
                             : { reuseExistingThread: input.reuseExistingThread }),
                           projectId: input.projectId,
+                          ...(input.additionalWorkspaces === undefined
+                            ? {}
+                            : { additionalWorkspaces: input.additionalWorkspaces }),
                           title: input.title,
                           ...(input.generateTitle === undefined
                             ? {}
@@ -2671,6 +2682,22 @@ export const layerWsRpc = (
           providerAuth.complete(input, currentSessionId),
         [WS_METHODS.chatGptReconnectProfile]: (input) => providerAuth.reconnectProfile(input),
         [WS_METHODS.chatGptImportProfile]: (input) => providerAuth.importProfile(input),
+        [WS_METHODS.meshCodexApiRecipient]: () =>
+          serverEnvironment.getDescriptor.pipe(
+            Effect.flatMap(({ environmentId }) => MeshCodexApi.recipient(environmentId)),
+          ),
+        [WS_METHODS.meshCodexApiUpdate]: (input) =>
+          serverEnvironment.getDescriptor.pipe(
+            Effect.flatMap(({ environmentId }) => MeshCodexApi.update(environmentId, input)),
+          ),
+        [WS_METHODS.meshCodexApiSeal]: (input) =>
+          serverEnvironment.getDescriptor.pipe(
+            Effect.flatMap(({ environmentId }) => MeshCodexApi.seal(environmentId, input)),
+          ),
+        [WS_METHODS.meshCodexApiInstall]: (input) =>
+          serverEnvironment.getDescriptor.pipe(
+            Effect.flatMap(({ environmentId }) => MeshCodexApi.install(environmentId, input)),
+          ),
         [WS_METHODS.chatGptHandoffSubscribe]: (input) =>
           subscribeChatGptHandoff(input, currentSessionId),
         [WS_METHODS.providerAuthCancel]: (input) => providerAuth.cancel(input, currentSessionId),
@@ -2702,8 +2729,67 @@ export const layerWsRpc = (
         [WS_METHODS.serverGetStorageCleanupReport]: () => storageCleanup.reports,
         [WS_METHODS.serverGetDatabaseStorage]: () => databaseStorage.status,
         [WS_METHODS.serverReclaimDatabaseSpace]: () => databaseStorage.requestReclaim,
-        [WS_METHODS.peerLinksList]: (_input) =>
-          peerLinks.list.pipe(Effect.map((links) => ({ links }))),
+        [WS_METHODS.peerLinksList]: ({ includeResources, includeWorkspaces }) =>
+          Effect.gen(function* () {
+            const links = yield* peerLinks.list;
+            if (!includeResources && !includeWorkspaces) return { links };
+            const peer = yield* PeerMcpClient.PeerMcpClient;
+            const detailedLinks = yield* Effect.forEach(
+              links,
+              (link) =>
+                Effect.gen(function* () {
+                  if (link.status !== "reachable") return link;
+                  const resources = includeResources
+                    ? peer
+                        .call({
+                          environmentId: link.environmentId,
+                          tool: "t3_environment_read",
+                          arguments: { includeResources: true },
+                          limits: { runtimeMode: "auto", interactionMode: "plan" },
+                          success: Schema.Struct({
+                            resources: Schema.optionalKey(HostResourcesSnapshot),
+                          }),
+                        })
+                        .pipe(Effect.timeout("3 seconds"), Effect.option)
+                    : Effect.succeedNone;
+                  const workspaces = includeWorkspaces
+                    ? Effect.gen(function* () {
+                        const projects: Array<typeof LinkedWorkspace.Type> = [];
+                        let cursor: number | null = 0;
+                        while (cursor !== null) {
+                          const page: {
+                            readonly projects: ReadonlyArray<typeof LinkedWorkspace.Type>;
+                            readonly nextCursor: number | null;
+                          } = yield* peer.call({
+                            environmentId: link.environmentId,
+                            tool: "t3_project_list",
+                            arguments: { cursor, limit: 100 },
+                            limits: { runtimeMode: "auto", interactionMode: "plan" },
+                            success: Schema.Struct({
+                              projects: Schema.Array(LinkedWorkspace),
+                              nextCursor: Schema.NullOr(Schema.Int),
+                            }),
+                          });
+                          projects.push(...page.projects);
+                          cursor = page.nextCursor;
+                        }
+                        return projects;
+                      }).pipe(Effect.timeout("5 seconds"), Effect.option)
+                    : Effect.succeedNone;
+                  const details = yield* Effect.all({ resources, workspaces }, { concurrency: 2 });
+                  const snapshot = Option.getOrUndefined(details.resources)?.resources;
+                  return {
+                    ...link,
+                    ...(snapshot === undefined ? {} : { resources: snapshot }),
+                    ...(Option.isSome(details.workspaces)
+                      ? { workspaces: details.workspaces.value }
+                      : {}),
+                  };
+                }),
+              { concurrency: "unbounded" },
+            );
+            return { links: detailedLinks };
+          }),
         [WS_METHODS.peerLinksLink]: (input) => peerLinks.link(input),
         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) =>
           peerLinks.unlink(environmentId).pipe(Effect.map((removed) => ({ removed }))),
@@ -2737,7 +2823,8 @@ export const layerWsRpc = (
             maxFiles: config.traceMaxFiles,
           }),
         [WS_METHODS.serverGetProcessDiagnostics]: (_input) => processDiagnostics.read,
-        [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
+        [WS_METHODS.serverGetHostResources]: ({ includeGpu }) =>
+          includeGpu ? hostResources.readWithGpu : hostResources.read,
         [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
           processResourceMonitor.readHistory(input),
         [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
@@ -3617,6 +3704,7 @@ export const layer = Layer.unwrap(
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const peerLinks = yield* PeerLinks.PeerLinks;
+    const peerMcpClient = yield* PeerMcpClient.PeerMcpClient;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
@@ -3717,6 +3805,7 @@ export const layer = Layer.unwrap(
                 ),
               ),
               Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
+              Layer.provide(Layer.succeed(PeerMcpClient.PeerMcpClient, peerMcpClient)),
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(

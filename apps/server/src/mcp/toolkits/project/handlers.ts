@@ -408,6 +408,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
           threadId,
           projectId,
           title: input.title,
+          ...(input.additionalWorkspaces === undefined
+            ? {}
+            : { additionalWorkspaces: input.additionalWorkspaces }),
           modelSelection,
           runtimeMode: startedRuntimeMode,
           interactionMode,
@@ -472,7 +475,10 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
       const page = yield* projects
         .listPage({ cursor: input.cursor ?? 0, limit: input.limit ?? 20 })
         .pipe(Effect.mapError(unavailable));
-      return { ...page, projects: page.projects.map(yield* withSavedDefaultModel) };
+      const folders = yield* ManagedProjectFolders.ManagedProjectFolders;
+      const scratchRoot = Option.getOrUndefined(yield* folders.scratchRoot);
+      const candidates = page.projects.filter((project) => project.workspaceRoot !== scratchRoot);
+      return { ...page, projects: candidates.map(yield* withSavedDefaultModel) };
     }),
   ),
   t3_project_read: McpToolAccess.reads((input) =>

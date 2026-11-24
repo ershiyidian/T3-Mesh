@@ -1,5 +1,6 @@
 import {
   AuthOrchestrationOperateScope,
+  buildRemoteOpenUrl,
   EDITORS,
   EditorId,
   EnvironmentAuthorizationError,
@@ -10,7 +11,11 @@ import {
   type AtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { parseFileUrlHref, splitFilePathPosition } from "@t3tools/shared/fileLinks";
+import {
+  parseFileUrlHref,
+  resolvePathLinkTarget,
+  splitFilePathPosition,
+} from "@t3tools/shared/fileLinks";
 import { safeDecodeURIComponent } from "@t3tools/shared/markdownLinks";
 import * as Cause from "effect/Cause";
 import * as Schema from "effect/Schema";
@@ -21,6 +26,7 @@ import { m } from "./i18n/messages";
 import { shellEnvironment } from "./state/shell";
 import { useAtomCommand } from "./state/use-atom-command";
 import { readEnvironmentScope } from "./state/session";
+import { openRemoteEditorUrl, useRemoteCapableEditors, useRemoteOpenState } from "./remoteOpen";
 
 const LAST_EDITOR_KEY = "t3code:last-editor";
 
@@ -96,10 +102,13 @@ export function useOpenInPreferredEditor(
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, {
     reportFailure: false,
   });
+  const remote = useRemoteOpenState(environmentId);
+  const remoteEditors = useRemoteCapableEditors();
   type OpenInEditorError = AtomCommandFailure<Awaited<ReturnType<typeof openInEditor>>>;
 
   return async (
     targetPath: string,
+    isFile = false,
   ): Promise<
     AtomCommandResult<
       EditorId,
@@ -118,7 +127,10 @@ export function useOpenInPreferredEditor(
         ),
       );
     }
-    if (!readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)) {
+    if (
+      remote.mode === "local-exec" &&
+      !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+    ) {
       return AsyncResult.failure(
         Cause.fail(
           new EnvironmentAuthorizationError({
@@ -128,20 +140,50 @@ export function useOpenInPreferredEditor(
         ),
       );
     }
-    const editor = resolveAndPersistPreferredEditor(availableEditors);
-    if (!editor) {
-      return AsyncResult.failure(
+    const usableEditors =
+      remote.mode === "remote-unavailable"
+        ? []
+        : remote.mode === "remote-links"
+          ? remoteEditors
+          : availableEditors;
+    const unavailable = () =>
+      AsyncResult.failure<EditorId, PreferredEditorUnavailableError>(
         Cause.fail(
           new PreferredEditorUnavailableError({
             environmentId,
             targetPath,
-            availableEditorIds: availableEditors,
+            availableEditorIds: usableEditors,
           }),
         ),
       );
-    }
+    const editor = resolveAndPersistPreferredEditor(usableEditors);
+    if (!editor) return unavailable();
     const uri = /^file:\/\//iu.test(targetPath) ? parseFileUrlHref(targetPath) : null;
     const { line, column } = uri ? splitFilePathPosition("", uri.hash) : {};
+    if (remote.mode === "remote-links") {
+      const target = uri
+        ? { path: safeDecodeURIComponent(uri.path), line, column }
+        : splitFilePathPosition(
+            projectRoot ? resolvePathLinkTarget(targetPath, projectRoot) : targetPath,
+          );
+      const url = buildRemoteOpenUrl({
+        editor,
+        ...remote.host,
+        absolutePath: target.path,
+        isFile: isFile || uri !== null,
+        ...(target.line === undefined
+          ? {}
+          : {
+              position: {
+                line: target.line,
+                ...(target.column === undefined ? {} : { column: target.column }),
+              },
+            }),
+      });
+      return url !== undefined && (await openRemoteEditorUrl(url))
+        ? AsyncResult.success(editor)
+        : unavailable();
+    }
     const result = await openInEditor({
       environmentId,
       input: {

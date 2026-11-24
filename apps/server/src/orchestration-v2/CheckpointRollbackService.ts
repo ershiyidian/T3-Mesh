@@ -196,6 +196,13 @@ export const layer: Layer.Layer<
                 targetTurn === undefined ||
                 targetTurn.providerThreadId !== providerThread.id
               ) {
+                if (providerThread.driver === "acpRegistry") {
+                  return {
+                    type: "thread_start" as const,
+                    checkpointId: checkpoint.id,
+                    appRunOrdinal: targetOrdinal,
+                  };
+                }
                 return yield* new CheckpointRollbackExecutionError({
                   reason: "provider-turn-unavailable",
                   threadId: input.threadId,

@@ -8,6 +8,18 @@ import * as HttpApiMiddleware from "effect/http-api/HttpApiMiddleware";
 import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
 import * as HttpServerRespondable from "effect/http/HttpServerRespondable";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import {
+  MeshCheckpointBackup,
+  MeshCheckpointBackupConfiguration,
+  MeshCheckpointBackupId,
+  MeshCheckpointBackupRestoreInput,
+  MeshCheckpointBackupTarget,
+  MeshContinuationError,
+  MeshContinuationExportInput,
+  MeshContinuationManifest,
+  MeshContinuationRestoreInput,
+  MeshContinuationRestoreResult,
+} from "./meshContinuation.ts";
 
 import {
   AuthAccessTokenResult,
@@ -1072,6 +1084,63 @@ class EnvironmentWebhooksHttpApi extends HttpApiGroup.make("webhooks")
   .add(HttpApiEndpoint.patch("webhookPatch", WEBHOOK_PATH, webhookEndpoint))
   .add(HttpApiEndpoint.get("webhookGet", WEBHOOK_PATH, webhookEndpoint)) {}
 
+class EnvironmentMeshContinuationHttpApi extends HttpApiGroup.make("meshContinuation")
+  .add(
+    HttpApiEndpoint.post("exportCheckpoint", "/api/mesh/checkpoints/export", {
+      headers: OptionalBearerHeaders,
+      payload: MeshContinuationExportInput,
+      success: MeshContinuationManifest,
+      error: [EnvironmentHttpCommonError, MeshContinuationError.pipe(HttpApiSchema.status(400))],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("restoreCheckpoint", "/api/mesh/checkpoints/restore", {
+      headers: OptionalBearerHeaders,
+      payload: MeshContinuationRestoreInput,
+      success: MeshContinuationRestoreResult,
+      error: [EnvironmentHttpCommonError, MeshContinuationError.pipe(HttpApiSchema.status(400))],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("getBackupTarget", "/api/mesh/checkpoints/backup-target/:threadId", {
+      headers: OptionalBearerHeaders,
+      params: Schema.Struct({ threadId: ThreadId }),
+      success: MeshCheckpointBackupConfiguration,
+      error: [EnvironmentHttpCommonError, MeshContinuationError.pipe(HttpApiSchema.status(400))],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.put("setBackupTarget", "/api/mesh/checkpoints/backup-target", {
+      headers: OptionalBearerHeaders,
+      payload: MeshCheckpointBackupTarget,
+      success: MeshCheckpointBackupTarget,
+      error: [EnvironmentHttpCommonError, MeshContinuationError.pipe(HttpApiSchema.status(400))],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("listBackups", "/api/mesh/checkpoints/backups", {
+      headers: OptionalBearerHeaders,
+      success: Schema.Array(MeshCheckpointBackup),
+      error: [EnvironmentHttpCommonError, MeshContinuationError.pipe(HttpApiSchema.status(400))],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("restoreBackup", "/api/mesh/checkpoints/restore-backup", {
+      headers: OptionalBearerHeaders,
+      payload: MeshCheckpointBackupRestoreInput,
+      success: MeshContinuationRestoreResult,
+      error: [EnvironmentHttpCommonError, MeshContinuationError.pipe(HttpApiSchema.status(400))],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("discardBackup", "/api/mesh/checkpoints/discard-backup", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({ id: MeshCheckpointBackupId }),
+      success: HttpApiSchema.NoContent,
+      error: [EnvironmentHttpCommonError, MeshContinuationError.pipe(HttpApiSchema.status(400))],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
+
 export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentMetadataHttpApi)
   .add(EnvironmentAuthHttpApi)
@@ -1079,6 +1148,7 @@ export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentOrchestrationHttpApi)
   .add(EnvironmentPullRequestsHttpApi)
   .add(EnvironmentProjectsHttpApi)
+  .add(EnvironmentMeshContinuationHttpApi)
   .add(EnvironmentVoiceHttpApi)
   .add(EnvironmentConnectHttpApi)
   .add(EnvironmentWebhooksHttpApi) {}

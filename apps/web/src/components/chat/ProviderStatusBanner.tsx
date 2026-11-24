@@ -1,4 +1,5 @@
 import {
+  MESH_GEMINI_WEB,
   type EnvironmentId,
   type ProviderInstanceId,
   type ServerProvider,
@@ -94,6 +95,7 @@ export function useProviderStatusBannerDismissed(bannerKey: string | null): bool
 
 export function hasProviderSetup(status: ServerProvider): boolean {
   return (
+    status.instanceId === MESH_GEMINI_WEB.instanceId ||
     status.driver === "antigravity" ||
     status.setup?.canAuthenticate === true ||
     status.setup?.canInstall === true
@@ -117,7 +119,7 @@ export function getProviderStatusMessage(
   if (!status.installed && hasProviderSetup(status)) {
     return resolve(
       msg("Open provider setup to install {provider} on this environment.", {
-        provider: formatProviderDriverKindLabel(status.driver),
+        provider: providerName,
       }),
     );
   }

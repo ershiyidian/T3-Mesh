@@ -395,7 +395,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
               <View collapsable={false} className="overflow-hidden rounded-[28px] bg-grouped-card">
                 <NavigationRow
                   className="bg-grouped-card"
-                  title={gt("No project")}
+                  title={gt("Auto")}
                   subtitle={gt("Start a task without a project")}
                   disabled={!canStartScratch}
                   onPress={() => void startScratch()}
@@ -413,7 +413,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
               <View collapsable={false} className="overflow-hidden rounded-[24px] bg-grouped-card">
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={gt("No project")}
+                  accessibilityLabel={gt("Auto")}
                   disabled={!canStartScratch}
                   onPress={() => void startScratch()}
                   className={cn(
@@ -431,7 +431,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                   </View>
                   <View className="min-w-0 flex-1">
                     <Text className="text-base font-t3-bold leading-snug">
-                      <T>No project</T>
+                      <T>Auto</T>
                     </Text>
                     <Text className="text-xs leading-snug text-foreground-muted" numberOfLines={1}>
                       <T>Start a task without a project</T>
@@ -484,7 +484,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                   {canStartScratch ? (
                     <View>
                       <Button
-                        label={gt("Start without a project")}
+                        label={gt("Let the model choose workspaces")}
                         tone="secondary"
                         onPress={() => void startScratch()}
                       />
@@ -511,7 +511,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
                   {canStartScratch ? (
                     <View>
                       <Button
-                        label={gt("Start without a project")}
+                        label={gt("Let the model choose workspaces")}
                         tone="secondary"
                         onPress={() => void startScratch()}
                       />

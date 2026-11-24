@@ -33,6 +33,7 @@ import {
   ChatGptHandoffInput,
   ChatGptHandoffState,
 } from "./providerSetup.ts";
+import { MeshCodexApiEnvelope, MeshCodexApiRecipient, MeshCodexApiUpdate } from "./meshCodexApi.ts";
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
@@ -474,6 +475,10 @@ export const WS_METHODS = {
   providerAuthComplete: "provider.auth.complete",
   chatGptReconnectProfile: "provider.chatgpt.reconnect-profile",
   chatGptImportProfile: "provider.chatgpt.import-profile",
+  meshCodexApiRecipient: "provider.mesh-codex-api.recipient",
+  meshCodexApiUpdate: "provider.mesh-codex-api.update",
+  meshCodexApiSeal: "provider.mesh-codex-api.seal",
+  meshCodexApiInstall: "provider.mesh-codex-api.install",
   chatGptHandoffSubscribe: "provider.chatgpt.handoff.subscribe",
   providerAuthRespond: "provider.auth.respond",
   providerAuthCancel: "provider.auth.cancel",
@@ -744,6 +749,28 @@ const WsServerUpdateProviderRpc = Rpc.make(WS_METHODS.serverUpdateProvider, {
 
 const ProviderSetupRpcError = Schema.Union([ProviderSetupError, EnvironmentAuthorizationError]);
 
+const WsMeshCodexApiUpdateRpc = Rpc.make(WS_METHODS.meshCodexApiUpdate, {
+  payload: MeshCodexApiUpdate,
+  success: Schema.Void,
+  error: ProviderSetupRpcError,
+});
+
+const WsMeshCodexApiRecipientRpc = Rpc.make(WS_METHODS.meshCodexApiRecipient, {
+  payload: Schema.Struct({}),
+  success: MeshCodexApiRecipient,
+  error: ProviderSetupRpcError,
+});
+const WsMeshCodexApiSealRpc = Rpc.make(WS_METHODS.meshCodexApiSeal, {
+  payload: MeshCodexApiRecipient,
+  success: MeshCodexApiEnvelope,
+  error: ProviderSetupRpcError,
+});
+const WsMeshCodexApiInstallRpc = Rpc.make(WS_METHODS.meshCodexApiInstall, {
+  payload: MeshCodexApiEnvelope,
+  success: Schema.Void,
+  error: ProviderSetupRpcError,
+});
+
 const WsProviderConsumeResetCreditRpc = Rpc.make(WS_METHODS.providerConsumeResetCredit, {
   payload: ProviderConsumeResetCreditInput,
   success: ProviderConsumeResetCreditResult,
@@ -885,7 +912,10 @@ const WsServerReclaimDatabaseSpaceRpc = Rpc.make(WS_METHODS.serverReclaimDatabas
 });
 
 const WsPeerLinksListRpc = Rpc.make(WS_METHODS.peerLinksList, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({
+    includeResources: Schema.optionalKey(Schema.Boolean),
+    includeWorkspaces: Schema.optionalKey(Schema.Boolean),
+  }),
   success: Schema.Struct({ links: Schema.Array(PeerLinkSummary) }),
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
 });
@@ -1020,7 +1050,7 @@ const WsServerGetProcessDiagnosticsRpc = Rpc.make(WS_METHODS.serverGetProcessDia
 });
 
 const WsServerGetHostResourcesRpc = Rpc.make(WS_METHODS.serverGetHostResources, {
-  payload: Schema.Struct({}),
+  payload: Schema.Struct({ includeGpu: Schema.optionalKey(Schema.Boolean) }),
   success: HostResourcesSnapshot,
   error: EnvironmentAuthorizationError,
 });
@@ -2279,6 +2309,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsProviderAuthCompleteRpc,
   WsChatGptReconnectProfileRpc,
   WsChatGptImportProfileRpc,
+  WsMeshCodexApiRecipientRpc,
+  WsMeshCodexApiUpdateRpc,
+  WsMeshCodexApiSealRpc,
+  WsMeshCodexApiInstallRpc,
   WsChatGptHandoffSubscribeRpc,
   WsProviderAuthRespondRpc,
   WsProviderAuthCancelRpc,

@@ -7,6 +7,7 @@ import {
   ThreadId,
   RunId,
   OrchestrationV2DelegatedFrom,
+  OrchestrationV2AdditionalWorkspaces,
   OrchestrationV2RunStatus,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
   RuntimeMode,
@@ -53,7 +54,8 @@ const shared = {
 };
 const ProjectListTool = Tool.make("t3_project_list", {
   ...shared,
-  description: "List projects. Pages can shift.",
+  description: "List registered workspaces. Pages can shift.",
+  dependencies: [...shared.dependencies, ManagedProjectFolders.ManagedProjectFolders],
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     cursor: Schema.optional(NonNegativeInt),
@@ -134,6 +136,11 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: Schema.optional(ProjectId),
+    additionalWorkspaces: Schema.optional(
+      OrchestrationV2AdditionalWorkspaces.annotate({
+        description: "Other workspaces to use from this thread, by environment and project ID.",
+      }),
+    ),
     scratch: Schema.optional(
       Schema.Boolean.annotate({
         description:

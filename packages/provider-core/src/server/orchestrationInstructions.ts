@@ -1,5 +1,8 @@
 import type { ProviderInteractionMode } from "@t3tools/contracts";
 
+export const T3_AUTO_WORKSPACE_INSTRUCTIONS =
+  "Workspace selection is Auto. For tasks that need an existing workspace, use t3_environment_links and t3_project_list to choose one or more projects relevant to the user's request. Ask when the target is ambiguous. Pass each selected environmentId and projectId to workspace tools. Use t3_thread_configure to save a selection with full access. In other modes, ask the user to approve a change in the thread's Workspaces menu. For conversation that needs no workspace, continue without searching.";
+
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 export const T3_CODE_ORCHESTRATION_SECTIONS: ReadonlyArray<string> = [
   `## T3 Code orchestration
@@ -13,7 +16,7 @@ Ordinary coding tasks need no T3 tools.
 - As a subagent or child, do the work yourself. Start no subagents unless your task says to.`,
   `- \`t3_thread_launch\` and \`create_threads\` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set \`workspaceStrategy\`. Honor a requested base. Otherwise independent work uses the default branch as \`remote/branch\` with \`startFromOrigin:true\`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No \`workspaceStrategy\`: project root, not your worktree.
 - Given a thread id, \`t3_thread_read\` it before you answer about it. Asked to settle a thread, this one too: \`t3_thread_organize\`.
-- Another machine: \`t3_environment_links\` lists linked ones. Pass its \`environmentId\` and that machine's \`threadId\` to T3 tools.
+- Another machine: \`t3_environment_links\` lists linked ones. Use \`t3_project_list\` on relevant environments and choose the workspaces the task needs. For workspace tools pass both \`environmentId\` and \`projectId\`, even when projects share a name. For thread tools use that environment's \`threadId\`.
 - Unlinked ("delegate this to my vps"): \`t3_environment_link\` with a \`hint\` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
 - In your reply, mention a thread by its \`link\`, verbatim, never a plain title or bare id.
 - A login, token, PIN, pairing code or sudo password only the user can give: call \`request_secret\`, not a chat ask or a handoff. Not for access you have. Sudo: if \`sudo -n <cmd>\` needs a password, use \`delivery: "file"\` and run \`sudo -S -p '' <cmd> < "$file"\`; the password takes stdin, so give other input as a file argument. Asked only to schedule: \`schedule_task\` without running its prompt.

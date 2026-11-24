@@ -366,23 +366,23 @@ function RemoteSubagentRow(props: {
  * The thread on a linked environment whose agent delegated this one. It opens
  * there when this client is connected to that environment.
  */
-function DelegatedFromRow(props: {
-  readonly delegatedFrom: OrchestrationV2DelegatedFrom;
+function RemoteSourceThreadRow(props: {
+  readonly source: OrchestrationV2DelegatedFrom;
+  readonly recovered: boolean;
   readonly fallbackLabel: string | undefined;
   readonly anyInstanceBadge: boolean;
 }) {
   const gt = useGT();
   const navigate = useNavigate();
   const router = useRouter();
-  const { delegatedFrom } = props;
-  const environment = useEnvironment(delegatedFrom.environmentId);
-  const parentRef = scopeThreadRef(delegatedFrom.environmentId, delegatedFrom.threadId);
-  // The title it had at delegation, until this client sees the parent itself.
+  const { source } = props;
+  const environment = useEnvironment(source.environmentId);
+  const parentRef = scopeThreadRef(source.environmentId, source.threadId);
   const parent = useQuietThreadShell(parentRef);
   const readParent = useAtomCommand(threadTitlesRead);
   const [opening, setOpening] = useState(false);
   const label = environment?.label ?? props.fallbackLabel;
-  const title = parent?.title ?? delegatedFrom.title;
+  const title = parent?.title ?? source.title;
   // The parent may have been deleted there since delegation, and the shell can't
   // tell a deleted parent from one this client never loaded, so ask its environment.
   const openParent = async () => {
@@ -390,8 +390,8 @@ function DelegatedFromRow(props: {
     setOpening(true);
     const location = router.latestLocation;
     const result = await readParent({
-      environmentId: delegatedFrom.environmentId,
-      input: { threadIds: [delegatedFrom.threadId] },
+      environmentId: source.environmentId,
+      input: { threadIds: [source.threadId] },
     });
     setOpening(false);
     // The read can outlast the user's stay on this thread; a late answer must not pull them back.
@@ -401,7 +401,7 @@ function DelegatedFromRow(props: {
       return;
     }
     // Deleted and unknown threads are absent from the titles.
-    if (result.value[delegatedFrom.threadId] === undefined) {
+    if (result.value[source.threadId] === undefined) {
       toastManager.add({ type: "info", title: gt("The parent thread was deleted") });
       return;
     }
@@ -450,15 +450,19 @@ function DelegatedFromRow(props: {
           <LineageTooltipContent
             title={title}
             hint={
-              environment === null
-                ? label
-                  ? gt("Delegated from {label}. Connect to it to open the parent thread.", {
-                      label,
-                    })
-                  : gt(
-                      "Delegated from a linked environment. Connect to it to open the parent thread.",
-                    )
-                : gt("Open parent agent on {label}", { label: environment.label })
+              props.recovered
+                ? environment === null
+                  ? gt("Connect the original node to open this conversation.")
+                  : gt("Open original conversation")
+                : environment === null
+                  ? label
+                    ? gt("Delegated from {label}. Connect to it to open the parent thread.", {
+                        label,
+                      })
+                    : gt(
+                        "Delegated from a linked environment. Connect to it to open the parent thread.",
+                      )
+                  : gt("Open parent agent on {label}", { label: environment.label })
             }
           />
         </TooltipPopup>
@@ -657,6 +661,7 @@ export function ThreadRelationshipsPanel(props: {
 
   // A linked environment's agent may have delegated this thread from there.
   const delegatedFrom = currentThread?.delegatedFrom;
+  const remoteSource = currentThread?.recoveredFrom ?? delegatedFrom;
 
   const lineageVisible =
     props.showLineage &&
@@ -666,7 +671,7 @@ export function ThreadRelationshipsPanel(props: {
       runningCount > 0 ||
       remoteActive.length > 0 ||
       remotePrevious.length > 0 ||
-      delegatedFrom !== undefined ||
+      remoteSource !== undefined ||
       // Disconnect lives in this heading, so a thread with only side chats still shows it.
       (canDetach && sideChats.length > 0));
   const sideChatsVisible = props.showSideChats && sideChats.length > 0;
@@ -1040,7 +1045,7 @@ export function ThreadRelationshipsPanel(props: {
             related.length > 0 ||
             active.length > 0 ||
             remoteActive.length > 0 ||
-            delegatedFrom !== undefined
+            remoteSource !== undefined
           }
           data-thread-relationships-panel
           actions={
@@ -1069,10 +1074,11 @@ export function ThreadRelationshipsPanel(props: {
             ) : null
           }
         >
-          {delegatedFrom === undefined ? null : (
+          {remoteSource === undefined ? null : (
             <ThreadLineageRowList hiddenCount={0} onShowMore={() => {}}>
-              <DelegatedFromRow
-                delegatedFrom={delegatedFrom}
+              <RemoteSourceThreadRow
+                source={remoteSource}
+                recovered={currentThread?.recoveredFrom !== undefined}
                 fallbackLabel={currentThread?.linkOrigin?.label}
                 anyInstanceBadge={hasInstanceBadge(providerEntries)}
               />

@@ -1,14 +1,18 @@
-import { useGT } from "gt-react-native";
+import { T, useGT } from "gt-react-native";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
-import { useNavigation } from "@react-navigation/native";
+import { type StaticScreenProps, useNavigation } from "@react-navigation/native";
 import { useAtomValue } from "@effect/atom-react";
 import { managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { useRef, useState } from "react";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SettingsScreen } from "./components/SettingsScreen";
+import { SettingsSection } from "./components/SettingsSection";
+import { ListActionRow } from "../../components/ui/ListActionRow";
+import { AppText as Text } from "../../components/ui/AppText";
+import { useCheckpointEnvironments } from "../../state/meshCheckpoints";
 import { CloudEnvironmentRows } from "../connection/CloudEnvironmentRows";
 import { LocalEnvironmentList } from "../connection/LocalEnvironmentList";
 import { PullRequestRoutingSettings } from "../connection/PullRequestRoutingSettings";
@@ -26,7 +30,9 @@ import {
 
 const SHOWCASE_ENABLED = process.env.EXPO_PUBLIC_SHOWCASE === "1";
 
-export function SettingsEnvironmentsRouteScreen() {
+export function SettingsEnvironmentsRouteScreen({
+  route,
+}: StaticScreenProps<{ readonly backupSource: ScopedThreadRef } | undefined>) {
   const gt = useGT();
   const {
     connectedEnvironments,
@@ -37,6 +43,17 @@ export function SettingsEnvironmentsRouteScreen() {
   } = useRemoteConnections();
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
+  const backupSource = route.params?.backupSource;
+  const backupDestinations = useCheckpointEnvironments(
+    backupSource
+      ? connectedEnvironments.filter(
+          (environment) =>
+            environment.environmentId !== backupSource.environmentId &&
+            environment.isEnabled &&
+            environment.connectionState === "connected",
+        )
+      : [],
+  );
   const environmentSections = splitEnvironmentSections({
     connectedEnvironments,
     cloudEnvironments: null,
@@ -62,6 +79,37 @@ export function SettingsEnvironmentsRouteScreen() {
     await refreshRelayEnvironments();
     cloudRefreshPendingRef.current = false;
     setIsRefreshingCloud(false);
+  }
+
+  if (backupSource) {
+    return (
+      <SettingsScreen title={gt("Session backups")}>
+        <ScrollView
+          contentInsetAdjustmentBehavior="automatic"
+          contentContainerClassName="px-5 pt-4"
+        >
+          <SettingsSection title={gt("Backup environment")}>
+            {backupDestinations.map((environment) => (
+              <ListActionRow
+                key={environment.environmentId}
+                label={environment.environmentLabel}
+                onPress={() =>
+                  navigation.navigate("SettingsEnvironmentDetail", {
+                    environmentId: environment.environmentId,
+                    backupSource,
+                  })
+                }
+              />
+            ))}
+            {backupDestinations.length === 0 ? (
+              <Text className="px-4 py-3 text-sm text-foreground-muted">
+                <T>No environments connected yet.</T>
+              </Text>
+            ) : null}
+          </SettingsSection>
+        </ScrollView>
+      </SettingsScreen>
+    );
   }
 
   const openEnvironment = (environmentId: EnvironmentId) => {

@@ -435,12 +435,12 @@ function makeMutableServerSettingsService(
           yield* PubSub.publish(changes, next);
           return next;
         }),
-      updateProviderInstance: (mutation, patch = {}) =>
+      updateProviderInstance: (change, patch = {}) =>
         Effect.gen(function* () {
           const current = yield* Ref.get(settingsRef);
           const next = ServerSettingsModule.applyProviderInstanceMutation(
             applyServerSettingsPatch(current, patch),
-            mutation,
+            typeof change === "function" ? change(current) : change,
           );
           encodeServerSettings(next);
           yield* Ref.set(settingsRef, next);

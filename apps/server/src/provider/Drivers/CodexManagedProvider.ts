@@ -14,6 +14,8 @@ import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneratio
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { chatGptModels } from "../CodexChatGptModels.ts";
 import { makeCodexManagedRuntime } from "../CodexManagedRuntime.ts";
+import { makeCodexWorkspaceTools } from "../CodexWorkspaceTools.ts";
+import { makeCodexNativeTools } from "../CodexNativeTools.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import { createCodexAdapterV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import {
@@ -46,6 +48,17 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     enabled,
     config,
     environment: yield* mergeProviderInstanceEnvironment(input.environment),
+    instanceEnvironment: input.environment,
+  });
+  const workspaceTools = yield* makeCodexWorkspaceTools({
+    instanceId,
+    installation: runtime.installation,
+    homePath: runtime.homePath,
+  });
+  const nativeTools = yield* makeCodexNativeTools({
+    instanceId,
+    installation: runtime.installation,
+    homePath: runtime.homePath,
   });
   const continuationIdentity = codexContinuationIdentity(runtime.homeLayout);
   const stamp = withInstanceIdentity({
@@ -55,7 +68,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     accentColor,
     continuationGroupKey: continuationIdentity.continuationKey,
   });
-  const setup = { canAuthenticate: true, canInstall: true };
+  const setup = { canAuthenticate: !runtime.usesApiKey, canInstall: true };
   const runtimePaths = {
     homePath: runtime.homeLayout.sharedHomePath,
     shadowHomePath: runtime.homeLayout.mode === "authOverlay" ? runtime.homePath : null,
@@ -82,6 +95,28 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         message: "Set up Codex to get started.",
         auth: { status: "unauthenticated" as const },
       };
+    if (runtime.usesApiKey) {
+      return yield* runtime.resolve.pipe(
+        Effect.flatMap((effective) =>
+          checkCodexProviderStatus(effective.config, undefined, effective.environment, {
+            status: "authenticated",
+            type: "apiKey",
+            label: "API key",
+          }),
+        ),
+        Effect.map((draft) => stamp({ ...draft, setup, runtimePaths })),
+        Effect.catch((cause) =>
+          Effect.succeed({
+            ...base,
+            installed: true,
+            version: executable.value.version,
+            status: "error" as const,
+            message: cause.message,
+          }),
+        ),
+        Effect.scoped,
+      );
+    }
     const saved = yield* runtime.auth.read.pipe(Effect.orElseSucceed(() => Option.none()));
     if (Option.isSome(saved) && !saved.value.scopes.includes("chatgpt.tokens.use.direct"))
       return {
@@ -303,6 +338,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     orchestrationAdapter,
     textGeneration,
     auth: runtime.auth.controller,
+    workspaceTools: { ...workspaceTools, native: nativeTools },
     snapshotForCwd: (cwd: string) =>
       enabled
         ? resolveRuntime.pipe(

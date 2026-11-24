@@ -8,6 +8,7 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "orchestrator_capabilities",
   "delegate_task",
   "task_status",
+  "t3_mesh_catalog",
   TOOL_SEARCH,
 ]);
 
@@ -29,6 +30,7 @@ export class McpToolExposure extends Context.Service<
       query: string,
     ) => Effect.Effect<ReadonlyArray<ListedTool>>;
     readonly isListed: (providerSessionId: string, tool: string) => boolean;
+    readonly isLoaded: (sessionKey: string, tool: string) => boolean;
   }
 >()("t3/mcp/McpToolExposure") {}
 
@@ -81,6 +83,7 @@ export const make = (
       }
       return found;
     }),
+    isLoaded: (sessionKey, tool) => loaded.get(sessionKey)?.has(tool) === true,
     isListed: (providerSessionId, tool) =>
       DIRECT_TOOLS.has(tool) || loaded.get(providerSessionId)?.has(tool) === true,
   });

@@ -1,8 +1,10 @@
 import {
-  defaultInstanceIdForDriver,
+  MESH_GEMINI_WEB,
+  MESH_SOURCES,
   ProviderDriverKind,
   ProviderInstanceId,
   providerInstanceConfigEnabledFlag,
+  resolveMeshSourceInstance,
   resolveProviderInstanceEnabled,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
@@ -22,7 +24,7 @@ import * as Stream from "effect/Stream";
 import * as ManagedProviders from "../policy/managedProviders.ts";
 import * as Settings from "../serverSettings.ts";
 import * as SecretResolver from "../secrets/SecretResolver.ts";
-import { BUILT_IN_DRIVERS, type BuiltInDriversEnv } from "./builtInDrivers.ts";
+import { MESH_DRIVERS, type BuiltInDriversEnv } from "./builtInDrivers.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderOrchestrationAdapterInfrastructure from "./ProviderOrchestrationAdapterInfrastructure.ts";
@@ -55,16 +57,14 @@ type ProviderInstanceRegistryHydrationEnv =
 export const deriveProviderInstanceConfigMap = (
   settings: ServerSettings,
 ): ProviderInstanceConfigMap => {
-  const merged: Record<string, ProviderInstanceConfig> = { ...settings.providerInstances };
+  const merged: Record<string, ProviderInstanceConfig> = Object.fromEntries(
+    MESH_SOURCES.map((source) => [
+      source.instanceId,
+      resolveMeshSourceInstance(source, settings.providerInstances),
+    ]),
+  );
 
-  for (const driver of BUILT_IN_DRIVERS) {
-    if (driver.metadata.hasDefaultInstance === false) continue;
-    const instanceId = defaultInstanceIdForDriver(driver.driverKind);
-    if (instanceId in merged) continue;
-    merged[instanceId] = { driver: driver.driverKind };
-  }
-
-  // Probe project-enabled instances even if disabled machine-wide; project threads can still route to them.
+  // Project overrides apply to registered product sources.
   for (const overrides of Object.values(settings.projectSettingsOverrides)) {
     for (const [rawInstanceId, projectOverride] of Object.entries(
       overrides?.providerInstances ?? {},
@@ -179,11 +179,40 @@ export const layer: Layer.Layer<
 > = Layer.unwrap(
   Effect.gen(function* () {
     const serverSettings = yield* Settings.ServerSettingsService;
-    yield* seedDevReplayInstance().pipe(
-      Effect.catchCause((cause) => Effect.logWarning("Dev replay agent unavailable", cause)),
-    );
     // Subscribe before the seed read so saves during registry construction are queued.
     const settingsChanges = yield* serverSettings.subscribeChanges;
+    const host = yield* HostProcess.Environment;
+    const geminiAgent = host.T3CODE_GEMINI_AGENT_PATH;
+    const geminiNode = host.T3CODE_GEMINI_NODE_PATH;
+    if (geminiAgent && geminiNode) {
+      yield* Effect.gen(function* () {
+        const saved = (yield* serverSettings.getSettings).providerInstances[
+          MESH_GEMINI_WEB.instanceId
+        ];
+        const config = saved?.config as
+          | { commandPath?: string; commandArgs?: readonly string[] }
+          | undefined;
+        if (config?.commandPath === geminiNode && config.commandArgs?.[0] === geminiAgent) return;
+        yield* serverSettings.updateProviderInstance({
+          operation: "upsert",
+          instanceId: MESH_GEMINI_WEB.instanceId,
+          instance: {
+            ...saved,
+            driver: MESH_GEMINI_WEB.driver,
+            displayName: MESH_GEMINI_WEB.displayName,
+            config: {
+              ...MESH_GEMINI_WEB.config,
+              commandPath: geminiNode,
+              commandArgs: [geminiAgent],
+            },
+          },
+        });
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logError("Could not configure the Gemini Web provider.", cause),
+        ),
+      );
+    }
     const initialSettings: ServerSettings | undefined = yield* serverSettings.getSettings.pipe(
       Effect.orElseSucceed(() => undefined),
     );
@@ -195,12 +224,12 @@ export const layer: Layer.Layer<
     // Drivers launch from the host environment, minus launch overrides a policy ignores.
     const hostEnvironment = ManagedProviders.providerHostEnvironment(
       serverSettings.managedPolicy,
-      yield* HostProcess.Environment,
+      host,
     );
     // Instances of drivers the policy leaves out stay listed, as unavailable, so their threads
     // explain why instead of losing their provider.
     const layerMutable = ProviderInstanceRegistry.layer({
-      drivers: BUILT_IN_DRIVERS,
+      drivers: MESH_DRIVERS,
       configMap: initialConfigMap,
       blockedReason: (driver) =>
         ManagedProviders.disallowedDriverReason(serverSettings.managedPolicy, driver),

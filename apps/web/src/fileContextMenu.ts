@@ -1,11 +1,13 @@
 import {
   EDITORS,
+  buildRemoteOpenUrl,
   type ContextMenuItem,
   type EditorId,
   type EnvironmentId,
 } from "@t3tools/contracts";
 
 import { resolveDiffPathForWorkspace } from "./diffFileActions";
+import { openRemoteEditorUrl, useRemoteCapableEditors, useRemoteOpenState } from "./remoteOpen";
 import {
   revealInFileExplorerLabelForKind,
   revealInFileExplorerLabelForOs,
@@ -98,12 +100,20 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const resolve = useMessages();
+  const remote = useRemoteOpenState(environmentId);
+  const remoteEditors = useRemoteCapableEditors();
 
-  const availableEditors = serverConfig?.availableEditors ?? [];
+  const availableEditors =
+    remote.mode === "remote-unavailable"
+      ? []
+      : remote.mode === "remote-links"
+        ? remoteEditors
+        : (serverConfig?.availableEditors ?? []);
   const capabilities: FileContextMenuCapabilities = {
     // WSL can reveal in Windows Explorer despite reporting Linux; use server wording.
     revealLabel:
       environmentId !== null &&
+      remote.mode === "local-exec" &&
       serverConfig?.shellRevealInFileManager === true &&
       serverConfig.availableEditors.includes("file-manager")
         ? serverConfig.shellRevealInFileManagerKind === undefined
@@ -128,11 +138,16 @@ export function useFileContextMenu(environmentId: EnvironmentId | null) {
         : (action.slice("editor:".length) as EditorId);
     if (action !== "open" && !reveal && !capabilities.editorIds.includes(editor)) return;
 
-    const result = await openInEditor({
-      environmentId,
-      input: { cwd: absolutePath, editor, ...(reveal ? { reveal: true } : {}) },
-    });
-    if (result._tag !== "Failure") return;
+    if (remote.mode === "remote-links") {
+      const url = buildRemoteOpenUrl({ editor, ...remote.host, absolutePath, isFile: true });
+      if (url !== undefined && (await openRemoteEditorUrl(url))) return;
+    } else if (remote.mode === "local-exec") {
+      const result = await openInEditor({
+        environmentId,
+        input: { cwd: absolutePath, editor, ...(reveal ? { reveal: true } : {}) },
+      });
+      if (result._tag !== "Failure") return;
+    }
     toastManager.add({
       type: "error",
       title:

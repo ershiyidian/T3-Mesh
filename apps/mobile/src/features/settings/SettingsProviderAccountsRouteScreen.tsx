@@ -9,6 +9,8 @@ import {
 import {
   AuthProvidersManageScope,
   isManagedDriverAllowed,
+  MESH_GEMINI_WEB,
+  MESH_SOURCES,
   type ProviderAuthResponse,
   type ServerProvider,
 } from "@t3tools/contracts";
@@ -34,8 +36,6 @@ import { ListActionRow as SettingsActionRow } from "../../components/ui/ListActi
 import { useSettingsEnvironmentMenu } from "./components/SettingsEnvironmentFilterHeader";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
-import { AddClaudeAccount, ClaudeAccount } from "./ClaudeAccounts";
-import { CLAUDE_DRIVER } from "./claude-accounts";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
 export function SettingsProviderAccountsRouteScreen() {
@@ -94,14 +94,7 @@ function EnvironmentProviders({
   readonly providers: ReadonlyArray<ServerProvider>;
 }) {
   const accounts = providers.filter(canManageProvider);
-  // Claude has no in-app sign-in; each account is its own instance on a signed-in config folder.
-  const claudeAccounts = providers.filter(
-    (provider) => provider.driver === CLAUDE_DRIVER && !canManageProvider(provider),
-  );
-  const canAddClaude = isManagedDriverAllowed(
-    environment.serverConfig.managedPolicy,
-    CLAUDE_DRIVER,
-  );
+  const gemini = providers.find((provider) => provider.instanceId === MESH_GEMINI_WEB.instanceId);
   return (
     <>
       {accounts.map((provider, index) => (
@@ -117,10 +110,13 @@ function EnvironmentProviders({
           <T>Configure a provider with in-app sign-in in web or desktop Settings.</T>
         </Text>
       ) : null}
-      {claudeAccounts.map((provider) => (
-        <ClaudeAccount key={provider.instanceId} environment={environment} provider={provider} />
-      ))}
-      {canAddClaude ? <AddClaudeAccount environment={environment} /> : null}
+      {gemini && !gemini.installed ? (
+        <SettingsActionRow
+          icon="globe"
+          label={MESH_GEMINI_WEB.displayName}
+          onPress={() => void Linking.openURL(MESH_GEMINI_WEB.connectorsUrl)}
+        />
+      ) : null}
     </>
   );
 }
@@ -130,8 +126,10 @@ function managedProviders(
   environment: SettingsTarget,
   providersByEnvironment: ReadonlyMap<string, ReadonlyArray<ServerProvider>>,
 ) {
-  return (providersByEnvironment.get(environment.environmentId) ?? []).filter((provider) =>
-    isManagedDriverAllowed(environment.serverConfig.managedPolicy, provider.driver),
+  return (providersByEnvironment.get(environment.environmentId) ?? []).filter(
+    (provider) =>
+      MESH_SOURCES.some((source) => source.instanceId === provider.instanceId) &&
+      isManagedDriverAllowed(environment.serverConfig.managedPolicy, provider.driver),
   );
 }
 

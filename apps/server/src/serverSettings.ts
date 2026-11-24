@@ -251,6 +251,10 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
+type ProviderInstanceChange =
+  | ProviderInstanceMutation
+  | ((settings: ServerSettings) => ProviderInstanceMutation);
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -268,7 +272,7 @@ export class ServerSettingsService extends Context.Service<
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     readonly updateProviderInstance: (
-      mutation: ProviderInstanceMutation,
+      change: ProviderInstanceChange,
       patch?: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
@@ -329,9 +333,10 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       updateTestSettings((currentSettings) =>
         Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
       ),
-    updateProviderInstance: (mutation, patch = {}) =>
+    updateProviderInstance: (change, patch = {}) =>
       updateTestSettings((currentSettings) =>
         Effect.gen(function* () {
+          const mutation = typeof change === "function" ? change(currentSettings) : change;
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
           const patched = applyServerSettingsPatch(currentSettings, patch);
           return applyProviderInstanceMutation(patched, mutation);
@@ -1436,9 +1441,10 @@ const make = Effect.gen(function* () {
           Effect.as(applyServerSettingsPatch(current, patch)),
         ),
       ),
-    updateProviderInstance: (mutation, patch = {}) =>
+    updateProviderInstance: (change, patch = {}) =>
       updateAndPersistSettings(patch, (current) =>
         Effect.gen(function* () {
+          const mutation = typeof change === "function" ? change(current) : change;
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
           const patched = applyServerSettingsPatch(current, patch);

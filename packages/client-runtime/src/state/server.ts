@@ -1495,6 +1495,22 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:chatgpt:import-profile",
       tag: WS_METHODS.chatGptImportProfile,
     }),
+    meshCodexApiRecipient: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:codex:api-recipient",
+      tag: WS_METHODS.meshCodexApiRecipient,
+    }),
+    meshCodexApiUpdate: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:codex:api-update",
+      tag: WS_METHODS.meshCodexApiUpdate,
+    }),
+    meshCodexApiSeal: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:codex:api-seal",
+      tag: WS_METHODS.meshCodexApiSeal,
+    }),
+    meshCodexApiInstall: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:codex:api-install",
+      tag: WS_METHODS.meshCodexApiInstall,
+    }),
     chatGptHandoffState: createEnvironmentSubscriptionAtomFamily(runtime, {
       label: "environment-data:chatgpt:handoff",
       sensitiveInput: true,

@@ -250,6 +250,7 @@ export const make = Effect.gen(function* () {
       threadRestartContinuation: true,
       projectSettingsOverrides: true,
       projectProviderInstanceOverrides: true,
+      meshCodexApiSharing: true,
       threadSnooze: true,
       threadForceStop: true,
       environmentThemes: true,

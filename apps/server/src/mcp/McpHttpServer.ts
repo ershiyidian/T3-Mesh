@@ -12,13 +12,16 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
 import * as Sink from "effect/Sink";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import type * as Types from "effect/Types";
 import { AiError, McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
   DeviceToolError,
+  MESH_CODEX,
   OrchestratorMcpFailure,
   PreviewAutomationError,
   ProviderInteractionMode,
@@ -40,6 +43,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import {
   type AgentThread,
@@ -48,10 +52,17 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
-import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { advertisedJsonSchema, compactAdvertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import {
+  isGeminiClient,
+  layerGeminiActivityRoute,
+  layerGeminiToolActivity,
+  withGeminiReadOnlyToolHints,
+} from "./GeminiToolHints.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
+import * as MeshFederation from "./MeshFederation.ts";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
@@ -61,6 +72,8 @@ import * as EnvironmentHandlers from "./toolkits/environment/handlers.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 import * as ThemeHandlers from "./toolkits/theme/handlers.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
+import * as WorkspaceHandlers from "./toolkits/workspace/handlers.ts";
+import { WorkspaceNativeCallTool, WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
 import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
 import * as AttachmentHandlers from "./toolkits/attachment/handlers.ts";
@@ -173,7 +186,11 @@ const normalizeMcpHttpResponse = (
 };
 
 // The first protocol is the fallback for clients that offer an unknown version.
-const mcpProtocols = [McpProtocol.v2025_06_18, McpProtocol.v2026_07_28] as const;
+const mcpProtocols = [
+  McpProtocol.v2025_06_18,
+  McpProtocol.v2025_11_25,
+  McpProtocol.v2026_07_28,
+] as const;
 
 /**
  * Effect answers 400 to a notification a sessionless protocol does not define, because it requires
@@ -273,7 +290,10 @@ const linkedEnvironmentsOff = HttpServerResponse.jsonUnsafe(
   { status: 403, headers: { "cache-control": "no-store" } },
 );
 
-const makeMcpAuthMiddleware = Effect.gen(function* () {
+const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(function* (
+  transport: "mcp" | "peer-transfer",
+  prepareNativeTools?: Effect.Effect<void>,
+) {
   const registry = yield* McpSessionRegistry.McpSessionRegistry;
   const clients = yield* Effect.serviceOption(McpClientAuthenticator);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -346,11 +366,34 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (request.headers.origin !== undefined) return HttpServerResponse.empty({ status: 403 });
     const admitted = yield* authenticateRequest(request);
     if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
-    if (yield* isUndefinedNotification(request)) return HttpServerResponse.empty({ status: 202 });
+    if (transport === "mcp" && (yield* isUndefinedNotification(request))) {
+      return HttpServerResponse.empty({ status: 202 });
+    }
+    let geminiToolsList = false;
+    if (request.method === "POST" && admitted.client !== undefined) {
+      const message = yield* Effect.orElseSucceed(request.json, () => undefined);
+      const isList = (value: unknown) =>
+        Predicate.isReadonlyObject(value) && value.method === "tools/list";
+      const isCall = (value: unknown) =>
+        Predicate.isReadonlyObject(value) && value.method === "tools/call";
+      const hasList = Array.isArray(message) ? message.some(isList) : isList(message);
+      const hasCall = Array.isArray(message) ? message.some(isCall) : isCall(message);
+      if ((hasList || hasCall) && prepareNativeTools !== undefined && canListNativeTools(admitted)) {
+        yield* prepareNativeTools;
+      }
+      if (hasList) {
+        geminiToolsList =
+          !admitted.client.linked &&
+          isGeminiClient(admitted.client.label, request.headers["user-agent"]);
+      }
+    }
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
-      Effect.map(normalizeMcpHttpResponse),
+      Effect.map((response) =>
+        geminiToolsList ? withGeminiReadOnlyToolHints(response) : response,
+      ),
+      Effect.map(transport === "mcp" ? normalizeMcpHttpResponse : (response) => response),
       Effect.map((response) =>
         linkExpiresAt === undefined
           ? response
@@ -362,11 +405,19 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       ),
     );
   }) satisfies McpAuthMiddleware;
-}).pipe(Effect.withSpan("McpHttpServer.makeAuthMiddleware"));
+});
 
-const layerMcpAuthMiddleware = HttpRouter.middleware<{
+const layerMcpAuthMiddleware = (prepareNativeTools?: Effect.Effect<void>) =>
+  HttpRouter.middleware<{
+    provides: McpInvocationContext.McpInvocationContext;
+  }>()(makeMcpAuthMiddleware("mcp", prepareNativeTools)).layer;
+
+const canListNativeTools = (scope: McpInvocationContext.McpInvocationScope | undefined) =>
+  scope?.client?.access === "full-access" && scope.client.linked !== true;
+
+export const layerPeerTransferAuthMiddleware = HttpRouter.middleware<{
   provides: McpInvocationContext.McpInvocationContext;
-}>()(makeMcpAuthMiddleware).layer;
+}>()(makeMcpAuthMiddleware("peer-transfer")).layer;
 
 /** Claude Code spills oversized results to files, losing locators; bound both text and its preferred structuredContent. */
 export const MAX_SNAPSHOT_TEXT_BYTES = 20_000;
@@ -588,6 +639,7 @@ const saveScreenshot = Effect.fn("McpHttpServer.saveScreenshot")(function* (
 
 const MAX_NAMED_ARGUMENTS = 5;
 const MAX_ARGUMENT_NAME_CHARS = 64;
+const toolArguments = Schema.Record(Schema.String, Schema.Unknown);
 
 /**
  * Rejects top-level arguments the advertised schema does not list, naming them. Nested objects stay lenient:
@@ -597,9 +649,9 @@ const advertisedArgumentsOnly = (tool: Tool.Any) => {
   const { properties } = advertisedJsonSchema(tool);
   const accepted = new Set(Predicate.isObject(properties) ? Object.keys(properties) : []);
   const acceptedText = [...accepted].join(", ") || "none";
-  return Schema.Record(Schema.String, Schema.Unknown).check(
+  return toolArguments.check(
     Schema.makeFilter((input) => {
-      const unknown = Object.keys(input).filter((key) => !accepted.has(key));
+      const unknown = Object.keys(input).filter((key) => key !== "t3TaskId" && !accepted.has(key));
       if (unknown.length === 0) return undefined;
       const named = unknown
         .slice(0, MAX_NAMED_ARGUMENTS)
@@ -619,6 +671,16 @@ const decodeAsAdvertised = <Tools extends Record<string, Tool.Any>>(
     ...Object.values(toolkit.tools).map((tool) =>
       tool.setParameters(
         advertisedArgumentsOnly(tool).pipe(
+          Schema.decodeTo(toolArguments, {
+            decode: SchemaGetter.transform(
+              (input) => {
+                if (!Predicate.isReadonlyObject(input)) return input;
+                const { t3TaskId: _taskId, ...argumentsForTool } = input;
+                return argumentsForTool;
+              },
+            ),
+            encode: SchemaGetter.passthrough(),
+          }),
           Schema.decodeTo(Schema.toCodecJson(tool.parametersSchema)),
         ),
       ),
@@ -1354,6 +1416,7 @@ const layerThemeToolkit = toolkitRegistration(ThemeToolkit, ThemeHandlers.layer)
 );
 
 export const layerProjectRegistration = toolkitRegistration(ProjectToolkit, ProjectHandlers.layer);
+const layerWorkspaceRegistration = toolkitRegistration(WorkspaceToolkit, WorkspaceHandlers.layer);
 
 export const layerAttachmentToolkit = toolkitRegistration(
   AttachmentToolkit,
@@ -1401,17 +1464,20 @@ export const layerInProcessMcpServer = McpServer.middleware<{
   { global: true },
 ).pipe(Layer.provideMerge(McpServer.McpServer.layer));
 
-export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE, RR>) =>
+export const layerMcpTransport = <RA, RE, RR>(
+  registrations: Layer.Layer<RA, RE, RR>,
+  prepareNativeTools?: Effect.Effect<void>,
+) =>
   McpServer.layerHttp({
-    name: "T3 Code",
+    name: "T3-Mesh",
     version: packageJson.version,
     path: MCP_HTTP_PATH,
     protocols: mcpProtocols,
     allowSessionTermination: true,
     registrations,
-  }).pipe(Layer.provide(layerMcpAuthMiddleware));
+  }).pipe(Layer.provide(layerMcpAuthMiddleware(prepareNativeTools)));
 
-/** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
+/** T3 Code's base registrations. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(
   layerPreviewToolkit,
   layerOrchestratorToolkit,
@@ -1446,27 +1512,292 @@ const layerToolExposure = Layer.effect(
  * the direct tools and what its `tool_search` calls loaded. Calls are never
  * gated, and every other client lists everything but `tool_search`.
  */
-const layerDeferredListing = McpServer.visibility(
-  Effect.gen(function* () {
-    const exposure = yield* McpToolExposure.McpToolExposure;
-    // Untraced: it runs once per tool on every list request.
-    return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
-      if (method !== "tools/list") return true;
-      const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
-      if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
-        return target !== McpToolExposure.TOOL_SEARCH;
+const T3_INVOKE_TOOL = "t3_invoke";
+
+/** Direct tools shown to external Gemini clients before `tool_search` loads others. */
+const GEMINI_DIRECT_TOOLS: ReadonlySet<string> = new Set([
+  "t3_mesh_catalog",
+  "t3_environment_links",
+  "t3_project_list",
+  McpToolExposure.TOOL_SEARCH,
+  T3_INVOKE_TOOL,
+]);
+
+const makeLayerDeferredListing = (nativeToolNames: ReadonlySet<string>) =>
+  McpServer.visibility(
+    Effect.gen(function* () {
+      const exposure = yield* McpToolExposure.McpToolExposure;
+      // Untraced: it runs once per tool on every list request.
+      return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
+        if (method !== "tools/list") return true;
+        const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+        const invocation = Option.getOrUndefined(scope);
+        const geminiClient =
+          invocation?.client !== undefined &&
+          !invocation.client.linked &&
+          isGeminiClient(invocation.client.label, headers["user-agent"]);
+        if (geminiClient) {
+          if (nativeToolNames.has(target)) return canListNativeTools(invocation);
+          if (GEMINI_DIRECT_TOOLS.has(target)) return true;
+          return exposure.isLoaded(invocation.client.sessionId, target);
+        }
+        if (target === T3_INVOKE_TOOL) return false;
+        if (nativeToolNames.has(target) && !canListNativeTools(invocation)) return false;
+        const providerSessionId = invocation?.thread?.providerSessionId;
+        if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
+          return target !== McpToolExposure.TOOL_SEARCH;
+        }
+        return exposure.isListed(providerSessionId, target);
+      });
+    }),
+    { global: true },
+  );
+
+const registerT3InvokeTool = Effect.fn("McpHttpServer.registerT3InvokeTool")(function* () {
+  const server = yield* McpServer.McpServer;
+  yield* server.addTool({
+    tool: new McpSchema.Tool({
+      name: T3_INVOKE_TOOL,
+      description:
+        "Invoke any T3 Code tool by exact name and JSON arguments object (especially tools found via tool_search when the client cannot dynamically refresh tools/list).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Exact T3 tool name to invoke." },
+          argumentsJson: {
+            type: "string",
+            description: "Optional JSON-encoded arguments object for the target tool.",
+          },
+        },
+        required: ["name"],
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    }),
+    annotations: Context.empty(),
+    handle: Effect.fn("McpHttpServer.t3Invoke")(function* (payload) {
+      if (!Predicate.isReadonlyObject(payload) || typeof payload.name !== "string") {
+        return new McpSchema.CallToolResult({
+          isError: true,
+          content: [{ type: "text", text: "t3_invoke requires a string `name` argument." }],
+        });
       }
-      return exposure.isListed(providerSessionId, target);
-    });
-  }),
-  { global: true },
-);
+      const targetName = payload.name.trim();
+      if (targetName.length === 0 || targetName === T3_INVOKE_TOOL) {
+        return new McpSchema.CallToolResult({
+          isError: true,
+          content: [
+            { type: "text", text: `Cannot invoke ${encodeJsonText(targetName)} via t3_invoke.` },
+          ],
+        });
+      }
+      const registeredTool = server.tools.find(({ tool }) => tool.name === targetName);
+      if (registeredTool === undefined) {
+        return new McpSchema.CallToolResult({
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Unknown tool ${encodeJsonText(targetName)}. Call tool_search to find available T3 tool names.`,
+            },
+          ],
+        });
+      }
+      let rawArgs: unknown = payload.arguments;
+      if (
+        rawArgs === undefined &&
+        typeof payload.argumentsJson === "string" &&
+        payload.argumentsJson.trim().length > 0
+      ) {
+        const parsed = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown))(
+          payload.argumentsJson,
+        );
+        if (Option.isNone(parsed)) {
+          return new McpSchema.CallToolResult({
+            isError: true,
+            content: [{ type: "text", text: "t3_invoke `argumentsJson` must be valid JSON." }],
+          });
+        }
+        rawArgs = parsed.value;
+      }
+      if (rawArgs !== undefined && !Predicate.isReadonlyObject(rawArgs)) {
+        return new McpSchema.CallToolResult({
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "t3_invoke `arguments` / `argumentsJson` must decode to a JSON object.",
+            },
+          ],
+        });
+      }
+      const toolArgs = rawArgs === undefined ? {} : rawArgs;
+      return yield* Effect.withFiber((fiber) => {
+        const client = Context.getUnsafe(fiber.context, McpSchema.McpServerClient);
+        return server.callTool({ name: targetName, arguments: toolArgs }).pipe(
+          Effect.provideService(McpSchema.McpServerClient, client),
+          Effect.catch((error) =>
+            Effect.succeed(
+              new McpSchema.CallToolResult({
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `${error.message}\nExpected inputSchema for ${targetName}: ${encodeJsonText(registeredTool.tool.inputSchema)}`,
+                  },
+                ],
+              }),
+            ),
+          ),
+        );
+      });
+    }),
+  });
+});
 
 /** Outside layerTools: the clients its budget measures never list `tool_search`. */
-export const layerToolSearch = Layer.mergeAll(
-  toolkitRegistration(ToolSearchToolkit, ToolSearchHandlers.layer),
-  layerDeferredListing,
-).pipe(Layer.provide(layerToolExposure));
+export const makeLayerToolSearch = (nativeToolNames: ReadonlySet<string> = new Set()) =>
+  Layer.mergeAll(
+    toolkitRegistration(ToolSearchToolkit, ToolSearchHandlers.layer),
+    Layer.effectDiscard(registerT3InvokeTool()),
+    makeLayerDeferredListing(nativeToolNames),
+  ).pipe(Layer.provide(layerToolExposure));
 
-export const layer = layerMcpTransport(Layer.mergeAll(layerTools, layerToolSearch));
+export const layerToolSearch = makeLayerToolSearch();
+
+const NATIVE_TOOL_REFRESH_TTL_MS = 10_000;
+
+export const makeNativeToolRegistration = Effect.fn("McpHttpServer.makeNativeToolRegistration")(
+  function* (nativeToolNames: Set<string>, refreshTtlMs = NATIVE_TOOL_REFRESH_TTL_MS) {
+    const server = yield* McpServer.McpServer;
+    const federation = yield* MeshFederation.MeshFederation;
+    const built = yield* decodeAsAdvertised(WorkspaceToolkit);
+    const services =
+      yield* Effect.context<
+        Exclude<
+          Tool.Requirements<typeof WorkspaceNativeCallTool>,
+          McpInvocationContext.McpInvocationContext
+        >
+      >();
+    const lock = yield* Semaphore.make(1);
+    const { properties } = advertisedJsonSchema(WorkspaceNativeCallTool);
+    const routedProperties = Predicate.isReadonlyObject(properties) ? properties : {};
+    const { name: _name, arguments: _arguments, ...targetProperties } = routedProperties;
+    let lastRefreshAt = -1;
+
+    return lock.withPermits(1)(
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        if (lastRefreshAt >= 0 && now - lastRefreshAt < refreshTtlMs) return;
+        const definitions = yield* federation.discoverNativeCodexTools().pipe(
+          Effect.orElseSucceed(() => []),
+        );
+        lastRefreshAt = now;
+        for (const definition of definitions) {
+          if (nativeToolNames.has(definition.name)) continue;
+          const existing = server.tools.some(({ tool }) => tool.name === definition.name);
+          if (existing) {
+            yield* Effect.logWarning("Skipping native Codex tool that collides with a T3 tool", {
+              name: definition.name,
+            });
+            continue;
+          }
+          const argumentsSchema =
+            definition.type === "custom"
+              ? { type: "string" as const, description: "Raw Codex tool input." }
+              : definition.parameters;
+          const hasEmptyObjectArguments =
+            Predicate.isReadonlyObject(argumentsSchema) &&
+            argumentsSchema.type === "object" &&
+            (!Predicate.isReadonlyObject(argumentsSchema.properties) ||
+              Object.keys(argumentsSchema.properties).length === 0);
+          const inputSchema = compactAdvertisedJsonSchema(
+            hasEmptyObjectArguments
+              ? { type: "object", properties: { ...targetProperties } }
+              : {
+                  type: "object",
+                  properties: { ...targetProperties, arguments: argumentsSchema },
+                  required: ["arguments"],
+                },
+          );
+          yield* server.addTool({
+            tool: new McpSchema.Tool({
+              name: definition.name,
+              description:
+                (definition.description ?? definition.name) +
+                " Pass workspace (from t3_mesh_catalog) or projectId + environmentId. Keep the same target when continuing a terminal.",
+              inputSchema,
+              annotations: { readOnlyHint: false, destructiveHint: true },
+            }),
+            annotations: WorkspaceNativeCallTool.annotations,
+            handle: (payload) =>
+              Effect.withFiber((fiber) => {
+                const invocation = Context.getUnsafe(
+                  fiber.context,
+                  McpInvocationContext.McpInvocationContext,
+                );
+                const cleanedPayload = Predicate.isReadonlyObject(payload)
+                  ? (({ t3TaskId: _taskId, ...rest }) => rest)(payload)
+                  : {};
+                const callPayload =
+                  hasEmptyObjectArguments && cleanedPayload.arguments === undefined
+                    ? { ...cleanedPayload, arguments: {}, name: definition.name }
+                    : { ...cleanedPayload, name: definition.name };
+                return built
+                  .handle("t3_workspace_codex_call", callPayload)
+                  .pipe(
+                    Stream.unwrap,
+                    Stream.run(Sink.last()),
+                    Effect.flatMap(Effect.fromOption),
+                    Effect.provide(services),
+                    Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+                    Effect.map(
+                      ({ encodedResult, isFailure }) =>
+                        new McpSchema.CallToolResult({
+                          structuredContent: encodedResult as Record<string, Schema.Json>,
+                          content: [
+                            { type: "text", text: encodeJsonText(encodedResult as Schema.Json) },
+                          ],
+                          isError: isFailure,
+                        }),
+                    ),
+                    Effect.mapError(
+                      () =>
+                        new McpSchema.InvalidParams({
+                          message: "Invalid native Codex tool arguments.",
+                        }),
+                    ),
+                  );
+              }),
+          });
+          nativeToolNames.add(definition.name);
+        }
+      }),
+    );
+  },
+);
+
+export const layer = Layer.unwrap(
+  Effect.sync(() => {
+    const nativeToolNames = new Set<string>();
+    let prepare: Effect.Effect<void> = Effect.void;
+    const registrations = Layer.effectDiscard(
+      makeNativeToolRegistration(nativeToolNames).pipe(
+        Effect.tap((load) =>
+          Effect.sync(() => {
+            prepare = load;
+          }),
+        ),
+      ),
+    ).pipe(Layer.provide(McpToolAccess.HandlersLayer.layer(WorkspaceHandlers.layer)));
+    return layerMcpTransport(
+      Layer.mergeAll(
+        layerTools,
+        layerWorkspaceRegistration,
+        makeLayerToolSearch(nativeToolNames),
+        layerGeminiToolActivity,
+        registrations,
+      ),
+      Effect.suspend(() => prepare),
+    ).pipe(Layer.provide(MeshFederation.layer), Layer.merge(layerGeminiActivityRoute));
+  }),
+);

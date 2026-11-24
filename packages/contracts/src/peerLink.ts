@@ -1,7 +1,14 @@
 import * as Schema from "effect/Schema";
 
 import { AuthMcpClientAccess } from "./auth.ts";
-import { EnvironmentId, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
+import {
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TurnItemId,
+} from "./baseSchemas.ts";
+import { HostResourcesSnapshot } from "./resourceTelemetry.ts";
 
 /**
  * A link from this environment to another one (the peer). This environment
@@ -26,9 +33,17 @@ export type PeerLink = typeof PeerLink.Type;
 export const PeerLinkStatus = Schema.Literals(["reachable", "unreachable", "expired"]);
 export type PeerLinkStatus = typeof PeerLinkStatus.Type;
 
+export const LinkedWorkspace = Schema.Struct({
+  id: ProjectId,
+  title: TrimmedNonEmptyString,
+  workspaceRoot: TrimmedNonEmptyString,
+});
+
 export const PeerLinkSummary = Schema.Struct({
   ...PeerLink.fields,
   status: PeerLinkStatus,
+  resources: Schema.optionalKey(HostResourcesSnapshot),
+  workspaces: Schema.optionalKey(Schema.Array(LinkedWorkspace)),
 });
 export type PeerLinkSummary = typeof PeerLinkSummary.Type;
 

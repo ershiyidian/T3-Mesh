@@ -124,7 +124,11 @@ export const layer = HttpApiBuilder.group(
             redirect_uris: client.redirectUris,
             grant_types: ["authorization_code" as const],
             response_types: ["code" as const],
-            token_endpoint_auth_method: "none" as const,
+            token_endpoint_auth_method:
+              client.clientSecret === undefined
+                ? ("none" as const)
+                : ("client_secret_post" as const),
+            ...(client.clientSecret === undefined ? {} : { client_secret: client.clientSecret }),
           })),
           Effect.tap(() => noStore),
         ),

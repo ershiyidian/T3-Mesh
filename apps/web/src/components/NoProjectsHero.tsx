@@ -36,7 +36,7 @@ export function NoProjectsHero() {
               <EmptyDescription>
                 {scratchTargetEnvironmentId === null
                   ? gt("Add a project to start your first thread.")
-                  : gt("Add a project, or start without one.")}
+                  : gt("Add a project, or let the model choose workspaces.")}
               </EmptyDescription>
               <div className="mt-6 flex justify-center gap-2">
                 <Button size="sm" onClick={() => openCommandPalette({ open: "add-project" })}>
@@ -50,7 +50,7 @@ export function NoProjectsHero() {
                     onClick={() => void startScratchThread(scratchTargetEnvironmentId)}
                   >
                     <MessageSquareDashedIcon className="size-4" />
-                    <T>Start without a project</T>
+                    <T>Auto</T>
                   </Button>
                 )}
               </div>

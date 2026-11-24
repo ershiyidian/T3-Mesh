@@ -1088,6 +1088,72 @@ export function summarizeT3ToolCalls(
           );
       break;
     }
+    case "workspace-read": {
+      const count = selected.length;
+      label = done
+        ? resolve(msg("{count, plural, one {Read a file} other {Read # files}}", { count }))
+        : resolve(
+            msg("{count, plural, one {Tried to read a file} other {Tried to read # files}}", {
+              count,
+            }),
+          );
+      break;
+    }
+    case "workspace-write": {
+      const count = selected.length;
+      label = done
+        ? resolve(msg("{count, plural, one {Wrote a file} other {Wrote # files}}", { count }))
+        : resolve(
+            msg("{count, plural, one {Tried to write a file} other {Tried to write # files}}", {
+              count,
+            }),
+          );
+      break;
+    }
+    case "workspace-exec": {
+      const count = selected.length;
+      label = done
+        ? resolve(msg("{count, plural, one {Ran a command} other {Ran # commands}}", { count }))
+        : resolve(
+            msg("{count, plural, one {Tried to run a command} other {Tried to run # commands}}", {
+              count,
+            }),
+          );
+      break;
+    }
+    case "workspace-transfer": {
+      const count = selected.length;
+      label = done
+        ? resolve(msg("{count, plural, one {Copied a file} other {Copied # files}}", { count }))
+        : resolve(
+            msg("{count, plural, one {Tried to copy a file} other {Tried to copy # files}}", {
+              count,
+            }),
+          );
+      break;
+    }
+    case "workspace-inspect": {
+      label = resolve(msg("Workspace inspection"));
+      break;
+    }
+    case "workspace-process-start": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg("{count, plural, one {Started a command} other {Started # commands}}", { count }),
+          )
+        : resolve(
+            msg(
+              "{count, plural, one {Tried to start a command} other {Tried to start # commands}}",
+              { count },
+            ),
+          );
+      break;
+    }
+    case "workspace-process": {
+      label = resolve(msg("Workspace process activity"));
+      break;
+    }
     case "environment-read": {
       const count = selected.length;
       label = done

@@ -44,6 +44,7 @@ import {
   useEffectEvent,
   useRef,
   useState,
+  type ReactElement,
   type ReactNode,
 } from "react";
 import { Pressable, ScrollView, View } from "react-native";
@@ -80,6 +81,7 @@ import {
   withRememberedModelOptions,
 } from "../../state/use-model-option-memory";
 import { ChatGptSharingStatus } from "./ChatGptSharingStatus";
+import { ThreadWorkspacesControl } from "./ThreadWorkspacesControl";
 import { environmentCatalog } from "../../connection/catalog";
 import { useEnvironmentQuery } from "../../state/query";
 import { scopedThreadKey } from "../../lib/scopedEntities";
@@ -1071,6 +1073,7 @@ function ThreadSettingsOptionsItem(props: {
 
 function ThreadSettingsMainContent(props: {
   readonly bottomInset: number;
+  readonly workspaceControl?: ReactElement | null | undefined;
   readonly onOpenSubmenu: (submenu: ThreadSettingsSubmenuPage) => void;
 }) {
   const gt = useGT();
@@ -1192,6 +1195,7 @@ function ThreadSettingsMainContent(props: {
       contentContainerStyle={{ paddingTop: 4 }}
       contentInsetAdjustmentBehavior="automatic"
       data={listItems}
+      ListHeaderComponent={props.workspaceControl}
       estimatedItemSize={ROW_MIN_HEIGHT.item}
       extraData={animationsReady}
       getItemType={(item) => item.kind}
@@ -1324,6 +1328,7 @@ type ThreadSettingsPickerStackParams = {
 
 type ThreadSettingsPickerPresentation = {
   readonly onClose: () => void;
+  readonly workspaceControl?: ReactElement | null | undefined;
 };
 
 const ThreadSettingsPickerStack = createNativeStackNavigator<ThreadSettingsPickerStackParams>();
@@ -1423,6 +1428,7 @@ function ThreadSettingsModelsScreen() {
       <ScreenContent>
         <ThreadSettingsMainContent
           bottomInset={searchToolbarInset}
+          workspaceControl={presentation.workspaceControl}
           onOpenSubmenu={(submenu) => {
             const title =
               submenu.kind === "runtime"
@@ -1460,6 +1466,7 @@ function ThreadSettingsPickerNavigator(props: ThreadSettingsPickerPresentation) 
   const gt = useGT();
   const presentation = {
     onClose: props.onClose,
+    workspaceControl: props.workspaceControl,
   };
 
   return (
@@ -1484,11 +1491,14 @@ function ThreadSettingsPickerNavigator(props: ThreadSettingsPickerPresentation) 
 }
 
 export function ThreadSettingsPickerScreen(
-  props: ThreadSettingsSessionProps & { readonly onClose: () => void },
+  props: ThreadSettingsSessionProps & ThreadSettingsPickerPresentation,
 ) {
   return (
     <ThreadSettingsSessionProvider {...props}>
-      <ThreadSettingsPickerNavigator onClose={props.onClose} />
+      <ThreadSettingsPickerNavigator
+        onClose={props.onClose}
+        workspaceControl={props.workspaceControl}
+      />
     </ThreadSettingsSessionProvider>
   );
 }
@@ -1571,6 +1581,11 @@ export function ExistingThreadSettingsRouteScreen({
         updateModelSelection({ ...modelSelection, options });
       }}
       runtimeMode={draftSettings.runtimeMode ?? selectedThread.runtimeMode}
+      workspaceControl={
+        selectedThreadDetailRef ? (
+          <ThreadWorkspacesControl threadRef={selectedThreadDetailRef} />
+        ) : null
+      }
       onUpdateRuntimeMode={(runtimeMode) => updateComposerDraftSettings(threadKey, { runtimeMode })}
       onClose={() => navigation.goBack()}
     />

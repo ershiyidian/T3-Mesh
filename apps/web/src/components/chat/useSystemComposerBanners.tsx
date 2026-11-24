@@ -2,7 +2,7 @@ import { T, msg, useGT, useMessages } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { type EnvironmentId } from "@t3tools/contracts";
+import { type EnvironmentId, type ScopedThreadRef } from "@t3tools/contracts";
 import { type EnvironmentConnectionPresentation } from "@t3tools/client-runtime/connection";
 import { useAtomValue } from "@effect/atom-react";
 import { useState } from "react";
@@ -48,6 +48,7 @@ interface SystemComposerBannersInput {
   readonly activeEnvironmentUnavailable: boolean;
   readonly activeEnvironmentUnavailableState: EnvironmentUnavailableState | null;
   readonly activeThreadEnvironmentId: EnvironmentId | null;
+  readonly recoverableThread: ScopedThreadRef | null;
   readonly serverConfig: EnvironmentPresentation["serverConfig"] | null;
   readonly hasMultipleRegisteredEnvironments: boolean;
   readonly automaticEnvironment: boolean;
@@ -64,6 +65,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     activeEnvironmentUnavailable,
     activeEnvironmentUnavailableState,
     activeThreadEnvironmentId,
+    recoverableThread,
     serverConfig,
     hasMultipleRegisteredEnvironments,
     automaticEnvironment,
@@ -219,6 +221,24 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
         ) : undefined,
         actions: (
           <>
+            {recoverableThread ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() =>
+                  void navigate({
+                    to: "/settings/connections",
+                    hash: "session-backups",
+                    search: {
+                      backupFrom: recoverableThread.environmentId,
+                      backupThread: recoverableThread.threadId,
+                    },
+                  })
+                }
+              >
+                <T>Continue on another environment</T>
+              </Button>
+            ) : null}
             {unavailableConnection.phase !== "connecting" ? (
               <Button
                 size="xs"

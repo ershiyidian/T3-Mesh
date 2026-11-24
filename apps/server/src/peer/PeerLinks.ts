@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - Node supplies the active EasyTier interface addresses.
+import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
 import {
   AuthMcpClientAccess,
   AuthMcpRegistrationError,
@@ -13,6 +16,7 @@ import {
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -34,7 +38,11 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
-import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassification";
+import {
+  isLocalLoopbackHost,
+  isPrivateNetworkHost,
+  isTailnetHost,
+} from "@t3tools/shared/hostClassification";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -104,6 +112,8 @@ export class PeerLinks extends Context.Service<
       input: PeerLinkCreateInput,
     ) => Effect.Effect<{ readonly link: PeerLink; readonly alreadyLinked: boolean }, PeerLinkError>;
     readonly list: Effect.Effect<ReadonlyArray<PeerLinkSummary>, PeerLinkError>;
+    /** Stored links for pickers that do not need a live network status. */
+    readonly listStored: Effect.Effect<ReadonlyArray<PeerLink>, PeerLinkError>;
     /** The stored link, without asking the peer whether it answers. */
     readonly get: (
       environmentId: EnvironmentId,
@@ -159,12 +169,22 @@ const failStorage = (cause: unknown) =>
     ),
   );
 
-/**
- * The base URL a peer is reached at, normalised to its origin. The pairing
- * code and then the link's token travel to it, so plain http is accepted only
- * where the network already encrypts: this machine, or a Tailscale address.
- */
-const peerOrigin = (url: string) => {
+const isOnEasyTier = (hostname: string, interfaceName: string | undefined): boolean => {
+  if (!interfaceName || !NodeNet.isIPv4(hostname) || !isPrivateNetworkHost(hostname)) {
+    return false;
+  }
+  return (NodeOS.networkInterfaces()[interfaceName] ?? []).some((entry) => {
+    if (entry.family !== "IPv4" || entry.cidr === null || entry.address === hostname) {
+      return false;
+    }
+    const subnet = new NodeNet.BlockList();
+    subnet.addSubnet(entry.address, Number(entry.cidr.split("/")[1]));
+    return subnet.check(hostname);
+  });
+};
+
+/** Pairing credentials may travel over HTTPS, loopback or an encrypted VPN. */
+const peerOrigin = (url: string, easyTierInterface: string | undefined) => {
   const parsed = URL.parse(url);
   if (parsed === null || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
     return Effect.fail(
@@ -178,12 +198,13 @@ const peerOrigin = (url: string) => {
   if (
     parsed.protocol === "http:" &&
     !isLocalLoopbackHost(parsed.hostname) &&
-    !isTailnetHost(parsed.hostname)
+    !isTailnetHost(parsed.hostname) &&
+    !isOnEasyTier(parsed.hostname, easyTierInterface)
   ) {
     return Effect.fail(
       new PeerLinkError({
         reason: "unreachable",
-        message: `${parsed.origin} is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address.`,
+        message: `${parsed.origin} is plain http. Use HTTPS or an address on the configured VPN.`,
       }),
     );
   }
@@ -233,6 +254,12 @@ const linkLimitsHold = (peer: { readonly capabilities: ExecutionEnvironmentCapab
   peer.capabilities.mcpModeLimitHeader === true && peer.capabilities.linkFence === true;
 
 const make = Effect.gen(function* () {
+  const easyTierInterface = yield* Config.String("T3CODE_EASYTIER_INTERFACE").pipe(
+    Config.option,
+    Config.map((value) => Option.getOrUndefined(value)?.trim()),
+    Effect.orDie,
+  );
+  const resolveOrigin = (url: string) => peerOrigin(url, easyTierInterface);
   const sql = yield* SqlClient.SqlClient;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const random = yield* SecureRandom.SecureRandom;
@@ -285,7 +312,7 @@ const make = Effect.gen(function* () {
     url: string,
     environmentId: EnvironmentId,
   ) {
-    const found = yield* probe(url).pipe(Effect.option);
+    const found = yield* resolveOrigin(url).pipe(Effect.flatMap(probe), Effect.option);
     return Option.filter(found, (peer) => peer.environmentId === environmentId);
   });
 
@@ -450,7 +477,7 @@ const make = Effect.gen(function* () {
       urls,
       (url) =>
         Effect.gen(function* () {
-          const origin = yield* peerOrigin(url);
+          const origin = yield* resolveOrigin(url);
           // Loopback is this machine, where anything may answer as the one picked.
           if (isOwnLoopback(new URL(origin).hostname)) {
             return yield* new PeerLinkError({
@@ -492,7 +519,7 @@ const make = Effect.gen(function* () {
 
   /** The peer at `url`, with every address checked for credentials first. */
   const answeringAt = Effect.fn("PeerLinks.answeringAt")(function* (urls: ReadonlyArray<string>) {
-    const origins = yield* Effect.forEach(urls, peerOrigin);
+    const origins = yield* Effect.forEach(urls, resolveOrigin);
     const primary = origins[0]!;
     return { primary, peer: yield* probe(primary), origins };
   });
@@ -629,8 +656,9 @@ const make = Effect.gen(function* () {
     return { ...(yield* withLabel(link, answered.value.label)), status: "reachable" };
   });
 
+  const listStored = readRows.pipe(Effect.flatMap((rows) => Effect.forEach(rows, toLink)));
   const list: PeerLinks["Service"]["list"] = Effect.gen(function* () {
-    const links = yield* Effect.forEach(yield* readRows, toLink);
+    const links = yield* listStored;
     const now = yield* DateTime.now;
     return yield* Effect.forEach(links, (link) => statusOf(link, now), {
       concurrency: "unbounded",
@@ -750,6 +778,7 @@ const make = Effect.gen(function* () {
     link,
     linkUnlessLinked,
     list,
+    listStored,
     get,
     unlink,
     resolve,

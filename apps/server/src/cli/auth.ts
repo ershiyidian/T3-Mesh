@@ -1,8 +1,10 @@
 import {
   AuthAccessWriteScope,
+  AuthMcpClientAccess,
   AuthRevokePairingLinkInput,
   AuthSessionId,
   AuthStandardClientScopes,
+  mcpClientScopes,
 } from "@t3tools/contracts";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -10,6 +12,9 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
+import * as Stdio from "effect/Stdio";
+import * as Stream from "effect/Stream";
+import * as Duration from "effect/Duration";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -100,6 +105,10 @@ const tokenOnlyFlag = Flag.Boolean("token-only").pipe(
   Flag.withDefault(false),
 );
 
+class McpPairingCodeError extends Schema.TaggedError<McpPairingCodeError>()("McpPairingCodeError", {
+  message: Schema.String,
+}) {}
+
 const pairingCreateCommand = Command.make("create", {
   ...authLocationFlags,
   scopes: authScopesFlag(AuthStandardClientScopes),
@@ -107,6 +116,14 @@ const pairingCreateCommand = Command.make("create", {
   label: labelFlag,
   baseUrl: baseUrlFlag,
   json: jsonFlag,
+  mcpAccess: Flag.Literals("mcp-access", AuthMcpClientAccess.literals).pipe(
+    Flag.withDescription("Issue a sign-in code limited to an MCP app at this access level."),
+    Flag.optional,
+  ),
+  codeStdin: Flag.Boolean("code-stdin").pipe(
+    Flag.withDescription("Use a custom one-time MCP sign-in code read from stdin."),
+    Flag.withDefault(false),
+  ),
 }).pipe(
   Command.withDescription("Issue a new client pairing token."),
   Command.withHandler((flags) =>
@@ -114,12 +131,38 @@ const pairingCreateCommand = Command.make("create", {
       flags,
       (environmentAuth) =>
         Effect.gen(function* () {
+          const mcpAccess = Option.getOrUndefined(flags.mcpAccess);
+          if (flags.codeStdin && mcpAccess === undefined) {
+            return yield* new McpPairingCodeError({
+              message: "--code-stdin requires --mcp-access.",
+            });
+          }
+          const customMcpCode = flags.codeStdin
+            ? (yield* Stdio.Stdio.pipe(
+                Effect.flatMap((stdio) => stdio.stdin.pipe(Stream.decodeText(), Stream.mkString)),
+              )).trim()
+            : undefined;
+          if (customMcpCode !== undefined && !/^[a-zA-Z0-9]{14,128}$/.test(customMcpCode)) {
+            return yield* new McpPairingCodeError({
+              message: "Enter a custom code of 14 to 128 letters and digits.",
+            });
+          }
           const issued = yield* environmentAuth.createPairingLink({
-            scopes: flags.scopes,
+            scopes: mcpAccess === undefined ? flags.scopes : mcpClientScopes(mcpAccess),
             subject: "one-time-token",
-            ...(Option.isSome(flags.ttl) ? { ttl: flags.ttl.value } : {}),
+            ...(mcpAccess === undefined ? {} : { mcpApproval: mcpAccess }),
+            ...(customMcpCode === undefined ? {} : { customMcpCode }),
+            ...(customMcpCode !== undefined
+              ? { ttl: Duration.minutes(15) }
+              : Option.isSome(flags.ttl)
+                ? { ttl: flags.ttl.value }
+                : {}),
             ...(Option.isSome(flags.label) ? { label: flags.label.value } : {}),
           });
+          if (customMcpCode !== undefined) {
+            yield* Console.log("Created a one-time MCP sign-in code valid for 15 minutes.");
+            return;
+          }
           const output = formatIssuedPairingCredential(issued, {
             json: flags.json,
             ...(Option.isSome(flags.baseUrl) ? { baseUrl: flags.baseUrl.value.href } : {}),

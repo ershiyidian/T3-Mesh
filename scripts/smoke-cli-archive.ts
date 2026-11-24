@@ -188,6 +188,25 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     Effect.timeout(Duration.seconds(30)),
     Effect.orElseSucceed(() => false),
   );
+  // A packaged web page can load even when the MCP route is missing.
+  const mcp = ready
+    ? yield* httpClient
+        .execute(
+          HttpClientRequest.get(`http://127.0.0.1:${String(port)}/mcp`).pipe(
+            HttpClientRequest.setHeader("accept", "text/event-stream"),
+          ),
+        )
+        .pipe(
+          Effect.flatMap((response) =>
+            Effect.as(response.text, {
+              status: response.status,
+              challenge: response.headers["www-authenticate"] ?? "",
+            }),
+          ),
+          Effect.timeout(Duration.seconds(5)),
+          Effect.orElseSucceed(() => null),
+        )
+    : null;
   yield* server.kill({ killSignal: "SIGTERM" }).pipe(Effect.ignore);
   yield* server.exitCode.pipe(Effect.timeout(Duration.seconds(10)), Effect.ignore);
   const [stdout, stderr] = yield* Fiber.join(output).pipe(
@@ -200,8 +219,16 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
       detail: `no 200 from / within 30s\n${stdout}${stderr}`,
     });
   }
+  if (!mcp || mcp.status !== 401 || !mcp.challenge.includes("resource_metadata=")) {
+    return yield* new CliArchiveSmokeError({
+      step: "checking the packaged MCP route",
+      detail: mcp
+        ? `/mcp returned HTTP ${mcp.status}; expected an MCP authorization challenge (401).`
+        : "/mcp did not answer.",
+    });
+  }
   yield* Effect.log(
-    `[cli-smoke] ${root}: --version and __service-launcher passed, and serve answered on ${String(port)}.`,
+    `[cli-smoke] ${root}: --version, __service-launcher, the web app, and the MCP route passed on ${String(port)}.`,
   );
 });
 

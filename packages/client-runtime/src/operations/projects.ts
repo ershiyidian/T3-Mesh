@@ -27,6 +27,8 @@ import {
   resolveProjectPathForDispatch,
 } from "../state/projects.ts";
 import type { EnvironmentProject } from "../state/models.ts";
+import type { CreateProjectInput, UpdateProjectInput } from "./commands.ts";
+import { squashAtomCommandFailure, type AtomCommandResult } from "../state/runtime.ts";
 import { sourceControlClients } from "../sourceControlClients.ts";
 import type { SourceControlDefinition } from "../sourceControlClients.ts";
 import { mFallback, msg } from "gt-i18n";
@@ -408,14 +410,83 @@ export function buildProjectCreateCommand(input: {
   readonly commandId: CommandId;
   readonly projectId: ProjectId;
   readonly workspaceRoot: string;
-}): Extract<ProjectMutation, { type: "project.create" }> {
+  readonly createWorkspaceRootIfMissing?: boolean;
+}) {
   return {
     type: "project.create",
     commandId: input.commandId,
     projectId: input.projectId,
     title: inferProjectTitleFromPath(input.workspaceRoot),
     workspaceRoot: input.workspaceRoot,
-    createWorkspaceRootIfMissing: true,
+    createWorkspaceRootIfMissing: input.createWorkspaceRootIfMissing ?? true,
     defaultModelSelection: null,
-  };
+  } satisfies Extract<ProjectMutation, { type: "project.create" }>;
+}
+
+export interface ExistingFolderSelection {
+  readonly environmentId: EnvironmentId;
+  readonly workspaceRoot: string;
+  readonly projectId: ProjectId;
+  readonly commandId: CommandId;
+}
+
+export function findSelectedFolder(
+  folders: ReadonlyArray<ExistingFolderSelection>,
+  environmentId: EnvironmentId,
+  workspaceRoot: string,
+) {
+  return findProjectByPath(
+    folders.filter((folder) => folder.environmentId === environmentId),
+    workspaceRoot,
+  );
+}
+
+export async function addExistingProjectFolders(
+  folders: ReadonlyArray<ExistingFolderSelection>,
+  operations: {
+    readonly projects: () => ReadonlyArray<EnvironmentProject>;
+    readonly create: (target: {
+      readonly environmentId: EnvironmentId;
+      readonly input: CreateProjectInput;
+    }) => Promise<AtomCommandResult<unknown, unknown>>;
+    readonly update: (target: {
+      readonly environmentId: EnvironmentId;
+      readonly input: UpdateProjectInput;
+    }) => Promise<AtomCommandResult<unknown, unknown>>;
+  },
+): Promise<ReadonlyArray<{ readonly folder: ExistingFolderSelection; readonly error: unknown }>> {
+  const groups = new Map<EnvironmentId, ExistingFolderSelection[]>();
+  for (const folder of folders) {
+    const group = groups.get(folder.environmentId);
+    if (group) group.push(folder);
+    else groups.set(folder.environmentId, [folder]);
+  }
+
+  const results = await Promise.all(
+    Array.from(groups.values(), async (group) => {
+      const failures: { folder: ExistingFolderSelection; error: unknown }[] = [];
+      for (const folder of group) {
+        const { environmentId, workspaceRoot, commandId } = folder;
+        const existing = findExistingAddProject({
+          projects: operations.projects(),
+          environmentId,
+          path: workspaceRoot,
+        });
+        if (existing && existing.archivedAt == null) continue;
+        const result = existing
+          ? await operations.update({
+              environmentId,
+              input: { projectId: existing.id, commandId, archived: false },
+            })
+          : await operations.create({
+              environmentId,
+              input: buildProjectCreateCommand({ ...folder, createWorkspaceRootIfMissing: false }),
+            });
+        if (result._tag === "Failure")
+          failures.push({ folder, error: squashAtomCommandFailure(result) });
+      }
+      return failures;
+    }),
+  );
+  return results.flat();
 }

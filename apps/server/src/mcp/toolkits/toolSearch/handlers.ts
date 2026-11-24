@@ -6,13 +6,13 @@ import * as McpToolExposure from "../../McpToolExposure.ts";
 import { ToolSearchToolkit } from "./tools.ts";
 
 export const layer = McpToolAccess.toLayer(ToolSearchToolkit, {
-  tool_search: McpToolAccess.readsAsCaller(({ query }) =>
+  tool_search: McpToolAccess.reads(({ query }) =>
     Effect.gen(function* () {
-      const { thread } = yield* McpInvocationContext.McpInvocationContext.pipe(
-        Effect.flatMap((scope) => McpInvocationContext.requireThreadScope(scope, "tool_search")),
-      );
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const sessionKey =
+        scope.thread?.providerSessionId ?? scope.client?.sessionId ?? scope.requestNamespace;
       const exposure = yield* McpToolExposure.McpToolExposure;
-      return { tools: yield* exposure.search(thread.providerSessionId, query) };
+      return { tools: yield* exposure.search(sessionKey, query) };
     }),
   ),
 });

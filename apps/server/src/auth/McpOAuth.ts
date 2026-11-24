@@ -87,7 +87,7 @@ export const protectedResourceMetadata = (
   authorization_servers: [urls.issuer],
   scopes_supported: MCP_OAUTH_SCOPES,
   bearer_methods_supported: ["header"],
-  resource_name: "T3 Code",
+  resource_name: "T3-Mesh",
 });
 
 export const authorizationServerMetadata = (
@@ -100,7 +100,7 @@ export const authorizationServerMetadata = (
   response_types_supported: ["code"],
   grant_types_supported: ["authorization_code"],
   code_challenge_methods_supported: ["S256"],
-  token_endpoint_auth_methods_supported: ["none"],
+  token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
   scopes_supported: MCP_OAUTH_SCOPES,
   authorization_response_iss_parameter_supported: true,
 });
@@ -150,6 +150,7 @@ const ClientIdPayload = Schema.Struct({
   r: Schema.Array(Schema.String),
   /** Registered as another T3 Code environment's peer link. */
   p: Schema.optionalKey(Schema.Literal(1)),
+  s: Schema.optionalKey(Schema.String),
 });
 const decodeClientIdPayload = Schema.decodeUnknownOption(Schema.fromJsonString(ClientIdPayload));
 
@@ -158,6 +159,7 @@ export interface McpOAuthClient {
   readonly name: string;
   readonly redirectUris: ReadonlyArray<string>;
   readonly peerLink: boolean;
+  readonly confidential?: boolean;
 }
 
 export class McpOAuthPageError extends Schema.TaggedError<McpOAuthPageError>()(
@@ -206,7 +208,10 @@ export class McpOAuth extends Context.Service<
   {
     readonly register: (
       input: AuthMcpClientRegistration,
-    ) => Effect.Effect<McpOAuthClient, AuthMcpRegistrationError>;
+    ) => Effect.Effect<
+      McpOAuthClient & { readonly clientSecret?: string },
+      AuthMcpRegistrationError
+    >;
     /** Page errors must never redirect. */
     readonly validateAuthorization: (input: {
       readonly urls: McpOAuthUrls;
@@ -276,9 +281,22 @@ const make = Effect.gen(function* () {
 
   const sign = (domain: string, payload: string) => signer.sign(`${domain}.${payload}`);
 
-  const signClientId = (name: string, redirectUris: ReadonlyArray<string>, peerLink: boolean) => {
+  const clientSecret = (clientId: string) => sign("mcp-client-secret", clientId);
+
+  const signClientId = (
+    name: string,
+    redirectUris: ReadonlyArray<string>,
+    peerLink: boolean,
+    nonce?: string,
+  ) => {
     const body = base64UrlEncode(
-      JSON.stringify({ v: 1, n: name, r: redirectUris, ...(peerLink ? { p: 1 } : {}) }),
+      JSON.stringify({
+        v: 1,
+        n: name,
+        r: redirectUris,
+        ...(peerLink ? { p: 1 } : {}),
+        ...(nonce === undefined ? {} : { s: nonce }),
+      }),
     );
     return sign("mcp-client-id", body).pipe(Effect.map((signature) => `${body}.${signature}`));
   };
@@ -300,6 +318,7 @@ const make = Effect.gen(function* () {
           name: payload.n,
           redirectUris: payload.r,
           peerLink: payload.p === 1,
+          confidential: payload.s !== undefined,
         })),
       ),
     );
@@ -345,7 +364,6 @@ const make = Effect.gen(function* () {
             "Redirect URIs must be https, or http on localhost, 127.0.0.1 or [::1].",
         });
       }
-      // RFC 7591 allows ignoring unsupported registration options; all clients use public PKCE.
       const peerLink = metadata.software_id === MCP_PEER_LINK_SOFTWARE_ID;
       if (peerLink && !(yield* linksEnabled)) {
         return yield* new AuthMcpRegistrationError({
@@ -354,7 +372,11 @@ const make = Effect.gen(function* () {
             "Linked environments is off on that machine. Turn it on in its Settings → Labs.",
         });
       }
-      const clientId = yield* signClientId(name, redirectUris, peerLink);
+      const nonce =
+        metadata.token_endpoint_auth_method === "client_secret_post"
+          ? base64UrlEncode(yield* random.randomBytes(16))
+          : undefined;
+      const clientId = yield* signClientId(name, redirectUris, peerLink, nonce);
       if (
         redirectUris.length > MAX_UNBOUNDED_CLIENT_ID_REDIRECT_URIS &&
         clientId.length > MAX_CLIENT_ID_LENGTH
@@ -369,6 +391,7 @@ const make = Effect.gen(function* () {
         name,
         redirectUris,
         peerLink,
+        ...(nonce === undefined ? {} : { clientSecret: yield* clientSecret(clientId) }),
       };
     },
   );
@@ -537,8 +560,16 @@ const make = Effect.gen(function* () {
           "code, redirect_uri, client_id and code_verifier are required.",
         );
       }
-      if ((yield* parseClientId(clientId)) === undefined) {
+      const client = yield* parseClientId(clientId);
+      if (client === undefined) {
         return yield* fail("invalid_client", "The client is unknown.");
+      }
+      if (client.confidential) {
+        const supplied = token.client_secret && Redacted.value(token.client_secret);
+        const expected = yield* clientSecret(clientId);
+        if (!supplied || !timingSafeEqualBase64Url(supplied, expected)) {
+          return yield* fail("invalid_client", "The client secret is invalid.");
+        }
       }
       // A presented code is spent even when a later check fails (RFC 6749 §4.1.2).
       const pending = yield* Ref.modify(codes, (current) => {

@@ -50,6 +50,13 @@ export type T3McpToolSummaryAction =
   | "project-update"
   | "project-delete"
   | "project-clone"
+  | "workspace-read"
+  | "workspace-write"
+  | "workspace-exec"
+  | "workspace-transfer"
+  | "workspace-inspect"
+  | "workspace-process-start"
+  | "workspace-process"
   | "environment-read"
   | "environment-links"
   | "environment-link"
@@ -427,6 +434,32 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   t3_project_update: tool(["Update", "Updating", "Updated", "a project"], "project-update"),
   t3_project_delete: tool(["Delete", "Deleting", "Deleted", "a project"], "project-delete"),
   t3_project_clone: tool(["Clone", "Cloning", "Cloned", "a repository"], "project-clone"),
+  t3_workspace_read_file: tool(["Read", "Reading", "Read", "a workspace file"], "workspace-read"),
+  t3_workspace_inspect: tool(
+    ["Inspect", "Inspecting", "Inspected", "a workspace path"],
+    "workspace-inspect",
+  ),
+  t3_workspace_write_file: tool(
+    ["Write", "Writing", "Wrote", "a workspace file"],
+    "workspace-write",
+  ),
+  t3_workspace_exec: tool(["Run", "Running", "Ran", "a workspace command"], "workspace-exec"),
+  t3_workspace_apply_patch: tool(
+    ["Apply", "Applying", "Applied", "a workspace patch"],
+    "workspace-write",
+  ),
+  t3_workspace_transfer: tool(
+    ["Copy", "Copying", "Copied", "a workspace file"],
+    "workspace-transfer",
+  ),
+  t3_workspace_process_start: tool(
+    ["Start", "Starting", "Started", "a workspace command"],
+    "workspace-process-start",
+  ),
+  t3_workspace_process: tool(
+    ["Control", "Controlling", "Controlled", "a workspace process"],
+    "workspace-process",
+  ),
   t3_attachment_prepare_upload: tool(
     ["Prepare", "Preparing", "Prepared", "an attachment upload"],
     "attachment-prepare",

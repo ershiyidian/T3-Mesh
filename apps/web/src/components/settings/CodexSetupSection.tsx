@@ -218,6 +218,7 @@ export function CodexSetupSection(props: CodexSetupSectionProps) {
       <ManagedCodexSetup
         key={`${props.environmentId}:${props.instanceId}`}
         {...props}
+        allowExistingCli={false}
         autoStart={requested || props.autoStart === true}
         onAutoStartConsumed={() => {
           setRequested(false);

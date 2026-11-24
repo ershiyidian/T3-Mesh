@@ -134,6 +134,11 @@ import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolve
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
+import * as WorkspaceTransfer from "./workspace/WorkspaceTransfer.ts";
+import * as WorkspaceTransferHttp from "./workspace/WorkspaceTransferHttp.ts";
+import * as MeshContinuation from "./mesh/MeshContinuationService.ts";
+import * as MeshContinuationHttp from "./mesh/http.ts";
+import * as MeshCheckpointBackups from "./mesh/MeshCheckpointBackups.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as VcsAutomaticFetchInterval from "./vcs/VcsAutomaticFetchInterval.ts";
@@ -849,6 +854,7 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(OrchestrationHttp.layer),
       Layer.provide(PullRequestHttp.layer),
       Layer.provide(ProjectHttp.layer),
+      Layer.provide(MeshContinuationHttp.layer),
       Layer.provide(speechHttpApiLayer),
       Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
       Layer.provide(WebhookRoute.layer.pipe(Layer.provide(RelayDeliveryProof.layer))),
@@ -869,6 +875,11 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ProviderAdapterRegistry.layerFromProviderInstanceRegistry),
     Layer.provide(McpOAuth.layerMcpClientAuthenticator),
     Layer.provide(ProjectionStoreV2.layer),
+  ),
+  WorkspaceTransferHttp.layer.pipe(Layer.provide(McpOAuth.layerMcpClientAuthenticator)),
+  MeshContinuationHttp.uploadLayer.pipe(Layer.provide(McpOAuth.layerMcpClientAuthenticator)),
+  Layer.effectDiscard(
+    MeshCheckpointBackups.MeshCheckpointBackups.pipe(Effect.flatMap((backups) => backups.start)),
   ),
   // Follows delegated tasks running in linked environments, including after a restart.
   Layer.effectDiscard(
@@ -893,6 +904,11 @@ const layerMakeRoutes = Layer.mergeAll(
     ),
   ),
   Layer.provide(PreviewBrowser.layer),
+  Layer.provide(
+    Layer.merge(WorkspaceTransfer.layer, MeshCheckpointBackups.layer).pipe(
+      Layer.provideMerge(MeshContinuation.layer),
+    ),
+  ),
   // Links to other environments, shared by Settings (WebSocket) and agents (/mcp).
   Layer.provide(
     PeerForwarding.layer.pipe(

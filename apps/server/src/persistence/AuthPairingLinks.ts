@@ -53,6 +53,7 @@ export const CreateAuthPairingLinkInput = Schema.Struct({
   label: Schema.NullOr(Schema.String),
   proofKeyThumbprint: Schema.NullOr(Schema.String),
   requiresConnectApproval: Schema.optionalKey(Schema.Boolean),
+  reissueSpent: Schema.optionalKey(Schema.Boolean),
   createdAt: Schema.DateTimeUtcFromString,
   expiresAt: Schema.DateTimeUtcFromString,
 });
@@ -189,8 +190,9 @@ function toPersistenceSqlOrDecodeError(
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
 
-  const createPairingLinkRow = SqlSchema.void({
+  const createPairingLinkRow = SqlSchema.findOne({
     Request: CreateAuthPairingLinkInput,
+    Result: Schema.Struct({ id: Schema.String }),
     execute: (input) =>
       sql`
         INSERT INTO auth_pairing_links (
@@ -221,6 +223,23 @@ export const make = Effect.gen(function* () {
           NULL,
           NULL
         )
+        ON CONFLICT(credential) DO UPDATE SET
+          id = excluded.id,
+          label = excluded.label,
+          created_at = excluded.created_at,
+          expires_at = excluded.expires_at,
+          consumed_at = NULL,
+          revoked_at = NULL
+        WHERE ${input.reissueSpent ? 1 : 0} = 1
+          AND auth_pairing_links.subject = excluded.subject
+          AND auth_pairing_links.method = excluded.method
+          AND auth_pairing_links.scopes = excluded.scopes
+          AND (
+            auth_pairing_links.consumed_at IS NOT NULL
+            OR auth_pairing_links.revoked_at IS NOT NULL
+            OR auth_pairing_links.expires_at <= excluded.created_at
+          )
+        RETURNING id
       `,
   });
 
@@ -525,6 +544,7 @@ export const make = Effect.gen(function* () {
 
   const create: AuthPairingLinkRepository["Service"]["create"] = (input) =>
     createPairingLinkRow(input).pipe(
+      Effect.asVoid,
       Effect.mapError(
         toPersistenceSqlOrDecodeError(
           "AuthPairingLinkRepository.create:query",

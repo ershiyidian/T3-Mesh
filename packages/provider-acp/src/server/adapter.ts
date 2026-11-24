@@ -113,6 +113,7 @@ import {
 } from "./sessionConfig.ts";
 import * as AcpSessionRuntime from "./AcpSessionRuntime.ts";
 import {
+  T3_AUTO_WORKSPACE_INSTRUCTIONS,
   t3AcpPromptWithInstructions,
   type T3AcpInstructionState,
 } from "@t3tools/provider-core/server/orchestrationInstructions";
@@ -373,6 +374,7 @@ interface AcpPromptOutcomeFailure {
 }
 
 export interface AcpAdapterV2Flavor {
+  readonly minimalPromptInstructions?: boolean;
   readonly buildAttachmentPrompt?: (input: {
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -2211,6 +2213,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             : flavor.extractSubagentUpdate?.(tool);
         let turnAttached = yield* Deferred.make<boolean>();
         const activeSessionId = yield* Ref.make<string | null>(null);
+        const pendingRewindOrdinalBySessionId = new Map<string, number>();
         // session/load replays history before activeSessionId names the loaded session.
         const loadingSessionId = yield* Ref.make<string | null>(null);
         const contextUsageBySessionId = yield* Ref.make(
@@ -8865,8 +8868,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
           const instructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
-            hasT3Mcp: mcpSession !== undefined,
-            hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
+            hasT3Mcp: !flavor.minimalPromptInstructions && mcpSession !== undefined,
+            hasDeviceTools:
+              !flavor.minimalPromptInstructions && mcpSession?.capabilities?.has("device") === true,
           } satisfies T3AcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
@@ -8894,13 +8898,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // while the prompt is prepared still resends the notes in this prompt.
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
           const compactionMarker = (yield* Ref.get(compactionMarkers)).get(sessionId);
-          const text = t3AcpPromptWithInstructions({
+          const instructionInput = {
             prompt: messageText,
             state: instructionState,
             ...(previousInstructionState === undefined || compactionMarker !== undefined
               ? {}
               : { previousState: previousInstructionState }),
-          });
+          };
+          const text =
+            flavor.minimalPromptInstructions &&
+            instructionState.interactionMode !== "plan" &&
+            previousInstructionState?.interactionMode !== "plan"
+              ? messageText
+              : t3AcpPromptWithInstructions(instructionInput);
           const sessionSetup = yield* Ref.get(activeSessionSetup);
           const runtimeInstructions = buildRuntimeInstructions({
             harness: flavor.runtimeHarness ?? driver,
@@ -8911,6 +8921,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
           // The agent keeps its own history, so resend only after compaction or when the text changes.
           const sendRuntimeInstructions =
+            !flavor.minimalPromptInstructions &&
             !isNativeSlashCommand &&
             (compactionMarker !== undefined ||
               (yield* Ref.get(promptRuntimeInstructions)).get(sessionId) !== runtimeInstructions);
@@ -8918,6 +8929,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const prompt: Array<EffectAcpSchema.ContentBlock> =
             promptText.length > 0 ? [{ type: "text", text: promptText }] : [];
           prompt.push(...attachmentBlocks);
+          if (turnInput.autoWorkspace === true) {
+            prompt.push({ type: "text", text: T3_AUTO_WORKSPACE_INSTRUCTIONS });
+          }
+          if (turnInput.contextAttachment !== undefined) {
+            const { name, text } = turnInput.contextAttachment;
+            prompt.push({
+              type: "resource",
+              resource: {
+                uri: `t3-mesh://conversation/${encodeURIComponent(name)}`,
+                mimeType: "text/plain",
+                text,
+              },
+            });
+          }
           if (prompt.length === 0) {
             return yield* new ProviderAdapter.ProviderAdapterProtocolError({
               driver,
@@ -9495,7 +9520,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 compactSession === undefined
                   ? sendPromptWhenIdle(
                       context,
-                      () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                      () => {
+                        const rewindOrdinal = pendingRewindOrdinalBySessionId.get(requestedSessionId);
+                        pendingRewindOrdinalBySessionId.delete(requestedSessionId);
+                        return runtime.prompt(
+                          {
+                            prompt: promptParts!.prompt,
+                            _meta: {
+                              t3AppRunOrdinal: turnInput.runOrdinal,
+                              ...(rewindOrdinal === undefined ? {} : { t3RewindToOrdinal: rewindOrdinal }),
+                            },
+                          },
+                          promptOptions,
+                        );
+                      },
                       superseded,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(
@@ -10462,6 +10500,28 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     });
                   }
                   yield* awaitRuntimeTeardown();
+                  const setupForRollback = yield* Ref.get(activeSessionSetup);
+                  const initMeta = setupForRollback?.initializeResult.agentCapabilities?._meta;
+                  const supportsGeminiEditHistory =
+                    typeof initMeta === "object" &&
+                    initMeta !== null &&
+                    "t3GeminiEditHistory" in initMeta &&
+                    (initMeta as { readonly t3GeminiEditHistory?: unknown }).t3GeminiEditHistory === true;
+                  const currentNativeId = rollbackInput.providerThread.nativeThreadRef?.nativeId;
+                  if (supportsGeminiEditHistory && typeof currentNativeId === "string" && currentNativeId.length > 0) {
+                    pendingRewindOrdinalBySessionId.set(currentNativeId, rollbackInput.target.appRunOrdinal);
+                    const now = yield* DateTime.now;
+                    return {
+                      providerThread: {
+                        ...rollbackInput.providerThread,
+                        status: "idle" as const,
+                        updatedAt: now,
+                      },
+                      providerTurns: [],
+                      messages: [],
+                      runtimeRequests: [],
+                    };
+                  }
                   itemIdentityVersion = 2;
                   prepareTerminalEnvironment(
                     yield* readMcpContext(rollbackInput.providerThread.appThreadId),

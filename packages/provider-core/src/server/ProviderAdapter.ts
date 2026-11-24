@@ -543,6 +543,7 @@ export interface ProviderAdapterV2EnsureThreadInput {
 
 export interface ProviderAdapterV2TurnInput {
   readonly appThread: OrchestrationV2AppThread;
+  readonly autoWorkspace?: boolean;
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly runOrdinal: number;
@@ -556,6 +557,7 @@ export interface ProviderAdapterV2TurnInput {
   readonly message: ProviderAdapterV2TurnMessage;
   /** Leading characters of `message.text` that are inline handoff context, not the user's words. */
   readonly inlineContextLength?: number;
+  readonly contextAttachment?: { readonly name: string; readonly text: string };
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
   readonly appContext?: ReadonlyArray<{ readonly key: string; readonly text: string }>;
@@ -622,7 +624,7 @@ export type ProviderAdapterV2RollbackTarget =
   | {
       readonly type: "thread_start";
       readonly checkpointId: CheckpointId;
-      readonly appRunOrdinal: 0;
+      readonly appRunOrdinal: number;
     }
   | {
       readonly type: "provider_turn";

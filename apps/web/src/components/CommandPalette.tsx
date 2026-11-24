@@ -11,7 +11,9 @@ import {
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
 import {
+  addExistingProjectFolders,
   canCreateProjectInEnvironment,
+  findSelectedFolder,
   getCloneDestinationBrowsePath,
   getCloneDestinationForPickedFolder,
   getCloneDestinationPath,
@@ -31,6 +33,7 @@ import {
   sortAddProjectProviderSources,
   type AddProjectRemoteSource,
   type AddProjectRemoteSourceReadiness,
+  type ExistingFolderSelection,
 } from "@t3tools/client-runtime/operations/projects";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { connectionStatusText } from "@t3tools/client-runtime/connection";
@@ -51,6 +54,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
   AuthFilesystemReadScope,
+  CommandId,
   type DesktopWslState,
   type EnvironmentId,
   type FilesystemBrowseResult,
@@ -67,7 +71,6 @@ import {
   ChevronRightIcon,
   CornerLeftUpIcon,
   FileSearchIcon,
-  FolderGit2Icon,
   FolderIcon,
   FolderPlusIcon,
   MessageSquareDashedIcon,
@@ -145,6 +148,7 @@ import {
   useDelegatedUnderParent,
   useHiddenThreadKeys,
   useEnvironmentThreadRefs,
+  readProjects,
   useProjects,
   useServerConfigs,
   useVisibleThreadShells,
@@ -188,6 +192,7 @@ import {
   isMacPlatform,
   isWindowsPlatform,
   newProjectId,
+  randomUUID,
 } from "../lib/utils";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { useAvailableSettingsSearchItems } from "./settings/useAvailableSettingsSearchItems";
@@ -249,6 +254,8 @@ import {
   CommandPaletteSubmitButton,
   NewProjectPublishHostPicker,
   NewProjectSummary,
+  ProjectFolderCheckbox,
+  SelectedProjectFolders,
   RemoteRepositorySummary,
   remoteProjectSourceIcon,
   sourceControlHostIcon,
@@ -462,6 +469,13 @@ function OpenCommandPaletteDialog(props: {
   const deferredQuery = useDeferredValue(query);
   const isActionsOnly = deferredQuery.startsWith(">");
   const [highlightedItemValue, setHighlightedItemValue] = useState<string | null>(null);
+  const [selectedFolders, setSelectedFolders] = useState<ReadonlyArray<ExistingFolderSelection>>(
+    [],
+  );
+  const [folderFailures, setFolderFailures] = useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
+  const [addingFolders, setAddingFolders] = useState(false);
   const resultListRef = useRef<LegendListRef | null>(null);
   // A pushed view drops the typed highlight until the user moves it again.
   const highlightClearedRef = useRef(viewStack.length > 0);
@@ -567,6 +581,7 @@ function OpenCommandPaletteDialog(props: {
   const [newProjectFlow, setNewProjectFlow] = useState<{
     readonly environmentId: EnvironmentId;
     readonly sourcesEnvironmentId: EnvironmentId | null;
+    readonly autoWorkspaces?: boolean;
   } | null>(null);
   const [newProjectPublishes, setNewProjectPublishes] = useState(false);
   const [newProjectPublishKind, setNewProjectPublishKind] =
@@ -936,8 +951,9 @@ function OpenCommandPaletteDialog(props: {
         {
           kind: "action" as const,
           value: NEW_THREAD_NO_PROJECT_VALUE,
-          searchTerms: ["no project", "without project", "none"],
-          title: gt("No project"),
+          searchTerms: ["auto", "workspace", "no project", "without project"],
+          title: gt("Auto"),
+          description: gt("Let the model choose workspaces"),
           icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
           shortcutCommand: "chat.newWithoutProject" as const,
           run: () => startScratchThread(scratchTargetEnvironmentId),
@@ -1031,6 +1047,7 @@ function OpenCommandPaletteDialog(props: {
       addonIcon: <FolderPlusIcon className={ADDON_ICON_CLASS} />,
       groups: [],
       initialQuery,
+      folderPicker: true,
     };
 
     await browseNavigation.run(
@@ -1062,6 +1079,9 @@ function OpenCommandPaletteDialog(props: {
   const newProjectsRootFor = (environmentId: EnvironmentId | null): string | null =>
     environments.find((environment) => environment.environmentId === environmentId)?.serverConfig
       ?.newProjectsRoot ?? null;
+  const automaticProjectsRootFor = (environmentId: EnvironmentId | null): string | null =>
+    environments.find((environment) => environment.environmentId === environmentId)?.serverConfig
+      ?.automaticProjectsRoot ?? null;
 
   const offeredProvidersFor = (environmentId: EnvironmentId | null) =>
     environments.find((environment) => environment.environmentId === environmentId)?.serverConfig
@@ -1070,14 +1090,15 @@ function OpenCommandPaletteDialog(props: {
   const startNewProject = (
     environmentId: EnvironmentId,
     sourcesEnvironmentId: EnvironmentId | null,
+    autoWorkspaces = false,
   ): void => {
     setAddProjectEnvironmentId(environmentId);
     setAddProjectCloneFlow(null);
-    setNewProjectFlow({ environmentId, sourcesEnvironmentId });
+    setNewProjectFlow({ environmentId, sourcesEnvironmentId, autoWorkspaces });
     setNewProjectPublishes(false);
     setNewProjectPublishKind(null);
     pushPaletteView({
-      addonIcon: <FolderGit2Icon className={ADDON_ICON_CLASS} />,
+      addonIcon: <FolderPlusIcon className={ADDON_ICON_CLASS} />,
       groups: [],
     });
   };
@@ -1086,6 +1107,8 @@ function OpenCommandPaletteDialog(props: {
     setOpen(false);
     void navigate({ to: "/settings/source-control" });
   };
+
+  const autoWorkspaceItem: CommandPaletteActionItem | null = null;
 
   const buildAddProjectSourceGroups = (
     environmentId: EnvironmentId,
@@ -1110,10 +1133,10 @@ function OpenCommandPaletteDialog(props: {
       sourceItems.unshift({
         kind: "action",
         value: `action:add-project:${environmentId}:new`,
-        searchTerms: ["new project", "create", "empty", "repository", "git init"],
+        searchTerms: ["new project", "new folder", "create", "empty", "directory"],
         title: gt("New project"),
-        description: gt("Start a new Git repository from a name"),
-        icon: <FolderGit2Icon className={ITEM_ICON_CLASS} />,
+        description: gt("Create an empty folder"),
+        icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
         keepOpen: true,
         run: async () => {
           startNewProject(environmentId, environmentId);
@@ -1253,7 +1276,10 @@ function OpenCommandPaletteDialog(props: {
     ),
   );
   const newProjectEnvironmentOptions = addProjectEnvironmentOptions.filter(
-    (option) => option.isConnected && newProjectsRootFor(option.environmentId) !== null,
+    (option) =>
+      option.isConnected &&
+      newProjectsRootFor(option.environmentId) !== null &&
+      (!newProjectFlow?.autoWorkspaces || automaticProjectsRootFor(option.environmentId) !== null),
   );
 
   const addProjectEnvironmentGroups = [
@@ -1385,8 +1411,8 @@ function OpenCommandPaletteDialog(props: {
     actionItems.push({
       kind: "action",
       value: "action:new-thread-without-project",
-      searchTerms: ["new thread", "no project", "without project", "none", "chat"],
-      title: gt("New thread without a project"),
+      searchTerms: ["new thread", "auto", "workspace", "without project", "chat"],
+      title: gt("New thread with Auto workspaces"),
       icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "chat.newWithoutProject",
       run: () => startScratchThread(scratchTargetEnvironmentId),
@@ -1615,9 +1641,9 @@ function OpenCommandPaletteDialog(props: {
     actionItems.push({
       kind: "action",
       value: "action:new-project",
-      searchTerms: ["new project", "create project", "empty", "repository", "repo", "git init"],
+      searchTerms: ["new project", "new folder", "create project", "empty", "directory"],
       title: gt("New project"),
-      icon: <FolderGit2Icon className={ITEM_ICON_CLASS} />,
+      icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
       keepOpen: true,
       run: async () => {
         openNewProjectFlow();
@@ -2147,6 +2173,7 @@ function OpenCommandPaletteDialog(props: {
         environmentId: newProjectFlow.environmentId,
         name: newProjectName,
         publishTo: newProjectPublishes ? newProjectPublishTarget : null,
+        autoWorkspaces: newProjectFlow.autoWorkspaces === true,
       }),
     );
     newProjectSubmittingRef.current = false;
@@ -2412,6 +2439,76 @@ function OpenCommandPaletteDialog(props: {
     : (exactBrowseEntry?.fullPath ?? query.trim());
 
   const canBrowseUp = !relativePathNeedsActiveProject && browsePath.canBrowseUp;
+  const canSelectFolders =
+    isBrowsing && addProjectCloneFlow === null && browseEnvironmentId !== null && canCreateProject;
+  const hasFolderSelection =
+    isBrowsing && addProjectCloneFlow === null && selectedFolders.length > 0;
+  const folderBrowseEnvironments = addProjectEnvironmentOptions.filter(
+    (option) =>
+      readEnvironmentScope(option.environmentId, AuthFilesystemReadScope) &&
+      readEnvironmentScope(option.environmentId, AuthOrchestrationOperateScope),
+  );
+
+  function toggleFolder(workspaceRoot: string) {
+    if (browseEnvironmentId === null || !canSelectFolders || addingFolders) return;
+    const existing = findSelectedFolder(selectedFolders, browseEnvironmentId, workspaceRoot);
+    setSelectedFolders(
+      existing
+        ? selectedFolders.filter((folder) => folder !== existing)
+        : [
+            ...selectedFolders,
+            {
+              environmentId: browseEnvironmentId,
+              workspaceRoot,
+              projectId: newProjectId(),
+              commandId: CommandId.make(randomUUID()),
+            },
+          ],
+    );
+  }
+
+  async function switchFolderEnvironment(environmentId: EnvironmentId) {
+    if (environmentId === browseEnvironmentId || addingFolders) return;
+    const initialQuery = getAddProjectInitialQueryForEnvironment(environmentId);
+    await browseNavigation.run(
+      () =>
+        prefetchBrowsePath(
+          getBrowseDirectoryPath(initialQuery),
+          environmentId,
+          getBrowseCwdForEnvironment(environmentId),
+        ),
+      () => {
+        setAddProjectEnvironmentId(environmentId);
+        setHighlightedItemValue(null);
+        setQuery(initialQuery);
+        setBrowseGeneration((generation) => generation + 1);
+      },
+    );
+  }
+
+  async function submitSelectedFolders() {
+    if (addingFolders || selectedFolders.length === 0) return;
+    setAddingFolders(true);
+    const failures = await addExistingProjectFolders(selectedFolders, {
+      projects: readProjects,
+      create: createProject,
+      update: updateProject,
+    });
+    setAddingFolders(false);
+    if (failures.length === 0) {
+      setOpen(false);
+      return;
+    }
+    setSelectedFolders(failures.map(({ folder }) => folder));
+    setFolderFailures(
+      new Map(
+        failures.map(({ folder, error }) => [
+          folder.projectId,
+          thrownErrorMessage(error, m) ?? gt("Failed to add project"),
+        ]),
+      ),
+    );
+  }
 
   const browseGroups = buildBrowseGroups(
     {
@@ -2422,6 +2519,21 @@ function OpenCommandPaletteDialog(props: {
       directoryIcon: <FolderIcon className={ITEM_ICON_CLASS} />,
       browseUp,
       browseTo,
+      ...(canSelectFolders && browseEnvironmentId !== null
+        ? {
+            renderSelection: (entry) => (
+              <ProjectFolderCheckbox
+                path={entry.fullPath}
+                checked={
+                  findSelectedFolder(selectedFolders, browseEnvironmentId, entry.fullPath) !==
+                  undefined
+                }
+                disabled={addingFolders}
+                onToggle={() => toggleFolder(entry.fullPath)}
+              />
+            ),
+          }
+        : {}),
     },
     messages,
   );
@@ -2431,7 +2543,9 @@ function OpenCommandPaletteDialog(props: {
 
   const newProjectsRoot = newProjectFlow ? newProjectsRootFor(newProjectFlow.environmentId) : null;
   const newProjectPathPreview =
-    newProjectsRoot === null ? null : getNewProjectPathPreview(newProjectsRoot, newProjectName);
+    newProjectsRoot === null || newProjectFlow?.autoWorkspaces
+      ? null
+      : getNewProjectPathPreview(newProjectsRoot, newProjectName);
   const newProjectPublishToggleValue = "new-project:publish";
   const showExistingProjectSources = (environmentId: EnvironmentId) => {
     const sourcesEnvironmentId = newProjectFlow?.sourcesEnvironmentId ?? null;
@@ -2574,7 +2688,12 @@ function OpenCommandPaletteDialog(props: {
   } else if (addProjectCloneFlow?.step === "confirm") {
     displayedGroups = relativePathNeedsActiveProject ? [] : cloneDestinationBrowseGroups;
   } else if (isBrowsing) {
-    displayedGroups = relativePathNeedsActiveProject ? [] : browseGroups;
+    displayedGroups = [
+      ...(autoWorkspaceItem
+        ? [{ value: "folder-workspaces", label: "", items: [autoWorkspaceItem] }]
+        : []),
+      ...(relativePathNeedsActiveProject ? [] : browseGroups),
+    ];
   }
   const resultRows = buildCommandPaletteRows(displayedGroups);
   const autoHighlightsFirstRow =
@@ -2599,6 +2718,10 @@ function OpenCommandPaletteDialog(props: {
   const isCloneDestinationStep = addProjectCloneFlow?.step === "confirm";
   const canSubmitBrowsePath =
     isBrowsing &&
+    !(
+      currentView?.folderPicker &&
+      query === getAddProjectInitialQueryForEnvironment(browseEnvironmentId)
+    ) &&
     !relativePathNeedsActiveProject &&
     canCreateProject &&
     (!isCloneDestinationStep || canCloneProject) &&
@@ -2742,6 +2865,24 @@ function OpenCommandPaletteDialog(props: {
     }
 
     if (
+      canSelectFolders &&
+      event.key === "Enter" &&
+      event.shiftKey &&
+      !event.metaKey &&
+      !event.ctrlKey
+    ) {
+      const entry =
+        visibleBrowseEntries.find((entry) => `browse:${entry.fullPath}` === highlightedItemValue) ??
+        exactBrowseEntry;
+      if (entry) {
+        (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+        event.preventDefault();
+        toggleFolder(entry.fullPath);
+        return;
+      }
+    }
+
+    if (
       newProjectFlow !== null &&
       event.key === "Enter" &&
       (!hasHighlightedNewProjectItem || isPrimaryModifierPressed(event)) &&
@@ -2757,13 +2898,16 @@ function OpenCommandPaletteDialog(props: {
     }
 
     const shouldSubmitBrowsePath =
-      canSubmitBrowsePath &&
+      (hasFolderSelection || canSubmitBrowsePath) &&
       event.key === "Enter" &&
       (!hasHighlightedBrowseItem || isPrimaryModifierPressed(event));
 
     if (shouldSubmitBrowsePath) {
       event.preventDefault();
-      if (isCloneDestinationStep) {
+      if (hasFolderSelection) {
+        (event as typeof event & { preventBaseUIHandler?: () => void }).preventBaseUIHandler?.();
+        void submitSelectedFolders();
+      } else if (isCloneDestinationStep) {
         void submitAddProjectCloneFlow(resolvedAddProjectPath);
       } else {
         void handleAddProject(resolvedAddProjectPath);
@@ -3016,6 +3160,19 @@ function OpenCommandPaletteDialog(props: {
           void submitAddProjectCloneFlow();
         }}
       />
+    ) : hasFolderSelection ? (
+      <CommandPaletteSubmitButton
+        id={submitButtonId}
+        label={addingFolders ? gt("Working") : gt("Add selected")}
+        shortcutLabel={addShortcutLabel}
+        ariaLabel={gt("Add selected")}
+        tooltip={gt("{action} ({shortcut})", {
+          action: gt("Add selected"),
+          shortcut: addShortcutLabel,
+        })}
+        disabled={addingFolders}
+        onSubmit={() => void submitSelectedFolders()}
+      />
     ) : isBrowsing ? (
       <CommandPaletteSubmitButton
         id={submitButtonId}
@@ -3024,15 +3181,10 @@ function OpenCommandPaletteDialog(props: {
         ariaLabel={browseSubmitLabel}
         tooltip={browseSubmitLabel}
         disabled={
-          !canCreateProject ||
-          !canCreateProjectInEnvironment(browseEnvironment?.connection.phase) ||
-          relativePathNeedsActiveProject ||
-          (isCloneDestinationStep && (!canCloneProject || isRemoteProjectPending))
+          !canSubmitBrowsePath || (isCloneDestinationStep && isRemoteProjectPending)
         }
         onSubmit={() => {
-          if (relativePathNeedsActiveProject) {
-            return;
-          }
+          if (!canSubmitBrowsePath) return;
           if (isCloneDestinationStep) {
             void submitAddProjectCloneFlow(resolvedAddProjectPath);
           } else {
@@ -3081,16 +3233,17 @@ function OpenCommandPaletteDialog(props: {
       footerTrailing={footerTrailing}
       inputAccessory={inputAccessory}
       inputProps={{
-        className: hasHighlightedNewProjectItem
-          ? "*:data-[slot=autocomplete-input]:pe-38!"
-          : addProjectCloneFlow?.step === "repository" || newProjectFlow !== null
-            ? "*:data-[slot=autocomplete-input]:pe-32!"
-            : isBrowsing
-              ? browseInputEndPaddingClass({
-                  willCreateProjectPath,
-                  hasHighlightedBrowseItem,
-                })
-              : undefined,
+        className:
+          hasHighlightedNewProjectItem || hasFolderSelection
+            ? "*:data-[slot=autocomplete-input]:pe-38!"
+            : addProjectCloneFlow?.step === "repository" || newProjectFlow !== null
+              ? "*:data-[slot=autocomplete-input]:pe-32!"
+              : isBrowsing
+                ? browseInputEndPaddingClass({
+                    willCreateProjectPath,
+                    hasHighlightedBrowseItem,
+                  })
+                : undefined,
         placeholder: inputPlaceholder,
         "aria-describedby": inputAccessory ? submitButtonId : undefined,
         ...(isSubmenu
@@ -3132,10 +3285,26 @@ function OpenCommandPaletteDialog(props: {
       showBackHint={isSubmenu}
       value={query}
     >
-      {newProjectPathPreview !== null ? (
+      {hasFolderSelection ||
+      (isBrowsing && currentView?.folderPicker === true && folderBrowseEnvironments.length > 1) ? (
+        <SelectedProjectFolders
+          folders={selectedFolders}
+          failures={folderFailures}
+          environmentLabels={environmentLabelById}
+          browseEnvironmentId={browseEnvironmentId}
+          environments={folderBrowseEnvironments}
+          pending={addingFolders}
+          onRemove={(folder) =>
+            setSelectedFolders((folders) => folders.filter((entry) => entry !== folder))
+          }
+          onEnvironmentChange={(environmentId) => void switchFolderEnvironment(environmentId)}
+        />
+      ) : null}
+      {newProjectPathPreview !== null || newProjectFlow?.autoWorkspaces ? (
         <NewProjectSummary
           name={newProjectName}
           pathPreview={newProjectPathPreview}
+          autoWorkspaces={newProjectFlow?.autoWorkspaces === true}
           projectsRoot={newProjectsRoot}
           environmentLabel={newProjectEnvironmentLabel}
         />

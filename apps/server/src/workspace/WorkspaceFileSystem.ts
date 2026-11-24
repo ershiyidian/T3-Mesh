@@ -29,7 +29,7 @@ import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
-const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
+export const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
 
 // NTFS reaches .git through trailing dots/spaces, stream suffixes and GIT~1; compare uppercased names.
 const isGitMetadataName = (segment: string) => {
@@ -128,6 +128,20 @@ export class WorkspaceFileSystem extends Context.Service<
       input: ProjectWriteFileInput,
     ) => Effect.Effect<
       ProjectWriteFileResult,
+      | WorkspaceFileSystemError
+      | WorkspacePaths.WorkspacePathOutsideRootError
+      | KnownWorkspaces.UnknownWorkspaceError
+    >;
+    readonly resolveProjectRead: (
+      input: Pick<ProjectReadFileInput, "cwd" | "relativePath"> & { readonly allowRoot?: boolean },
+    ) => Effect.Effect<
+      { relativePath: string; realTargetPath: string },
+      WorkspaceFileSystemError | WorkspacePaths.WorkspacePathOutsideRootError
+    >;
+    readonly resolveProjectWrite: (
+      input: Pick<ProjectWriteFileInput, "cwd" | "relativePath">,
+    ) => Effect.Effect<
+      { relativePath: string; realTargetPath: string },
       | WorkspaceFileSystemError
       | WorkspacePaths.WorkspacePathOutsideRootError
       | KnownWorkspaces.UnknownWorkspaceError
@@ -257,7 +271,8 @@ export const make = Effect.gen(function* () {
    * Windows signs in to its host with the user's NTLM credentials.
    */
   const resolveReadTarget = Effect.fn("WorkspaceFileSystem.resolveReadTarget")(function* (
-    input: ProjectReadFileInput,
+    input: ProjectReadFileInput & { readonly allowRoot?: boolean },
+    allowHostPath = true,
   ) {
     const requestedPath = input.relativePath;
     const hostPath =
@@ -274,6 +289,12 @@ export const make = Effect.gen(function* () {
       });
     }
     if (path.isAbsolute(hostPath)) {
+      if (!allowHostPath) {
+        return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+          workspaceRoot: input.cwd,
+          relativePath: requestedPath,
+        });
+      }
       // Native realpath hands Windows a `\\?\` path as written, `..` included,
       // so a network path must be the resolved one the check above approved.
       // Others keep POSIX `link/..` semantics, which resolving first would change.
@@ -302,6 +323,7 @@ export const make = Effect.gen(function* () {
     const target = yield* workspacePaths.resolveRelativePathWithinRoot({
       workspaceRoot: input.cwd,
       relativePath: input.relativePath,
+      allowRoot: input.allowRoot === true,
     });
 
     const realWorkspaceRoot = yield* Effect.tryPromise({
@@ -378,6 +400,19 @@ export const make = Effect.gen(function* () {
       relativePath: target.relativePath,
       realTargetPath: resolved.exists ? resolved.realTargetPath : null,
     };
+  });
+
+  const resolveProjectRead: WorkspaceFileSystem["Service"]["resolveProjectRead"] = Effect.fn(
+    "WorkspaceFileSystem.resolveProjectRead",
+  )(function* (input) {
+    const { relativePath, realTargetPath } = yield* resolveReadTarget(input, false);
+    if (realTargetPath === null || (yield* isServerInternalPath(realTargetPath))) {
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath,
+      });
+    }
+    return { relativePath, realTargetPath };
   });
 
   const readFile: WorkspaceFileSystem["Service"]["readFile"] = Effect.fn(
@@ -504,7 +539,7 @@ export const make = Effect.gen(function* () {
 
   // Resolve existing ancestors and reject dangling links so creation cannot follow symlinks outside root.
   const resolveWriteTarget = Effect.fn("WorkspaceFileSystem.resolveWriteTarget")(function* (
-    input: ProjectWriteFileInput,
+    input: Pick<ProjectWriteFileInput, "cwd" | "relativePath">,
   ) {
     const target = yield* workspacePaths.resolveRelativePathWithinRoot({
       workspaceRoot: input.cwd,
@@ -584,6 +619,20 @@ export const make = Effect.gen(function* () {
     return { relativePath: target.relativePath, realTargetPath };
   });
 
+  const resolveProjectWrite: WorkspaceFileSystem["Service"]["resolveProjectWrite"] = Effect.fn(
+    "WorkspaceFileSystem.resolveProjectWrite",
+  )(function* (input) {
+    yield* knownWorkspaces.assertContains(input.cwd);
+    const target = yield* resolveWriteTarget(input);
+    if (yield* isServerInternalPath(target.realTargetPath)) {
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: target.relativePath,
+      });
+    }
+    return target;
+  });
+
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
@@ -642,7 +691,13 @@ export const make = Effect.gen(function* () {
     return { relativePath: target.relativePath };
   });
 
-  return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile });
+  return WorkspaceFileSystem.of({
+    getMetadata,
+    readFile,
+    writeFile,
+    resolveProjectRead,
+    resolveProjectWrite,
+  });
 });
 
 export const layer = Layer.effect(WorkspaceFileSystem, make);

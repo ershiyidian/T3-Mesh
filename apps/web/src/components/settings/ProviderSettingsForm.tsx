@@ -286,6 +286,10 @@ export function deriveProviderSettingsFields(
       const formAnnotation = readProviderSettingsFormAnnotation(fieldSchema);
       if (formAnnotation.hidden) return [];
       if (isLocalAcp && key !== "source" && key !== "commandPath") return [];
+      const genericLocalCommand =
+        isLocalAcp &&
+        key === "commandPath" &&
+        definition.settingsSchema.fields.source !== undefined;
 
       const annotatedTitle = readFieldAnnotationString(fieldSchema, "title");
       const annotatedDescription = readFieldAnnotationString(fieldSchema, "description");
@@ -293,18 +297,17 @@ export function deriveProviderSettingsFields(
         {
           key,
           control: formAnnotation.control ?? "text",
-          label:
-            isLocalAcp && key === "commandPath"
-              ? resolve(msg("Executable"))
-              : annotatedTitle !== undefined
-                ? packageFieldText(annotatedTitle, resolve)
-                : titleizeFieldKey(key),
-          ...(isLocalAcp && key === "commandPath"
+          label: genericLocalCommand
+            ? resolve(msg("Executable"))
+            : annotatedTitle !== undefined
+              ? packageFieldText(annotatedTitle, resolve)
+              : titleizeFieldKey(key),
+          ...(genericLocalCommand
             ? { description: resolve(msg("Executable name or path on this environment.")) }
             : annotatedDescription !== undefined
               ? { description: packageFieldText(annotatedDescription, resolve) }
               : {}),
-          ...(isLocalAcp && key === "commandPath"
+          ...(genericLocalCommand
             ? { placeholder: resolve(msg("e.g. dsh")) }
             : formAnnotation.placeholder !== undefined
               ? { placeholder: packageFieldText(formAnnotation.placeholder, resolve) }

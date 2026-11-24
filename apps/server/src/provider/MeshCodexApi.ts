@@ -1,0 +1,210 @@
+// @effect-diagnostics nodeBuiltinImport:off - Node supplies the recipient's public key from its private key.
+import * as NodeCrypto from "node:crypto";
+import {
+  EnvironmentId,
+  MESH_CODEX,
+  ProviderInstanceEnvironmentVariableName,
+  ProviderSetupError,
+  resolveMeshSourceInstance,
+  type MeshCodexApiEnvelope,
+  type MeshCodexApiRecipient,
+  type MeshCodexApiUpdate,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import { CompactEncrypt, compactDecrypt } from "jose";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerSettings from "../serverSettings.ts";
+
+const KEY_FILE = "mesh-codex-api-recipient";
+const PREFIX = "t3mesh-jwe:";
+const ALGORITHM = "ECDH-ES";
+const ENCRYPTION = "A256GCM";
+const DEFAULT_API_BASE_URL = "https://api.openai.com/v1";
+const BASE_URL_NAME = ProviderInstanceEnvironmentVariableName.make("OPENAI_BASE_URL");
+const API_KEY_NAME = ProviderInstanceEnvironmentVariableName.make("OPENAI_API_KEY");
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+const Credential = Schema.Struct({
+  version: Schema.Literal(1),
+  recipient: EnvironmentId,
+  baseUrl: Schema.String,
+  apiKey: Schema.NonEmptyString,
+});
+const CredentialJson = Schema.fromJsonString(Credential);
+const encodeCredential = Schema.encodeSync(CredentialJson);
+const decodeCredential = Schema.decodeUnknownEffect(CredentialJson);
+
+const failure = (detail: string) =>
+  new ProviderSetupError({
+    instanceId: MESH_CODEX.instanceId,
+    operation: "mesh-api-account",
+    detail,
+  });
+
+const invalidCredential = () => failure("The encrypted API settings do not belong to this device.");
+
+export function normalizeCodexApiBaseUrl(configured: string | undefined) {
+  const url = URL.parse(configured?.trim() || DEFAULT_API_BASE_URL);
+  if (
+    !url ||
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash
+  ) {
+    return undefined;
+  }
+  return url.href.replace(/\/+$/, "");
+}
+
+const readKey = (secrets: ServerSecretStore.ServerSecretStore["Service"]) =>
+  secrets
+    .get(KEY_FILE)
+    .pipe(Effect.mapError(() => failure("Could not read this device's API settings key.")));
+
+const createKey = Effect.fn("MeshCodexApi.createKey")(function* (
+  secrets: ServerSecretStore.ServerSecretStore["Service"],
+) {
+  const privateKey = NodeCrypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey;
+  const bytes = privateKey.export({ format: "der", type: "pkcs8" });
+  const saved = yield* secrets.create(KEY_FILE, bytes).pipe(Effect.result);
+  if (saved._tag === "Success") return bytes;
+  if (ServerSecretStore.isSecretAlreadyExistsError(saved.failure)) {
+    const stored = yield* readKey(secrets);
+    if (Option.isSome(stored)) return stored.value;
+  }
+  return yield* failure("Could not save this device's API settings key.");
+});
+
+const decodePrivateKey = (key: Uint8Array) =>
+  NodeCrypto.createPrivateKey({ key: Buffer.from(key), format: "der", type: "pkcs8" });
+
+export const recipient = Effect.fn("MeshCodexApi.recipient")(function* (
+  environmentId: EnvironmentId,
+) {
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const saved = yield* readKey(secrets);
+  const bytes = Option.isSome(saved) ? saved.value : yield* createKey(secrets);
+  const publicKey = yield* Effect.try({
+    try: () =>
+      NodeCrypto.createPublicKey(decodePrivateKey(bytes))
+        .export({ format: "pem", type: "spki" })
+        .toString(),
+    catch: () => failure("Could not read this device's API settings key."),
+  });
+  return { environmentId, publicKey };
+});
+
+const open = Effect.fn("MeshCodexApi.open")(function* (
+  environmentId: EnvironmentId,
+  sealed: string,
+) {
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const saved = yield* readKey(secrets);
+  if (Option.isNone(saved)) return yield* invalidCredential();
+  const { plaintext } = yield* Effect.tryPromise({
+    try: () =>
+      compactDecrypt(sealed, decodePrivateKey(saved.value), {
+        keyManagementAlgorithms: [ALGORITHM],
+        contentEncryptionAlgorithms: [ENCRYPTION],
+      }),
+    catch: invalidCredential,
+  });
+  const credential = yield* decodeCredential(decoder.decode(plaintext)).pipe(
+    Effect.mapError(invalidCredential),
+  );
+  if (credential.recipient !== environmentId) return yield* invalidCredential();
+  return credential;
+});
+
+export const resolveApiKey = (environmentId: EnvironmentId, value: string) =>
+  value.startsWith(PREFIX)
+    ? open(environmentId, value.slice(PREFIX.length)).pipe(Effect.map(({ apiKey }) => apiKey))
+    : Effect.succeed(value);
+
+const encrypt = (target: MeshCodexApiRecipient, baseUrl: string, apiKey: string) =>
+  Effect.tryPromise({
+    try: () =>
+      new CompactEncrypt(
+        encoder.encode(
+          encodeCredential({ version: 1, recipient: target.environmentId, baseUrl, apiKey }),
+        ),
+      )
+        .setProtectedHeader({ alg: ALGORITHM, enc: ENCRYPTION })
+        .encrypt(NodeCrypto.createPublicKey(target.publicKey)),
+    catch: () => failure("Could not encrypt the API settings for that device."),
+  });
+
+export const seal = Effect.fn("MeshCodexApi.seal")(function* (
+  environmentId: EnvironmentId,
+  target: MeshCodexApiRecipient,
+) {
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const current = yield* settings.getSettings.pipe(
+    Effect.mapError(() => failure("Could not read Codex API settings.")),
+  );
+  const source = resolveMeshSourceInstance(MESH_CODEX, current.providerInstances);
+  const read = (name: string) =>
+    source.environment?.findLast((variable) => variable.name.toUpperCase() === name)?.value;
+  const key = read(API_KEY_NAME);
+  if (typeof key !== "string" || !key.trim()) {
+    return yield* failure("Save an API key on this device before sharing it.");
+  }
+  const address = read(BASE_URL_NAME);
+  const baseUrl = normalizeCodexApiBaseUrl(typeof address === "string" ? address : undefined);
+  if (!baseUrl) return yield* failure("Set a valid Codex API base URL before sharing it.");
+  const apiKey = yield* resolveApiKey(environmentId, key.trim());
+  return { sealed: yield* encrypt(target, baseUrl, apiKey) };
+});
+
+const save = Effect.fn("MeshCodexApi.save")(function* (next?: { baseUrl: string; sealed: string }) {
+  const settings = yield* ServerSettings.ServerSettingsService;
+  yield* settings
+    .updateProviderInstance((current) => {
+      const codex = resolveMeshSourceInstance(MESH_CODEX, current.providerInstances);
+      const variables = (codex.environment ?? []).filter(({ name }) => {
+        const key = name.toUpperCase();
+        return key !== API_KEY_NAME && key !== BASE_URL_NAME;
+      });
+      const environment = next
+        ? [
+            ...variables,
+            { name: BASE_URL_NAME, value: next.baseUrl, sensitive: false },
+            { name: API_KEY_NAME, value: PREFIX + next.sealed, sensitive: true },
+          ]
+        : variables;
+      return {
+        operation: "upsert",
+        instanceId: MESH_CODEX.instanceId,
+        instance: { ...codex, environment },
+      };
+    })
+    .pipe(Effect.mapError(() => failure("Could not save Codex API settings on this device.")));
+});
+
+export const update = Effect.fn("MeshCodexApi.update")(function* (
+  environmentId: EnvironmentId,
+  input: MeshCodexApiUpdate,
+) {
+  if (input.operation === "remove") return yield* save();
+  const baseUrl = normalizeCodexApiBaseUrl(input.baseUrl);
+  if (!baseUrl) return yield* failure("Enter a valid Codex API base URL.");
+  const target = yield* recipient(environmentId);
+  const sealed = yield* encrypt(target, baseUrl, Redacted.value(input.apiKey));
+  yield* save({ baseUrl, sealed });
+});
+
+export const install = Effect.fn("MeshCodexApi.install")(function* (
+  environmentId: EnvironmentId,
+  { sealed }: MeshCodexApiEnvelope,
+) {
+  const { baseUrl: address } = yield* open(environmentId, sealed);
+  const baseUrl = normalizeCodexApiBaseUrl(address);
+  if (!baseUrl) return yield* invalidCredential();
+  yield* save({ baseUrl, sealed });
+});

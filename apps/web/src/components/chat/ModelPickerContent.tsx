@@ -2,6 +2,7 @@ import { T, useGT, useLocale, useMessages } from "gt-react";
 import { useLegendListRef } from "~/hooks/useLegendListRef";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
+  MESH_GEMINI_WEB,
   type ProviderInstanceId,
   type EnvironmentId,
   type ProviderDriverKind,
@@ -223,7 +224,9 @@ function ModelPickerProviderNotices({
           {setupEntries.map((entry) => (
             <div key={entry.instanceId} className="px-1 py-1.5 text-xs leading-snug">
               <p className="line-clamp-3 text-muted-foreground">
-                {getProviderStatusMessage(entry.snapshot, messages)}
+                {entry.instanceId === MESH_GEMINI_WEB.instanceId
+                  ? MESH_GEMINI_WEB.displayName
+                  : getProviderStatusMessage(entry.snapshot, messages)}
               </p>
               <InlineButton
                 className="mt-1"

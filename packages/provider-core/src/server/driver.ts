@@ -1,6 +1,7 @@
 // Context tags are runtime singletons; drivers need multiple instances.
 import type {
   ProviderConsumeResetCreditOutcome,
+  CodexNativeTool,
   AcpRegistryListSessionsResult,
   AcpRegistryListProvidersResult,
   AcpRegistryOperationError,
@@ -10,6 +11,11 @@ import type {
   ProviderInstanceId,
   ServerProvider,
   ServerProviderWorkspaceSnapshot,
+  WorkspaceProcessStart,
+  WorkspaceProcessAction,
+  WorkspaceProcessSnapshot,
+  WorkspaceDirectoryEntry,
+  WorkspacePathMetadata,
 } from "@t3tools/contracts";
 import type * as Effect from "effect/Effect";
 import type * as Schema from "effect/Schema";
@@ -64,6 +70,57 @@ export interface ProviderInstance {
   readonly orchestrationAdapter: ProviderAdapter.ProviderAdapterV2["Service"];
   readonly textGeneration: ProviderTextGeneration;
   readonly auth?: ProviderAuthController;
+  readonly workspaceTools?: {
+    readonly codexHome: string;
+    readonly nativeThreadPath: (
+      threadId: string,
+    ) => Effect.Effect<string | null, ProviderDriverError>;
+    readonly read: (path: string) => Effect.Effect<string, ProviderDriverError>;
+    readonly write: (path: string, dataBase64: string) => Effect.Effect<void, ProviderDriverError>;
+    readonly listDirectory: (
+      path: string,
+    ) => Effect.Effect<ReadonlyArray<WorkspaceDirectoryEntry>, ProviderDriverError>;
+    readonly metadata: (path: string) => Effect.Effect<WorkspacePathMetadata, ProviderDriverError>;
+    readonly exec: (
+      input: {
+        readonly cwd: string;
+        readonly sandbox: "workspace-write" | "full-access";
+        readonly timeoutMs: number;
+        readonly outputBytesCap?: number;
+      } & ({ readonly command: ReadonlyArray<string> } | { readonly patch: string }),
+    ) => Effect.Effect<
+      {
+        readonly exitCode: number;
+        readonly stdout: string;
+        readonly stderr: string;
+      },
+      ProviderDriverError
+    >;
+    readonly native?: {
+      readonly tools: (
+        cwd?: string,
+      ) => Effect.Effect<ReadonlyArray<CodexNativeTool>, ProviderDriverError>;
+      readonly call: (input: {
+        readonly owner: string;
+        readonly cwd: string;
+        readonly sandbox: "workspace-write" | "full-access";
+        readonly name: string;
+        readonly arguments: Readonly<Record<string, Schema.Json>> | string;
+      }) => Effect.Effect<Schema.Json, ProviderDriverError>;
+    };
+    readonly processes: {
+      readonly start: (
+        owner: string,
+        cwd: string,
+        input: WorkspaceProcessStart,
+      ) => Effect.Effect<WorkspaceProcessSnapshot, ProviderDriverError>;
+      readonly act: (
+        owner: string,
+        processId: string,
+        input: WorkspaceProcessAction,
+      ) => Effect.Effect<WorkspaceProcessSnapshot, ProviderDriverError>;
+    };
+  };
   readonly acpSessionManagement?: {
     readonly listSessions: (input: {
       readonly cwd: string;

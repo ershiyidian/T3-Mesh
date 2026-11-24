@@ -284,5 +284,14 @@ describe("buildRemoteOpenUrl", () => {
         `${editor}, isFile=${isFile}`,
       ).toBe(expected);
     }
+    expect(
+      buildRemoteOpenUrl({
+        editor: "vscode",
+        host: "10.144.144.1",
+        username: "dev",
+        absolutePath: "/work/my file.md",
+        position: { line: 42, column: 7 },
+      }),
+    ).toBe("vscode://vscode-remote/ssh-remote+dev%4010.144.144.1/work/my%20file.md:42:7");
   });
 });

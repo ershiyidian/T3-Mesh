@@ -1935,6 +1935,12 @@ export function threadShellFromProjection(
     ...(projection.thread.delegatedFrom === undefined
       ? {}
       : { delegatedFrom: projection.thread.delegatedFrom }),
+    ...(projection.thread.recoveredFrom === undefined
+      ? {}
+      : { recoveredFrom: projection.thread.recoveredFrom }),
+    ...(projection.thread.additionalWorkspaces === undefined
+      ? {}
+      : { additionalWorkspaces: projection.thread.additionalWorkspaces }),
     latestRunId: latestRun?.id ?? null,
     latestRunRequestedAt: latestRun?.requestedAt ?? null,
     latestRunStartedAt: latestRun?.startedAt ?? null,
@@ -2249,6 +2255,12 @@ function shellFromState(input: {
     ...(input.state.thread.delegatedFrom === undefined
       ? {}
       : { delegatedFrom: input.state.thread.delegatedFrom }),
+    ...(input.state.thread.recoveredFrom === undefined
+      ? {}
+      : { recoveredFrom: input.state.thread.recoveredFrom }),
+    ...(input.state.thread.additionalWorkspaces === undefined
+      ? {}
+      : { additionalWorkspaces: input.state.thread.additionalWorkspaces }),
     latestRunId: input.state.latestRunId,
     latestRunRequestedAt: input.state.latestRunRequestedAt,
     latestRunStartedAt: input.state.latestRunStartedAt,

@@ -27,6 +27,7 @@ import {
 } from "@t3tools/client-runtime/state/models";
 import {
   AuthOrchestrationOperateScope,
+  MESH_CODEX,
   type EnvironmentId,
   type EnvironmentMachineKind,
 } from "@t3tools/contracts";
@@ -35,6 +36,7 @@ import type { SnoozePresetSetting } from "@t3tools/contracts/settings";
 import { canSnooze } from "@t3tools/client-runtime/state/thread-settled";
 import { threadChipCopyTarget } from "@t3tools/client-runtime/thread-reference";
 import type { MenuAction } from "@react-native-menu/menu";
+import { useAtomValue } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
 import { msg, T, useGT, useMessages } from "gt-react-native";
 import { memo, useCallback, useMemo, useState, type ComponentProps } from "react";
@@ -58,6 +60,8 @@ import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { copyThreadReference } from "../../lib/copyThreadReference";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import { useEnvironmentScope } from "../../state/session";
+import { useCheckpointAccess } from "../../state/meshCheckpoints";
+import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import {
   pendingDraftBranchNeedsRefs,
@@ -932,6 +936,12 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const handleRename = useCallback(() => onRenameThread(thread), [onRenameThread, thread]);
   const canOperateThread = useEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope);
   const canShareWithGuest = useCanShareWithGuest(thread.environmentId);
+  const canManageBackup = useCheckpointAccess(thread.environmentId);
+  const connected = useAtomValue(connectedEnvironmentIdsAtom);
+  const codex = thread.modelSelection.instanceId === MESH_CODEX.instanceId;
+  const sourceConnected = connected.includes(thread.environmentId);
+  const showBackup = codex && canManageBackup && sourceConnected;
+  const showRecovery = codex && !sourceConnected && connected.length > 0;
   const navigation = useNavigation();
   const handleRegenerateTitle = useCallback(
     () => onRegenerateThreadTitle(thread),
@@ -1113,6 +1123,18 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       ...(canShareWithGuest
         ? [{ id: "share-guest", title: gt("Share with guest"), image: "person.badge.plus" }]
         : []),
+      ...(showBackup
+        ? [{ id: "session-backup", title: gt("Session backup"), image: "icloud.and.arrow.up" }]
+        : []),
+      ...(showRecovery
+        ? [
+            {
+              id: "session-recovery",
+              title: gt("Continue on another environment"),
+              image: "arrow.right.circle",
+            },
+          ]
+        : []),
     ];
     if (snoozedRow) {
       return layoutThreadListV2RowMenuActions(
@@ -1199,6 +1221,8 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     reorderMenuItems,
     snoozePresetActions,
     snoozedRow,
+    showBackup,
+    showRecovery,
     gt,
     m,
     swipeActions.secondary,
@@ -1246,6 +1270,18 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         navigation.navigate("ThreadGuestShare", {
           environmentId: thread.environmentId,
           threadId: thread.id,
+        });
+      }
+      if (nativeEvent.event === "session-backup") {
+        navigation.navigate("SettingsEnvironmentDetail", {
+          environmentId: thread.environmentId,
+          backupThreadId: thread.id,
+          backupThreadTitle: thread.title,
+        });
+      }
+      if (nativeEvent.event === "session-recovery") {
+        navigation.navigate("SettingsEnvironments", {
+          backupSource: { environmentId: thread.environmentId, threadId: thread.id },
         });
       }
       if (nativeEvent.event === "delete") handleDelete();
