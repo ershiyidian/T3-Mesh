@@ -84,6 +84,7 @@ interface CapturedTurn {
   readonly text: string;
   readonly modelSelection: ModelSelection;
   readonly attachments: ReadonlyArray<ChatAttachment>;
+  readonly contextAttachment?: ProviderAdapter.ProviderAdapterV2TurnInput["contextAttachment"];
   readonly nativeThreadId?: string | null;
   readonly providerTurnOrdinal?: number;
   readonly nativeThreadHasTurns?: boolean;
@@ -306,6 +307,9 @@ function makeTestAdapter(input: {
                   text: turnInput.message.text,
                   modelSelection: turnInput.modelSelection,
                   attachments: turnInput.message.attachments,
+                  ...(turnInput.contextAttachment === undefined
+                    ? {}
+                    : { contextAttachment: turnInput.contextAttachment }),
                   nativeThreadId: turnInput.providerThread.nativeThreadRef?.nativeId ?? null,
                   providerTurnOrdinal: turnInput.providerTurnOrdinal,
                   ...(turnInput.nativeThreadHasTurns === undefined
@@ -545,6 +549,73 @@ class ClaudeMcpRegistrationTimeoutError extends Schema.TaggedError<ClaudeMcpRegi
 ) {}
 
 describe("orchestration v2 provider switching", () => {
+  it.live("delivers a delegated first turn's background as an attachment", () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("delegated-first-turn");
+      const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("gemini-web"),
+        model: "deeper-analysis",
+      };
+      const registry = ProviderAdapterRegistry.layerFromAdapters([
+        makeTestAdapter({
+          instanceId: modelSelection.instanceId,
+          driver: GROK_DRIVER,
+          capabilities: ClaudeProviderCapabilitiesV2,
+          modelSelection,
+          responseByRunOrdinal: { 1: "Reviewed" },
+          capturedTurns,
+        }),
+      ]);
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("delegated-context:create"),
+          threadId,
+          projectId,
+          createdBy: "agent",
+          creationSource: "mcp",
+          title: "Review",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          initialMessage: {
+            messageId: MessageId.make("delegated-context:message"),
+            text: "Check the routes.",
+            attachments: [],
+            context: { version: 1, records: [], delegation: "Keep both routes for failover." },
+          },
+        });
+        yield* worker.drain();
+        const turns = yield* Ref.get(capturedTurns);
+        assert.lengthOf(turns, 1);
+        assert.deepEqual(turns[0]?.contextAttachment, {
+          name: "delegation-context.txt",
+          text: "Keep both routes for failover.",
+        });
+        assert.notInclude(turns[0]?.text, "Keep both routes for failover.");
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            {
+              name: "delegated-first-turn",
+              runtimePolicyOverride: {
+                cwd,
+                approvalPolicy: "never",
+                sandboxPolicy: { type: "readOnly" },
+              },
+            },
+            registry,
+          ),
+        ),
+      );
+    }),
+  );
+
   it.live.each([
     "compact-native",
     "compact-legacy",

@@ -1,5 +1,9 @@
 import {
   AuthEnvironmentMaintainScope,
+  AuthAccessReadScope,
+  EnvironmentId,
+  type EnvironmentAuthorizationError,
+  type OrchestratorMcpFailure,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
   AuthProvidersManageScope,
@@ -107,6 +111,41 @@ it("requires operate permission for tool updates even alongside a read-only chec
   );
   expect(requiredScopeForDeviceList({ updateTool: "hub" })).toBe(AuthOrchestrationOperateScope);
 });
+
+it.effect.each([
+  { method: WS_METHODS.peerProjectsBrowse, scope: AuthFilesystemReadScope },
+  { method: WS_METHODS.peerProjectsCreate, scope: AuthOrchestrationOperateScope },
+  { method: WS_METHODS.peerProjectsRegister, scope: AuthOrchestrationOperateScope },
+] as const)("requires link access for %s", ({ method, scope }) =>
+  Effect.gen(function* () {
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+      ),
+    );
+    const client = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(
+          group.toLayerHandler(method, () => Effect.die("Unauthorized peer project handler ran")),
+          RpcAuthorization.layer([scope]),
+        ),
+      ),
+    );
+    const input = {
+      environmentId: EnvironmentId.make("remote"),
+      partialPath: "/",
+      name: "Project",
+      title: "Project",
+      workspaceRoot: "/project",
+    };
+    const request: Effect.Effect<unknown, EnvironmentAuthorizationError | OrchestratorMcpFailure> =
+      client[method](input);
+    expect(yield* request.pipe(Effect.asVoid, Effect.flip)).toMatchObject({
+      _tag: "EnvironmentAuthorizationError",
+      requiredPermission: AuthAccessReadScope,
+    });
+  }),
+);
 
 describe("RPC scope middleware", () => {
   const tested = [WS_METHODS.serverProbe, WS_METHODS.serverRetryResourceTelemetry] as const;

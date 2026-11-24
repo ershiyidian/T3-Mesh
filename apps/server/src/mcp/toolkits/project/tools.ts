@@ -7,6 +7,7 @@ import {
   ThreadId,
   RunId,
   OrchestrationV2DelegatedFrom,
+  DelegationContextText,
   OrchestrationV2AdditionalWorkspaces,
   OrchestrationV2RunStatus,
   OrchestrationV2ThreadLaunchWorkspaceStrategy,
@@ -14,6 +15,10 @@ import {
   ProviderInteractionMode,
   Project,
   ProjectCreatePayload,
+  ProjectCreateNewInput,
+  ProjectCreateNewResult,
+  FilesystemBrowseInput,
+  FilesystemBrowseResult,
   ProjectUpdatePayload,
   ProjectId,
   OrchestratorMcpClientRequestId,
@@ -34,6 +39,7 @@ import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
+import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
@@ -78,6 +84,23 @@ const ProjectReadTool = Tool.make("t3_project_read", {
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
+const ProjectBrowseFoldersTool = Tool.make("t3_project_browse_folders", {
+  ...shared,
+  description: "List folders on this environment for the project picker. Requires full access.",
+  parameters: FilesystemBrowseInput,
+  success: FilesystemBrowseResult,
+  dependencies: [...shared.dependencies, WorkspaceEntries.WorkspaceEntries],
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false);
+const ProjectCreateEmptyTool = Tool.make("t3_project_create_empty", {
+  ...shared,
+  description:
+    "Create and register an empty project folder on this environment. Requires full access.",
+  parameters: Schema.Struct({ name: ProjectCreateNewInput.fields.name }),
+  success: ProjectCreateNewResult,
+  dependencies: [...shared.dependencies, ManagedProjectFolders.ManagedProjectFolders],
+}).annotate(Tool.Destructive, true);
 const ProjectCreateTool = Tool.make("t3_project_create", {
   ...shared,
   description:
@@ -166,6 +189,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
     /** Set by a linked environment launching its agent's delegated task here; ignored otherwise. */
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+    delegatedContext: Schema.optionalKey(DelegationContextText),
   }),
   success: Schema.Struct({
     threadId: ThreadId,
@@ -200,3 +224,5 @@ export const ProjectToolkit = Toolkit.make(
   ProjectDeleteTool,
   ProjectCloneTool,
 );
+
+export const ProjectFolderToolkit = Toolkit.make(ProjectBrowseFoldersTool, ProjectCreateEmptyTool);

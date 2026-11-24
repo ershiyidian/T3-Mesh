@@ -41,6 +41,7 @@ import {
   taskPrompt,
 } from "../mcp/delegatedTaskModes.ts";
 import { followUpOwnerRun } from "../orchestration-v2/CommandPolicy.ts";
+import { readDelegationContext } from "../orchestration-v2/ContextHandoffService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -343,6 +344,20 @@ const make = Effect.gen(function* () {
       // the forwarder scopes the launch's, and the record's names it.
       const key = input.clientRequestId ?? (yield* random.uuidV4());
       const task = taskPrompt(input);
+      const delegatedContext = yield* readDelegationContext(
+        projections,
+        parent.thread.id,
+        parentRun,
+        instanceId,
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: `Could not prepare parent conversation excerpts: ${cause.message}`,
+            }),
+        ),
+      );
       const title = input.title ?? parent.thread.title;
       const launched = yield* forwarding.call(
         scope,
@@ -355,6 +370,7 @@ const make = Effect.gen(function* () {
           ...(runtimeMode === undefined ? {} : { runtimeMode }),
           ...(interactionMode === undefined ? {} : { interactionMode }),
           message: task,
+          ...(delegatedContext === undefined ? {} : { delegatedContext }),
           clientRequestId: `delegate:${scope.thread.threadId}:${key}`,
           // The thread there shows it is this thread's subagent, with a way back.
           delegatedFrom: {

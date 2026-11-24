@@ -815,7 +815,7 @@ it.effect.each(clampedListLimits)(
 
 it("keeps cross-tool routing out of the delegate_task description", () => {
   const description = OrchestratorToolkit.tools.delegate_task.description ?? "";
-  expect(description).toContain("Start one child agent with only `task`");
+  expect(description).toContain("Start one child agent with a self-contained `task`");
   // Review rounds, follow-ups, and polling are routed in the system text.
   expect(description).not.toContain("t3_thread_send");
   expect(description).not.toContain("Do not poll");
@@ -1669,6 +1669,7 @@ it.effect("hides tools for links and refuses another environment while the beta 
       );
       const settingsContext = yield* Layer.build(ServerSettings.layerTest());
       const settings = Context.get(settingsContext, ServerSettings.ServerSettingsService);
+      yield* settings.updateSettings({ linkedEnvironmentsEnabled: false });
       const serverLayer = McpHttpServer.layerMcpTransport(
         McpHttpServer.toolkitRegistration(
           LinksToolkit,
@@ -2151,67 +2152,223 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("defers non-core T3 tools for Gemini, exposes unprefixed native tools, and strips t3TaskId", () =>
-  Effect.scoped(Effect.gen(function* () {
-    const mk = (id: string, label = "Google"): McpInvocationContext.McpInvocationScope => ({
-      environmentId, requestNamespace: `client:${id}`, thread: undefined,
-      client: { sessionId: id, label, access: "full-access" },
-      capabilities: new Set(["orchestration"]), issuedAt: 1,
-    });
-    const tokens = new Map([["g1.s", mk("g1")], ["g2.s", mk("g2")], ["o.s", mk("o", "Other")]]);
-    const ok = Schema.Struct({ ok: Schema.Boolean });
-    const T = Toolkit.make(
-      Tool.make("t3_environment_links", { description: "List links.", success: ok, failure: OrchestratorMcpFailure, failureMode: "return" }),
-      Tool.make("t3_project_list", { description: "List projects.", parameters: Schema.Struct({ limit: Schema.optional(Schema.Int) }), success: ok, failure: OrchestratorMcpFailure, failureMode: "return" }),
-      Tool.make("t3_thread_read", { description: "Read thread by id.", parameters: Schema.Struct({ threadId: Schema.String }), success: Schema.Struct({ threadId: Schema.String }), failure: OrchestratorMcpFailure, failureMode: "return" }),
-      Tool.make("exec_command", { description: "Run PTY command.", parameters: Schema.Struct({ cmd: Schema.String }), success: Schema.Struct({ cmd: Schema.String }), failure: OrchestratorMcpFailure, failureMode: "return" }),
-      Tool.make("update_plan", { description: "Update plan.", parameters: Schema.Struct({ explanation: Schema.optional(Schema.String) }), success: ok, failure: OrchestratorMcpFailure, failureMode: "return" }),
-      Tool.make("schedule_task", { description: "Schedule work.", success: ok, failure: OrchestratorMcpFailure, failureMode: "return" }),
-    );
-    const nativeNames = new Set(["exec_command", "update_plan"]);
-    const srv = McpHttpServer.layerMcpTransport(Layer.mergeAll(
-      McpHttpServer.toolkitRegistration(T, McpToolAccess.toLayer(T, {
-        t3_environment_links: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
-        t3_project_list: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
-        t3_thread_read: McpToolAccess.reads(({ threadId }) => Effect.succeed({ threadId })),
-        exec_command: McpToolAccess.reads(({ cmd }) => Effect.succeed({ cmd })),
-        update_plan: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
-        schedule_task: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
-      })),
-      McpHttpServer.makeLayerToolSearch(nativeNames),
-    )).pipe(
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
-      Layer.provide(Layer.mock(McpSessionRegistry.McpSessionRegistry)({ resolve: () => Effect.undefined })),
-      Layer.provide(Layer.succeed(McpHttpServer.McpClientAuthenticator, {
-        authenticate: (req) => Effect.succeed(tokens.get(req.headers.authorization?.replace(/^Bearer /iu, "") ?? "")),
-      })),
-    );
-    yield* HttpRouter.serve(srv, { disableListenLog: true, disableLogger: true }).pipe(Layer.build);
-    const hc = yield* HttpClient.HttpClient;
-    const open = (tok: string, ua: string) => Effect.gen(function* () {
-      const h = { accept: "application/json, text/event-stream", authorization: `Bearer ${tok}`, "user-agent": ua };
-      const init = yield* hc.post("/mcp", { headers: h, body: HttpBody.text(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "p", version: "1" } } }), "application/json") });
-      const rpc = (method: string, params: object) => hc.post("/mcp", {
-        headers: { ...h, "mcp-session-id": init.headers["mcp-session-id"]!, "mcp-protocol-version": "2025-06-18" },
-        body: HttpBody.text(JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }), "application/json"),
-      }).pipe(Effect.flatMap((r) => r.text), Effect.map((txt): any => txt.split("\n").filter((l) => l.startsWith("data: ") || l.startsWith("{")).map((l) => JSON.parse(l.replace(/^data: /u, ""))).find((m) => m.id === 2)));
-      return {
-        listed: rpc("tools/list", {}).pipe(Effect.map((b) => (b.result.tools as Array<{ name: string }>).map((x) => x.name).sort())),
-        call: (name: string, args: object) => rpc("tools/call", { name, arguments: args }).pipe(Effect.map((b) => b.result)),
-      };
-    });
-    const g1 = yield* open("g1.s", "Google"), g2 = yield* open("g2.s", "Google"), o = yield* open("o.s", "Other");
-    expect(yield* g1.listed).toEqual(["exec_command", "t3_environment_links", "t3_invoke", "t3_project_list", "tool_search", "update_plan"]);
-    expect(yield* o.listed).toEqual(["exec_command", "schedule_task", "t3_environment_links", "t3_project_list", "t3_thread_read", "update_plan"]);
-    const tid = "0dd30991-a0b1-487c-8fe3-89910c6b1fa4";
-    expect(yield* g1.call("t3_environment_links", { t3TaskId: tid })).toMatchObject({ isError: false, structuredContent: { ok: true } });
-    expect(yield* g1.call("t3_thread_read", { threadId: "t1", t3TaskId: tid })).toMatchObject({ isError: false, structuredContent: { threadId: "t1" } });
-    expect(yield* g1.call("exec_command", { cmd: "echo ok", t3TaskId: tid })).toMatchObject({ isError: false, structuredContent: { cmd: "echo ok" } });
-    expect(yield* g1.call("tool_search", { query: "thread", t3TaskId: tid })).toMatchObject({ isError: false, structuredContent: { tools: [{ name: "t3_thread_read", description: "Read thread by id." }] } });
-    expect(yield* g1.call("t3_invoke", { name: "t3_thread_read", arguments: { threadId: "t2" }, t3TaskId: tid })).toMatchObject({ isError: false, structuredContent: { threadId: "t2" } });
-    expect(yield* g1.call("t3_invoke", { name: "t3_invoke", arguments: {}, t3TaskId: tid })).toMatchObject({ isError: true });
-    expect(yield* g1.listed).toEqual(["exec_command", "t3_environment_links", "t3_invoke", "t3_project_list", "t3_thread_read", "tool_search", "update_plan"]);
-    expect(yield* g2.listed).toEqual(["exec_command", "t3_environment_links", "t3_invoke", "t3_project_list", "tool_search", "update_plan"]);
-  })).pipe(Effect.provide(NodeHttpServer.layerTest)),
+it.effect(
+  "defers non-core T3 tools for Gemini, exposes unprefixed native tools, and strips t3TaskId",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const mk = (id: string, label = "Google"): McpInvocationContext.McpInvocationScope => ({
+          environmentId,
+          requestNamespace: `client:${id}`,
+          thread: undefined,
+          client: { sessionId: id, label, access: "full-access" },
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 1,
+        });
+        const tokens = new Map([
+          ["g1.s", mk("g1")],
+          ["g2.s", mk("g2")],
+          ["o.s", mk("o", "Other")],
+        ]);
+        const ok = Schema.Struct({ ok: Schema.Boolean });
+        const T = Toolkit.make(
+          Tool.make("t3_environment_links", {
+            description: "List links.",
+            success: ok,
+            failure: OrchestratorMcpFailure,
+            failureMode: "return",
+          }),
+          Tool.make("t3_project_list", {
+            description: "List projects.",
+            parameters: Schema.Struct({ limit: Schema.optional(Schema.Int) }),
+            success: ok,
+            failure: OrchestratorMcpFailure,
+            failureMode: "return",
+          }),
+          Tool.make("t3_thread_read", {
+            description: "Read thread by id.",
+            parameters: Schema.Struct({ threadId: Schema.String }),
+            success: Schema.Struct({ threadId: Schema.String }),
+            failure: OrchestratorMcpFailure,
+            failureMode: "return",
+          }),
+          Tool.make("exec_command", {
+            description: "Run PTY command.",
+            parameters: Schema.Struct({ cmd: Schema.String }),
+            success: Schema.Struct({ cmd: Schema.String }),
+            failure: OrchestratorMcpFailure,
+            failureMode: "return",
+          }),
+          Tool.make("update_plan", {
+            description: "Update plan.",
+            parameters: Schema.Struct({ explanation: Schema.optional(Schema.String) }),
+            success: ok,
+            failure: OrchestratorMcpFailure,
+            failureMode: "return",
+          }),
+          Tool.make("schedule_task", {
+            description: "Schedule work.",
+            success: ok,
+            failure: OrchestratorMcpFailure,
+            failureMode: "return",
+          }),
+        );
+        const nativeNames = new Set(["exec_command", "update_plan"]);
+        const srv = McpHttpServer.layerMcpTransport(
+          Layer.mergeAll(
+            McpHttpServer.toolkitRegistration(
+              T,
+              McpToolAccess.toLayer(T, {
+                t3_environment_links: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
+                t3_project_list: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
+                t3_thread_read: McpToolAccess.reads(({ threadId }) => Effect.succeed({ threadId })),
+                exec_command: McpToolAccess.reads(({ cmd }) => Effect.succeed({ cmd })),
+                update_plan: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
+                schedule_task: McpToolAccess.reads(() => Effect.succeed({ ok: true })),
+              }),
+            ),
+            McpHttpServer.makeLayerToolSearch(nativeNames),
+          ),
+        ).pipe(
+          Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(
+            Layer.mock(McpSessionRegistry.McpSessionRegistry)({ resolve: () => Effect.undefined }),
+          ),
+          Layer.provide(
+            Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+              authenticate: (req) =>
+                Effect.succeed(
+                  tokens.get(req.headers.authorization?.replace(/^Bearer /iu, "") ?? ""),
+                ),
+            }),
+          ),
+        );
+        yield* HttpRouter.serve(srv, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.build,
+        );
+        const hc = yield* HttpClient.HttpClient;
+        const open = (tok: string, ua: string) =>
+          Effect.gen(function* () {
+            const h = {
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${tok}`,
+              "user-agent": ua,
+            };
+            const init = yield* hc.post("/mcp", {
+              headers: h,
+              body: HttpBody.text(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "initialize",
+                  params: {
+                    protocolVersion: "2025-06-18",
+                    capabilities: {},
+                    clientInfo: { name: "p", version: "1" },
+                  },
+                }),
+                "application/json",
+              ),
+            });
+            const rpc = (method: string, params: object) =>
+              hc
+                .post("/mcp", {
+                  headers: {
+                    ...h,
+                    "mcp-session-id": init.headers["mcp-session-id"]!,
+                    "mcp-protocol-version": "2025-06-18",
+                  },
+                  body: HttpBody.text(
+                    JSON.stringify({ jsonrpc: "2.0", id: 2, method, params }),
+                    "application/json",
+                  ),
+                })
+                .pipe(
+                  Effect.flatMap((r) => r.text),
+                  Effect.map((txt): any =>
+                    txt
+                      .split("\n")
+                      .filter((l) => l.startsWith("data: ") || l.startsWith("{"))
+                      .map((l) => JSON.parse(l.replace(/^data: /u, "")))
+                      .find((m) => m.id === 2),
+                  ),
+                );
+            return {
+              listed: rpc("tools/list", {}).pipe(
+                Effect.map((b) =>
+                  (b.result.tools as Array<{ name: string }>).map((x) => x.name).sort(),
+                ),
+              ),
+              call: (name: string, args: object) =>
+                rpc("tools/call", { name, arguments: args }).pipe(Effect.map((b) => b.result)),
+            };
+          });
+        const g1 = yield* open("g1.s", "Google"),
+          g2 = yield* open("g2.s", "Google"),
+          o = yield* open("o.s", "Other");
+        expect(yield* g1.listed).toEqual([
+          "exec_command",
+          "t3_environment_links",
+          "t3_invoke",
+          "t3_project_list",
+          "tool_search",
+          "update_plan",
+        ]);
+        expect(yield* o.listed).toEqual([
+          "exec_command",
+          "schedule_task",
+          "t3_environment_links",
+          "t3_project_list",
+          "t3_thread_read",
+          "update_plan",
+        ]);
+        const tid = "0dd30991-a0b1-487c-8fe3-89910c6b1fa4";
+        expect(yield* g1.call("t3_environment_links", { t3TaskId: tid })).toMatchObject({
+          isError: false,
+          structuredContent: { ok: true },
+        });
+        expect(yield* g1.call("t3_thread_read", { threadId: "t1", t3TaskId: tid })).toMatchObject({
+          isError: false,
+          structuredContent: { threadId: "t1" },
+        });
+        expect(yield* g1.call("exec_command", { cmd: "echo ok", t3TaskId: tid })).toMatchObject({
+          isError: false,
+          structuredContent: { cmd: "echo ok" },
+        });
+        expect(yield* g1.call("tool_search", { query: "thread", t3TaskId: tid })).toMatchObject({
+          isError: false,
+          structuredContent: {
+            tools: [{ name: "t3_thread_read", description: "Read thread by id." }],
+          },
+        });
+        expect(
+          yield* g1.call("t3_invoke", {
+            name: "t3_thread_read",
+            arguments: { threadId: "t2" },
+            t3TaskId: tid,
+          }),
+        ).toMatchObject({ isError: false, structuredContent: { threadId: "t2" } });
+        expect(
+          yield* g1.call("t3_invoke", { name: "t3_invoke", arguments: {}, t3TaskId: tid }),
+        ).toMatchObject({ isError: true });
+        expect(yield* g1.listed).toEqual([
+          "exec_command",
+          "t3_environment_links",
+          "t3_invoke",
+          "t3_project_list",
+          "t3_thread_read",
+          "tool_search",
+          "update_plan",
+        ]);
+        expect(yield* g2.listed).toEqual([
+          "exec_command",
+          "t3_environment_links",
+          "t3_invoke",
+          "t3_project_list",
+          "tool_search",
+          "update_plan",
+        ]);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

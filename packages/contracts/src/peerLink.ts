@@ -8,6 +8,7 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import { ExecutionEnvironmentPlatformOs } from "./environment.ts";
 import { HostResourcesSnapshot } from "./resourceTelemetry.ts";
 
 /**
@@ -42,6 +43,7 @@ export const LinkedWorkspace = Schema.Struct({
 export const PeerLinkSummary = Schema.Struct({
   ...PeerLink.fields,
   status: PeerLinkStatus,
+  os: Schema.optionalKey(ExecutionEnvironmentPlatformOs),
   resources: Schema.optionalKey(HostResourcesSnapshot),
   workspaces: Schema.optionalKey(Schema.Array(LinkedWorkspace)),
 });

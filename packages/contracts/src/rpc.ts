@@ -34,11 +34,12 @@ import {
   ChatGptHandoffState,
 } from "./providerSetup.ts";
 import { MeshCodexApiEnvelope, MeshCodexApiRecipient, MeshCodexApiUpdate } from "./meshCodexApi.ts";
+import { OrchestratorMcpFailure } from "./orchestratorMcp.ts";
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
-import { NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -551,6 +552,9 @@ export const WS_METHODS = {
   serverGetDatabaseStorage: "server.getDatabaseStorage",
   serverReclaimDatabaseSpace: "server.reclaimDatabaseSpace",
   peerLinksList: "peerLinks.list",
+  peerProjectsBrowse: "peerProjects.browse",
+  peerProjectsCreate: "peerProjects.create",
+  peerProjectsRegister: "peerProjects.register",
   peerLinksLink: "peerLinks.link",
   peerLinksUnlink: "peerLinks.unlink",
   peerLinksAnswerRequest: "peerLinks.answerRequest",
@@ -918,6 +922,29 @@ const WsPeerLinksListRpc = Rpc.make(WS_METHODS.peerLinksList, {
   }),
   success: Schema.Struct({ links: Schema.Array(PeerLinkSummary) }),
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
+});
+
+const WsPeerProjectsBrowseRpc = Rpc.make(WS_METHODS.peerProjectsBrowse, {
+  payload: Schema.Struct({ environmentId: EnvironmentId, ...FilesystemBrowseInput.fields }),
+  success: FilesystemBrowseResult,
+  error: Schema.Union([OrchestratorMcpFailure, EnvironmentAuthorizationError]),
+});
+const WsPeerProjectsCreateRpc = Rpc.make(WS_METHODS.peerProjectsCreate, {
+  payload: Schema.Struct({
+    environmentId: EnvironmentId,
+    name: ProjectCreateNewInput.fields.name,
+  }),
+  success: ProjectCreateNewResult,
+  error: Schema.Union([OrchestratorMcpFailure, EnvironmentAuthorizationError]),
+});
+const WsPeerProjectsRegisterRpc = Rpc.make(WS_METHODS.peerProjectsRegister, {
+  payload: Schema.Struct({
+    environmentId: EnvironmentId,
+    title: Project.fields.title,
+    workspaceRoot: Project.fields.workspaceRoot,
+  }),
+  success: Project,
+  error: Schema.Union([OrchestratorMcpFailure, EnvironmentAuthorizationError]),
 });
 
 const WsPeerLinksLinkRpc = Rpc.make(WS_METHODS.peerLinksLink, {
@@ -2336,6 +2363,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerReclaimDatabaseSpaceRpc,
   WsServerUpdateSettingsRpc,
   WsPeerLinksListRpc,
+  WsPeerProjectsBrowseRpc,
+  WsPeerProjectsCreateRpc,
+  WsPeerProjectsRegisterRpc,
   WsPeerLinksLinkRpc,
   WsPeerLinksUnlinkRpc,
   WsPeerLinksAnswerRequestRpc,

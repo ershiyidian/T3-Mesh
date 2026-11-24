@@ -8,7 +8,11 @@ import {
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
-import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
+import {
+  createAttachmentId,
+  createDeterministicAttachmentId,
+  resolveAttachmentPath,
+} from "../attachmentStore.ts";
 import { visibleConversationItems } from "./ContextHandoffService.ts";
 import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
 
@@ -76,18 +80,22 @@ export const readProviderSwitchAttachment = Effect.fn("readProviderSwitchAttachm
   };
 });
 
-export const saveProviderSwitchAttachment = Effect.fn("saveProviderSwitchAttachment")(function* (
+export const saveProviderContextAttachment = Effect.fn("saveProviderContextAttachment")(function* (
   fs: FileSystem.FileSystem,
   attachmentsDir: string,
   threadId: string,
   attachment: { readonly name: string; readonly text: string },
+  stableKey?: string,
 ) {
-  const id = createAttachmentId(threadId, ".txt");
+  const id =
+    stableKey === undefined
+      ? createAttachmentId(threadId, ".txt")
+      : createDeterministicAttachmentId(threadId, stableKey);
   if (id === null)
     return yield* new ProviderSwitchAttachmentError({ message: "Invalid attachment thread." });
   const file: ChatFileAttachment = {
     type: "file",
-    id,
+    id: stableKey === undefined ? id : `${id}-txt`,
     name: attachment.name,
     mimeType: "text/plain",
     sizeBytes: Buffer.byteLength(attachment.text),

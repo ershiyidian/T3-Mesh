@@ -78,6 +78,7 @@ export function useNewProject() {
     readonly name: string;
     readonly publishTo: NewProjectPublishTarget | null;
     readonly autoWorkspaces?: boolean;
+    readonly openThread?: boolean;
   }): Promise<boolean> => {
     const result = await createNew({
       environmentId: input.environmentId,
@@ -128,6 +129,7 @@ export function useNewProject() {
         target: input.publishTo,
       });
     }
+    if (input.openThread === false) return true;
 
     const projectRef = scopeProjectRef(input.environmentId, projectId);
     // Wait for the stored project path; drafts use it as their key.

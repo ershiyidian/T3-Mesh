@@ -128,6 +128,7 @@ import {
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import {
   ContextHandoffServiceV2,
+  readDelegationContext,
   readForkHistoryItems,
   readInheritedHandoffItems,
   visibleConversationItems,
@@ -9993,6 +9994,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: taskTurnItem,
       });
 
+      const delegation = yield* readDelegationContext(
+        projectionStore,
+        command.parentThreadId,
+        parentRun,
+        command.modelSelection.instanceId,
+      ).pipe(
+        Effect.mapError(
+          (cause) => new OrchestratorProjectionError({ threadId: command.parentThreadId, cause }),
+        ),
+      );
       const childMessageCommand = {
         type: "message.dispatch",
         createdBy: command.createdBy,
@@ -10003,6 +10014,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         messageId: childMessageId,
         text: command.task,
         attachments: [],
+        ...(delegation === undefined ? {} : { context: { version: 1, records: [], delegation } }),
         modelSelection: command.modelSelection,
         dispatchMode:
           command.workspaceStrategy === undefined

@@ -124,6 +124,7 @@ import { configuredHostedAppUrl } from "../hostedPairing";
 import { desktopLocalBackendId } from "../connection/desktopLocal";
 import { filesystemEnvironment, useFilesystemReadAccess } from "../state/filesystem";
 import { projectEnvironment } from "../state/projects";
+import { peerLinkEnvironment, usePeerLinkHosts } from "~/state/peerLinks";
 import { useEnvironmentQuery } from "../state/query";
 import { serverEnvironment } from "../state/server";
 import { threadEnvironment } from "../state/threads";
@@ -583,6 +584,7 @@ function OpenCommandPaletteDialog(props: {
     readonly sourcesEnvironmentId: EnvironmentId | null;
     readonly autoWorkspaces?: boolean;
   } | null>(null);
+  const [newProjectTargets, setNewProjectTargets] = useState<ReadonlyArray<EnvironmentId>>([]);
   const [newProjectPublishes, setNewProjectPublishes] = useState(false);
   const [newProjectPublishKind, setNewProjectPublishKind] =
     useState<SourceControlProviderKind | null>(null);
@@ -631,6 +633,33 @@ function OpenCommandPaletteDialog(props: {
       : null;
   };
 
+  const projectPeerHosts = usePeerLinkHosts();
+  const peerProjectRoutes = useAtomValue(
+    peerLinkEnvironment.projectRoutes(
+      projectPeerHosts
+        .filter(({ environmentId }) =>
+          readEnvironmentScope(environmentId, AuthOrchestrationOperateScope),
+        )
+        .map(({ environmentId }) => environmentId)
+        .sort()
+        .join(","),
+    ),
+  );
+  const peerProjectRouteFor = (environmentId: EnvironmentId | null) =>
+    environmentId === null ||
+    environments.some(
+      (entry) =>
+        entry.environmentId === environmentId &&
+        canCreateProjectInEnvironment(entry.connection.phase),
+    )
+      ? undefined
+      : peerProjectRoutes.get(environmentId);
+  const registerPeerProject = useAtomCommand(peerLinkEnvironment.registerProject, {
+    reportFailure: false,
+  });
+  const createPeerProject = useAtomCommand(peerLinkEnvironment.createProject, {
+    reportFailure: false,
+  });
   const addProjectEnvironmentOptions = (() => {
     const options = environments
       .filter((environment) => canCreateProjectInEnvironment(environment.connection.phase))
@@ -653,12 +682,18 @@ function OpenCommandPaletteDialog(props: {
         };
       });
 
-    options.sort((left, right) => {
-      if (left.isPrimary !== right.isPrimary) {
-        return left.isPrimary ? -1 : 1;
-      }
-      return left.label.localeCompare(right.label);
-    });
+    for (const [environmentId, { link }] of peerProjectRoutes) {
+      if (options.some((option) => option.environmentId === environmentId)) continue;
+      options.push({
+        environmentId,
+        label: link.label,
+        isPrimary: false,
+        machine: "server",
+        isConnected: true,
+        status: gt("Connected"),
+      });
+    }
+    options.sort((left, right) => left.label.localeCompare(right.label));
 
     return options;
   })();
@@ -677,7 +712,11 @@ function OpenCommandPaletteDialog(props: {
         : false;
     }) ?? null;
   const browseEnvironmentId = addProjectEnvironmentId ?? defaultAddProjectEnvironmentId;
-  const canCreateProject = useEnvironmentScope(browseEnvironmentId, AuthOrchestrationOperateScope);
+  const browsePeerRoute = peerProjectRouteFor(browseEnvironmentId);
+  const canCreateProject = useEnvironmentScope(
+    browsePeerRoute?.via ?? browseEnvironmentId,
+    AuthOrchestrationOperateScope,
+  );
   const browseEnvironment =
     environments.find((environment) => environment.environmentId === browseEnvironmentId) ?? null;
   const browseEnvironmentIsDesktopLocal =
@@ -704,7 +743,7 @@ function OpenCommandPaletteDialog(props: {
         }),
   );
   const browseEnvironmentPlatform = getEnvironmentBrowsePlatform(
-    browseEnvironment?.serverConfig?.environment.platform.os,
+    browseEnvironment?.serverConfig?.environment.platform.os ?? browsePeerRoute?.link.os,
   );
   const isRemoteProjectCloneFlow = addProjectCloneFlow !== null;
   const isRemoteProjectRepositoryStep = addProjectCloneFlow?.step === "repository";
@@ -777,7 +816,10 @@ function OpenCommandPaletteDialog(props: {
     environmentId && currentProjectEnvironmentId === environmentId ? currentProjectCwd : null;
   const relativePathNeedsActiveProject =
     isExplicitRelativeProjectPath(query.trim()) && currentProjectCwdForBrowse === null;
-  const browseAccess = useFilesystemReadAccess(browseEnvironmentId, messages);
+  const browseAccess = useFilesystemReadAccess(
+    browsePeerRoute?.via ?? browseEnvironmentId,
+    messages,
+  );
   const hasBrowseTarget =
     isBrowsing &&
     browsePath.directoryPath.length > 0 &&
@@ -785,13 +827,22 @@ function OpenCommandPaletteDialog(props: {
     !relativePathNeedsActiveProject;
   const browseQuery = useEnvironmentQuery(
     browseAccess.canReadFiles && hasBrowseTarget
-      ? filesystemEnvironment.browse({
-          environmentId: browseEnvironmentId,
-          input: {
-            partialPath: browsePath.directoryPath,
-            ...(currentProjectCwdForBrowse ? { cwd: currentProjectCwdForBrowse } : {}),
-          },
-        })
+      ? browsePeerRoute
+        ? peerLinkEnvironment.browseProjects({
+            environmentId: browsePeerRoute.via,
+            input: {
+              environmentId: browseEnvironmentId,
+              partialPath: browsePath.directoryPath,
+              ...(currentProjectCwdForBrowse ? { cwd: currentProjectCwdForBrowse } : {}),
+            },
+          })
+        : filesystemEnvironment.browse({
+            environmentId: browseEnvironmentId,
+            input: {
+              partialPath: browsePath.directoryPath,
+              ...(currentProjectCwdForBrowse ? { cwd: currentProjectCwdForBrowse } : {}),
+            },
+          })
       : null,
   );
   const browseResult = browseQuery.data;
@@ -1095,6 +1146,7 @@ function OpenCommandPaletteDialog(props: {
     setAddProjectEnvironmentId(environmentId);
     setAddProjectCloneFlow(null);
     setNewProjectFlow({ environmentId, sourcesEnvironmentId, autoWorkspaces });
+    setNewProjectTargets([environmentId]);
     setNewProjectPublishes(false);
     setNewProjectPublishKind(null);
     pushPaletteView({
@@ -1108,7 +1160,23 @@ function OpenCommandPaletteDialog(props: {
     void navigate({ to: "/settings/source-control" });
   };
 
-  const autoWorkspaceItem: CommandPaletteActionItem | null = null;
+  const autoWorkspaceItem: CommandPaletteActionItem | null =
+    currentView?.folderPicker === true &&
+    browseEnvironmentId !== null &&
+    canCreateProject &&
+    automaticProjectsRootFor(browseEnvironmentId) !== null &&
+    selectedFolders.length === 0
+      ? {
+          kind: "action",
+          value: "add-project:automatic-workspaces",
+          searchTerms: ["auto", "workspace", "folder"],
+          title: gt("Auto"),
+          description: gt("Let the model choose workspaces"),
+          icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
+          keepOpen: true,
+          run: async () => startNewProject(browseEnvironmentId, null, true),
+        }
+      : null;
 
   const buildAddProjectSourceGroups = (
     environmentId: EnvironmentId,
@@ -1129,7 +1197,8 @@ function OpenCommandPaletteDialog(props: {
       },
     ];
 
-    if (newProjectsRootFor(environmentId) !== null) {
+    const peerRoute = peerProjectRouteFor(environmentId);
+    if (newProjectsRootFor(environmentId) !== null || peerRoute) {
       sourceItems.unshift({
         kind: "action",
         value: `action:add-project:${environmentId}:new`,
@@ -1144,10 +1213,12 @@ function OpenCommandPaletteDialog(props: {
       });
     }
 
-    const orderedSources: ReadonlyArray<AddProjectRemoteSource> = [
-      "url",
-      ...sortAddProjectProviderSources(readinessBySource, offeredProvidersFor(environmentId)),
-    ];
+    const orderedSources: ReadonlyArray<AddProjectRemoteSource> = peerRoute
+      ? []
+      : [
+          "url",
+          ...sortAddProjectProviderSources(readinessBySource, offeredProvidersFor(environmentId)),
+        ];
 
     for (const source of orderedSources) {
       const label = addProjectRemoteSourceLabel(source, messages);
@@ -1221,7 +1292,10 @@ function OpenCommandPaletteDialog(props: {
 
   const startAddProjectSourceSelection = (environmentId: EnvironmentId): void => {
     const environment = environments.find((candidate) => candidate.environmentId === environmentId);
-    if (!canCreateProjectInEnvironment(environment?.connection.phase)) {
+    if (
+      !canCreateProjectInEnvironment(environment?.connection.phase) &&
+      !peerProjectRouteFor(environmentId)
+    ) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
@@ -1278,7 +1352,9 @@ function OpenCommandPaletteDialog(props: {
   const newProjectEnvironmentOptions = addProjectEnvironmentOptions.filter(
     (option) =>
       option.isConnected &&
-      newProjectsRootFor(option.environmentId) !== null &&
+      (peerProjectRouteFor(option.environmentId) !== undefined ||
+        (readEnvironmentScope(option.environmentId, AuthOrchestrationOperateScope) &&
+          newProjectsRootFor(option.environmentId) !== null)) &&
       (!newProjectFlow?.autoWorkspaces || automaticProjectsRootFor(option.environmentId) !== null),
   );
 
@@ -1999,7 +2075,8 @@ function OpenCommandPaletteDialog(props: {
     const environment = environments.find(
       (candidate) => candidate.environmentId === input.environmentId,
     );
-    if (!canCreateProjectInEnvironment(environment?.connection.phase)) {
+    const peerRoute = peerProjectRouteFor(input.environmentId);
+    if (!canCreateProjectInEnvironment(environment?.connection.phase) && !peerRoute) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
@@ -2037,6 +2114,20 @@ function OpenCommandPaletteDialog(props: {
 
     const cwd = resolveProjectPathForDispatch(rawCwd, input.currentProjectCwd);
     if (cwd.length === 0) return;
+
+    if (peerRoute) {
+      const result = await registerPeerProject({
+        environmentId: peerRoute.via,
+        input: {
+          environmentId: input.environmentId,
+          title: inferProjectTitleFromPath(cwd),
+          workspaceRoot: cwd,
+        },
+      });
+      reportProjectFailure(gt("Failed to add project"), result);
+      if (result._tag === "Success") setOpen(false);
+      return;
+    }
 
     const existing = findProjectByPath(
       projects.filter((project) => project.environmentId === input.environmentId),
@@ -2156,11 +2247,18 @@ function OpenCommandPaletteDialog(props: {
     newProjectPublishKind,
   );
   const newProjectName = query.trim();
+  const newProjectTargetIds = newProjectFlow?.autoWorkspaces
+    ? [newProjectFlow.environmentId]
+    : newProjectTargets;
+  const canPublishNewProject = newProjectTargetIds.length === 1;
   const canSubmitNewProject =
     newProjectFlow !== null &&
     newProjectName.length > 0 &&
     !isCreatingNewProject &&
-    canCreateProjectInEnvironment(browseEnvironment?.connection.phase);
+    newProjectTargetIds.length > 0 &&
+    newProjectTargetIds.every((id) =>
+      newProjectEnvironmentOptions.some((option) => option.environmentId === id),
+    );
 
   async function submitNewProject(): Promise<void> {
     if (newProjectFlow === null || !canSubmitNewProject || newProjectSubmittingRef.current) {
@@ -2168,18 +2266,41 @@ function OpenCommandPaletteDialog(props: {
     }
     newProjectSubmittingRef.current = true;
     setIsCreatingNewProject(true);
-    const created = await settlePromise(() =>
-      createNewProject({
-        environmentId: newProjectFlow.environmentId,
-        name: newProjectName,
-        publishTo: newProjectPublishes ? newProjectPublishTarget : null,
-        autoWorkspaces: newProjectFlow.autoWorkspaces === true,
-      }),
+    const autoWorkspaces = newProjectFlow.autoWorkspaces === true;
+    const created = await Promise.all(
+      newProjectTargetIds.map(async (environmentId) => ({
+        environmentId,
+        result: await settlePromise(async () => {
+          const peerRoute = peerProjectRouteFor(environmentId);
+          if (peerRoute) {
+            const result = await createPeerProject({
+              environmentId: peerRoute.via,
+              input: { environmentId, name: newProjectName },
+            });
+            reportProjectFailure(gt("Could not create the project"), result);
+            return result._tag === "Success";
+          }
+          return createNewProject({
+            environmentId,
+            name: newProjectName,
+            publishTo: canPublishNewProject && newProjectPublishes ? newProjectPublishTarget : null,
+            autoWorkspaces,
+            openThread: canPublishNewProject,
+          });
+        }),
+      })),
     );
     newProjectSubmittingRef.current = false;
     setIsCreatingNewProject(false);
-    if (created._tag === "Failure") throw squashAtomCommandFailure(created);
-    if (created.value) setOpen(false);
+    const failed = created.filter(({ result }) => result._tag === "Failure" || !result.value);
+    if (failed.length === 0) setOpen(false);
+    else {
+      setNewProjectTargets(failed.map(({ environmentId }) => environmentId));
+      setNewProjectPublishes(false);
+      if (failed[0]) switchNewProjectEnvironment(failed[0].environmentId);
+    }
+    const unexpected = failed.find(({ result }) => result._tag === "Failure")?.result;
+    if (unexpected?._tag === "Failure") throw squashAtomCommandFailure(unexpected);
   }
 
   function getDefaultCloneDestination(
@@ -2445,8 +2566,14 @@ function OpenCommandPaletteDialog(props: {
     isBrowsing && addProjectCloneFlow === null && selectedFolders.length > 0;
   const folderBrowseEnvironments = addProjectEnvironmentOptions.filter(
     (option) =>
-      readEnvironmentScope(option.environmentId, AuthFilesystemReadScope) &&
-      readEnvironmentScope(option.environmentId, AuthOrchestrationOperateScope),
+      readEnvironmentScope(
+        peerProjectRouteFor(option.environmentId)?.via ?? option.environmentId,
+        AuthFilesystemReadScope,
+      ) &&
+      readEnvironmentScope(
+        peerProjectRouteFor(option.environmentId)?.via ?? option.environmentId,
+        AuthOrchestrationOperateScope,
+      ),
   );
 
   function toggleFolder(workspaceRoot: string) {
@@ -2491,7 +2618,15 @@ function OpenCommandPaletteDialog(props: {
     setAddingFolders(true);
     const failures = await addExistingProjectFolders(selectedFolders, {
       projects: readProjects,
-      create: createProject,
+      create: ({ environmentId, input }) => {
+        const route = peerProjectRouteFor(environmentId);
+        return route
+          ? registerPeerProject({
+              environmentId: route.via,
+              input: { environmentId, title: input.title, workspaceRoot: input.workspaceRoot },
+            })
+          : createProject({ environmentId, input });
+      },
       update: updateProject,
     });
     setAddingFolders(false);
@@ -2563,6 +2698,13 @@ function OpenCommandPaletteDialog(props: {
     setNewProjectFlow((flow) => (flow === null ? flow : { ...flow, environmentId }));
     setAddProjectEnvironmentId(environmentId);
   };
+  const toggleNewProjectEnvironment = (environmentId: EnvironmentId) => {
+    const targets = newProjectTargets.includes(environmentId)
+      ? newProjectTargets.filter((id) => id !== environmentId)
+      : [...newProjectTargets, environmentId];
+    setNewProjectTargets(targets);
+    switchNewProjectEnvironment(targets.at(-1) ?? environmentId);
+  };
   const selectedNewProjectEnvironment =
     newProjectFlow === null
       ? undefined
@@ -2584,21 +2726,43 @@ function OpenCommandPaletteDialog(props: {
       : {
           value: "new-project-machines",
           label: gt("Environments"),
-          items: newProjectEnvironmentOptions.map((option) => ({
-            ...buildEnvironmentItem(
-              option,
-              `new-project:environment:${option.environmentId}`,
-              switchNewProjectEnvironment,
-            ),
-            ...(isCreatingNewProject ? { disabled: true } : {}),
-            ...(option.environmentId === newProjectFlow.environmentId
-              ? {
-                  titleTrailingContent: (
-                    <CheckIcon className="ms-auto size-4 shrink-0 text-muted-foreground/70" />
-                  ),
-                }
-              : {}),
-          })),
+          items: [
+            ...(!newProjectFlow.autoWorkspaces
+              ? [
+                  {
+                    kind: "action" as const,
+                    value: "new-project:all-environments",
+                    title: gt("All environments"),
+                    icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
+                    searchTerms: ["all", "environments"],
+                    keepOpen: true,
+                    disabled: isCreatingNewProject,
+                    checked: newProjectTargetIds.length === newProjectEnvironmentOptions.length,
+                    run: async () =>
+                      setNewProjectTargets(
+                        newProjectEnvironmentOptions.map(({ environmentId }) => environmentId),
+                      ),
+                  },
+                ]
+              : []),
+            ...newProjectEnvironmentOptions.map((option) => ({
+              ...buildEnvironmentItem(
+                option,
+                `new-project:environment:${option.environmentId}`,
+                newProjectFlow.autoWorkspaces
+                  ? switchNewProjectEnvironment
+                  : toggleNewProjectEnvironment,
+              ),
+              ...(isCreatingNewProject ? { disabled: true } : {}),
+              ...(newProjectTargetIds.includes(option.environmentId)
+                ? {
+                    titleTrailingContent: (
+                      <CheckIcon className="ms-auto size-4 shrink-0 text-muted-foreground/70" />
+                    ),
+                  }
+                : {}),
+            })),
+          ],
         };
   const newProjectExistingGroup: CommandPaletteView["groups"][number] | null =
     newProjectFlow === null
@@ -2625,7 +2789,7 @@ function OpenCommandPaletteDialog(props: {
           ],
         };
   const newProjectOptionGroups: CommandPaletteView["groups"] =
-    newProjectPublishTarget === null || newProjectPathPreview === null
+    !canPublishNewProject || newProjectPublishTarget === null || newProjectPathPreview === null
       ? []
       : [
           {
@@ -3180,9 +3344,7 @@ function OpenCommandPaletteDialog(props: {
         shortcutLabel={addShortcutLabel}
         ariaLabel={browseSubmitLabel}
         tooltip={browseSubmitLabel}
-        disabled={
-          !canSubmitBrowsePath || (isCloneDestinationStep && isRemoteProjectPending)
-        }
+        disabled={!canSubmitBrowsePath || (isCloneDestinationStep && isRemoteProjectPending)}
         onSubmit={() => {
           if (!canSubmitBrowsePath) return;
           if (isCloneDestinationStep) {

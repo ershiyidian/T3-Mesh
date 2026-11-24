@@ -71,6 +71,32 @@ function importedItem(
       };
 }
 
+it("builds a bounded handoff from conversation text without carrying attachment or tool output", () => {
+  const latest = importedItem({
+    role: "user",
+    id: "latest",
+    ordinal: 8,
+    text: "Preserve both routes.",
+  });
+  const recent = importedItem({
+    role: "assistant",
+    id: "recent",
+    ordinal: 7,
+    text: "Existing peers use EasyTier.",
+  });
+  const oversized = importedItem({
+    role: "assistant",
+    id: "long",
+    ordinal: 6,
+    text: "x".repeat(12000),
+  });
+  const context = ContextHandoffService.delegationContextFromItems([oversized, recent, latest]);
+  assert.include(context, "Existing peers use EasyTier.");
+  assert.include(context, "Preserve both routes.");
+  assert.isBelow(context?.length ?? Infinity, 7000);
+  assert.isUndefined(ContextHandoffService.delegationContextFromItems([]));
+});
+
 it.layer(layerTest)("ContextHandoffService legacy import", (it) => {
   it.effect("prepares imported history for the first native v2 turn", () =>
     Effect.gen(function* () {

@@ -22,6 +22,7 @@ import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import { mutateProjectWithClone } from "../../../project/ProjectMutation.ts";
+import * as WorkspaceEntries from "../../../workspace/WorkspaceEntries.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
@@ -39,7 +40,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
 import { newCommandId, readCaller, resolveProjectId, unavailable } from "../../threadAccess.ts";
-import { ProjectToolkit } from "./tools.ts";
+import { ProjectFolderToolkit, ProjectToolkit } from "./tools.ts";
 
 const isAboveCeilingError = Schema.is(OrchestratorRuntimeModeAboveCeilingError);
 
@@ -423,6 +424,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   ...(caller === undefined ? {} : { senderThreadId: caller.id }),
                   text: input.message ?? "",
                   attachments,
+                  ...(linkOrigin === undefined ||
+                  input.delegatedFrom === undefined ||
+                  input.delegatedContext === undefined
+                    ? {}
+                    : { context: { version: 1, records: [], delegation: input.delegatedContext } }),
                 },
               }),
           createdBy: "agent",
@@ -590,6 +596,39 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         );
       }),
     // An existing destination is never adopted.
+    { linkedCallers: "allowed" },
+  ),
+});
+
+export const layerFolders = McpToolAccess.toLayer(ProjectFolderToolkit, {
+  t3_project_browse_folders: McpToolAccess.writesEnvironment(
+    (input) =>
+      Effect.flatMap(WorkspaceEntries.WorkspaceEntries, (entries) =>
+        entries.browse(input).pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message: cause.message,
+              }),
+          ),
+        ),
+      ),
+    { linkedCallers: "allowed" },
+  ),
+  t3_project_create_empty: McpToolAccess.writesEnvironment(
+    ({ name }) =>
+      Effect.flatMap(ManagedProjectFolders.ManagedProjectFolders, (folders) =>
+        folders.createNamedProject({ name, initializeGit: false }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: cause.message,
+              }),
+          ),
+        ),
+      ),
     { linkedCallers: "allowed" },
   ),
 });

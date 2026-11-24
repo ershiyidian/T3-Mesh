@@ -47,7 +47,6 @@ import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { makeRestoreMissingWorktree } from "../workspace/restoreMissingWorktree.ts";
 import * as EventSink from "./EventSink.ts";
-import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
@@ -64,7 +63,7 @@ import {
 import { deliverContextHandoffs, withInlineContext } from "./ContextHandoffDelivery.ts";
 import {
   readProviderSwitchAttachment,
-  saveProviderSwitchAttachment,
+  saveProviderContextAttachment,
 } from "./ProviderSwitchAttachment.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -279,7 +278,6 @@ export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   Effect.gen(function* () {
     const eventSink = yield* EventSink.EventSinkV2;
-    const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const fileSystem = yield* FileSystem.FileSystem;
@@ -499,22 +497,13 @@ export const layer: Layer.Layer<
             } satisfies OrchestrationV2DomainEvent;
           }),
         );
-        const written = yield* eventSink.writeIfRunCurrent({
+        yield* eventSink.writeIfRunCurrent({
           threadId: run.threadId,
           runId,
           activeAttemptId: attempt.id,
           expectedStatus: "starting",
           events,
         });
-        // A steering restart that cannot start still ends a run whose earlier turns counted.
-        if (written.committed) {
-          yield* turnAnalytics.runSettled({
-            runId,
-            status,
-            completedAt: now,
-            childrenRunning: false,
-          });
-        }
       },
     );
 
@@ -2008,10 +1997,15 @@ export const layer: Layer.Layer<
       });
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
+          const delegationText = providerMessage.context?.delegation;
+          const delegationAttachment =
+            !compact && !goalCommand && !turnInput.resume && delegationText
+              ? { name: "delegation-context.txt", text: delegationText }
+              : undefined;
           const switchHandoffs = effectiveHandoffs.filter(isMeshSwitchHandoff);
           const nativeThreadId = runningProviderThread.nativeThreadRef?.nativeId ?? undefined;
           const pendingAttachments =
-            compact || goalCommand
+            compact || goalCommand || delegationAttachment !== undefined
               ? []
               : switchHandoffs.filter(
                   (handoff) =>
@@ -2039,19 +2033,23 @@ export const layer: Layer.Layer<
                 }),
             persist: persistHandoff,
           });
-          const contextAttachment = yield* readProviderSwitchAttachment(
+          const switchAttachment = yield* readProviderSwitchAttachment(
             projectionStore,
             projection,
             pendingAttachments,
             deliveredItemIds,
           );
+          const contextAttachment = delegationAttachment ?? switchAttachment;
           const file =
             contextAttachment !== undefined && run.providerInstanceId === MESH_CODEX.instanceId
-              ? yield* saveProviderSwitchAttachment(
+              ? yield* saveProviderContextAttachment(
                   fileSystem,
                   config.attachmentsDir,
                   projection.thread.id,
                   contextAttachment,
+                  delegationAttachment === undefined
+                    ? undefined
+                    : `delegation:${providerMessage.id}`,
                 )
               : undefined;
           if (!(yield* isCurrentAttemptInStatus("running"))) return;
@@ -2064,7 +2062,9 @@ export const layer: Layer.Layer<
           const attachmentNote =
             contextAttachment === undefined
               ? ""
-              : `Read the attached ${contextAttachment.name} for messages exchanged while this model source was away. Continue from the latest user message below.`;
+              : delegationAttachment !== undefined
+                ? `Read the attached ${contextAttachment.name} for background on the delegated task below.`
+                : `Read the attached ${contextAttachment.name} for messages exchanged while this model source was away. Continue from the latest user message below.`;
           const context = [delivery.context, sideChatContext, restartNote, attachmentNote]
             .filter((part) => part !== "")
             .join("\n\n");
@@ -2134,7 +2134,7 @@ export const layer: Layer.Layer<
                         nativeThreadId,
                         status: "inline",
                         attachmentRunId: run.id,
-                        itemIds: contextAttachment?.itemIds ?? [],
+                        itemIds: switchAttachment?.itemIds ?? [],
                       },
                     }),
                   )),
@@ -2173,6 +2173,7 @@ export const layer: Layer.Layer<
         ),
       );
       const deliverySession =
+        providerMessage.context?.delegation === undefined &&
         effectiveHandoffs.length === 0 &&
         retryHandoff.handoffs.length === 0 &&
         retryHandoff.attachments.length === 0 &&

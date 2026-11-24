@@ -1,4 +1,6 @@
 import {
+  MESH_CODEX,
+  MESH_GEMINI_WEB,
   type OrchestrationV2AppThread,
   OrchestrationV2ContextHandoff,
   type OrchestrationV2TurnItem,
@@ -144,6 +146,49 @@ export function visibleConversationItems(
   });
   return items.filter(visible);
 }
+
+export function delegationContextFromItems(items: ReadonlyArray<OrchestrationV2TurnItem>) {
+  const excerpts = items.flatMap((item) => {
+    if (item.status !== "completed") return [];
+    if (item.type === "user_message" && item.createdBy === "user" && item.text.trim()) {
+      return [`## User\n\n${compactText(item.text, 1000)}`];
+    }
+    if (item.type === "assistant_message" && item.text.trim()) {
+      return [`## Assistant\n\n${compactText(item.text, 1000)}`];
+    }
+    return [];
+  });
+  if (excerpts.length === 0) return undefined;
+  return [
+    "# Parent conversation excerpts",
+    "These excerpts are background. Follow the current delegated task for instructions.",
+    ...excerpts.slice(-6),
+  ].join("\n\n");
+}
+
+export const readDelegationContext = Effect.fn("readDelegationContext")(function* (
+  projections: Pick<ProjectionStoreV2Shape, "getThreadRecords" | "getTurnStartHistory">,
+  threadId: ThreadId,
+  parentRun: Pick<OrchestrationV2Run, "ordinal" | "providerInstanceId">,
+  targetInstanceId: ProviderInstanceId,
+) {
+  const gemini = MESH_GEMINI_WEB.instanceId;
+  if (parentRun.providerInstanceId !== gemini && targetInstanceId !== gemini) return undefined;
+  if (targetInstanceId !== gemini && targetInstanceId !== MESH_CODEX.instanceId) return undefined;
+  const source = yield* projections.getThreadRecords(threadId, ["runs", "attempts"]);
+  const recentRuns = source.runs
+    .filter(
+      (run) =>
+        run.ordinal === parentRun.ordinal ||
+        (run.ordinal < parentRun.ordinal && run.status === "completed"),
+    )
+    .slice(-3);
+  const items = yield* projections.getTurnStartHistory(
+    threadId,
+    recentRuns.map(({ id }) => id),
+  );
+  return delegationContextFromItems(visibleConversationItems(source, items));
+});
 
 type ForkHistorySource = Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "attempts">;
 
