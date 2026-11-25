@@ -1,6 +1,6 @@
 import {
   CommandId,
-  OrchestrationV2ProviderSession,
+  OrchestrationV2ProviderSessionJson,
   ThreadId,
   type TerminalSummary,
 } from "@t3tools/contracts";
@@ -55,7 +55,7 @@ export class WorkspaceRelocationJournal extends Context.Service<
 >()("t3/workspace/WorkspaceRelocationJournal") {}
 
 const decodeSession = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2ProviderSession),
+  Schema.fromJsonString(OrchestrationV2ProviderSessionJson),
 );
 const isJournalError = Schema.is(WorkspaceRelocationJournalError);
 

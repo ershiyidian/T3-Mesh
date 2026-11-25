@@ -17,6 +17,7 @@ import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerConfig from "../config.ts";
+import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
@@ -155,6 +156,20 @@ it.effect("waits for terminals and recovers a move completed before interruption
           },
         },
       ]);
+      const session = JSON.stringify({
+        id: "other-session",
+        driver: "codex",
+        providerInstanceId: "codex",
+        status: "ready",
+        cwd: baseDir,
+        model: null,
+        capabilities: CodexProviderCapabilitiesV2,
+        createdAt: at,
+        updatedAt: at,
+        lastError: null,
+      });
+      yield* sql`INSERT INTO orchestration_v2_projection_provider_sessions (provider_session_id, provider, status, updated_at, payload_json)
+        VALUES (${"other-session"}, ${"codex"}, ${"ready"}, ${at}, ${session})`;
       assert.isTrue(yield* journal.finish(threadId, { afterRestart: true }));
       assert.equal(yield* fs.readFileString(path.join(reserved.destination, "keep.txt")), "data");
       assert.deepEqual(yield* journal.pending, []);
