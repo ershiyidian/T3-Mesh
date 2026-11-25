@@ -1,6 +1,7 @@
 import { OrchestratorMcpFailure, type ServerSettings } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
+import * as RemoteOpenTargets from "../../../environment/RemoteOpenTargets.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
 import * as Settings from "../../../serverSettings.ts";
@@ -42,12 +43,15 @@ const access = Effect.gen(function* () {
   return { ...context, descriptor, settings: yield* Settings.ServerSettingsService };
 });
 export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
-  t3_environment_read: McpToolAccess.reads(({ includeResources }) =>
+  t3_environment_read: McpToolAccess.reads(({ includeResources, includeRemoteOpenTargets }) =>
     Effect.gen(function* () {
       const { descriptor, settings } = yield* access;
       const current = yield* settings.getSettings.pipe(Effect.mapError(unavailable));
       const resources = includeResources
         ? yield* (yield* HostResources.HostResources).readWithGpu
+        : undefined;
+      const remoteOpenTargets = includeRemoteOpenTargets
+        ? yield* (yield* RemoteOpenTargets.RemoteOpenTargets).resolveTargets()
         : undefined;
       return {
         environmentId: descriptor.environmentId,
@@ -56,6 +60,7 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
         platform: descriptor.platform,
         preferences: preferences(current),
         ...(resources === undefined ? {} : { resources }),
+        ...(remoteOpenTargets === undefined ? {} : { remoteOpenTargets }),
       };
     }),
   ),

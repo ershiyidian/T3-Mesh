@@ -45,6 +45,7 @@ import { ServerActivation } from "./serverActivation.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import * as AutoWorkspaceRelocation from "./workspace/AutoWorkspaceRelocation.ts";
 
 it.effect.each([
   "disabled-codex",
@@ -113,6 +114,10 @@ it.effect.each([
         recover: Effect.succeed(recovery),
         prepareForShutdown: Effect.void,
         reconcile: () => Effect.succeed(recovery),
+      }),
+      Layer.mock(AutoWorkspaceRelocation.AutoWorkspaceRelocation)({
+        recoverAfterRestart: Effect.void,
+        start: Effect.void,
       }),
       Layer.mock(Orchestrator.OrchestratorV2)({ recoverDelegatedTasks: Effect.void }),
       Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ shutdown: Effect.void }),

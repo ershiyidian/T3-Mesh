@@ -70,11 +70,25 @@ export class ScratchProjectError extends Schema.TaggedError<ScratchProjectError>
 export const scratchFolderRoot = (baseDir: string, path: Path.Path) =>
   path.resolve(baseDir, "scratch");
 
-export const automaticProjectsRoot = (baseDir: string, path: Path.Path) =>
+export const automaticProjectsRoot = (baseDir: string, path: Pick<Path.Path, "resolve">) =>
   path.resolve(baseDir, "auto-projects");
 
-export const isAutomaticProjectRoot = (baseDir: string, workspaceRoot: string, path: Path.Path) =>
-  path.dirname(path.resolve(workspaceRoot)) === automaticProjectsRoot(baseDir, path);
+export const isAutomaticProjectRoot = (
+  baseDir: string,
+  workspaceRoot: string,
+  path: Pick<Path.Path, "resolve" | "dirname" | "basename">,
+) => {
+  const root = path.resolve(workspaceRoot);
+  const parent = path.dirname(root);
+  const automaticRoot = automaticProjectsRoot(baseDir, path);
+  return (
+    parent === automaticRoot ||
+    (path.basename(root) === "workspace" &&
+      path.dirname(parent) === automaticRoot &&
+      path.basename(parent).startsWith(".runtime-") &&
+      path.basename(parent).length > ".runtime-".length)
+  );
+};
 
 export type ScratchError = ScratchUnavailableError | ScratchFolderError | ScratchProjectError;
 

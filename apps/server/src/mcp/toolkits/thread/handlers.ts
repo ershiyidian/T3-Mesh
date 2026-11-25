@@ -217,7 +217,10 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
   ),
   t3_thread_configure: McpToolAccess.either(
-    (input) => input.modelSelection === undefined && input.additionalWorkspaces === undefined,
+    (input) =>
+      input.modelSelection === undefined &&
+      input.additionalWorkspaces === undefined &&
+      input.primaryWorkspace === undefined,
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
         const {
@@ -229,27 +232,34 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           runtimeMode: thread.runtimeMode,
           interactionMode: thread.interactionMode,
           additionalWorkspaces: thread.additionalWorkspaces ?? [],
+          ...(thread.primaryWorkspace === undefined
+            ? {}
+            : { primaryWorkspace: thread.primaryWorkspace }),
         };
       }),
     ),
     writesThread((input) =>
       Effect.gen(function* () {
-        if (input.additionalWorkspaces !== undefined) {
+        if (input.additionalWorkspaces !== undefined || input.primaryWorkspace !== undefined) {
           if (input.modelSelection !== undefined) {
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",
-              message: "Set modelSelection or additionalWorkspaces in one call.",
+              message: "Set modelSelection or workspaces in one call.",
             });
           }
           yield* assertFullAccess(
             yield* readCaller(),
             "Ask the user to save the proposed selection in the thread's Workspaces control. Only full access can change it directly.",
           );
-          const additionalWorkspaces = input.additionalWorkspaces;
           return yield* dispatch(input.threadId, (common) => ({
             ...common,
             type: "thread.metadata.update",
-            additionalWorkspaces,
+            ...(input.additionalWorkspaces === undefined
+              ? {}
+              : { additionalWorkspaces: input.additionalWorkspaces }),
+            ...(input.primaryWorkspace === undefined
+              ? {}
+              : { primaryWorkspace: input.primaryWorkspace }),
           }));
         }
         const modelSelection = yield* required(input.modelSelection, "modelSelection");

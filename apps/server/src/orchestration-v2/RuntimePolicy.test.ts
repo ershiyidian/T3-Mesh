@@ -97,6 +97,7 @@ const layerWithPolicy = (policy?: ManagedPolicySummary) =>
             projectId,
             title: "Project",
             workspaceRoot: "/project-root",
+            workspaceSelection: null,
             defaultModelSelection: null,
             defaultThreadEnvMode: null,
             hasCustomTitle: false,

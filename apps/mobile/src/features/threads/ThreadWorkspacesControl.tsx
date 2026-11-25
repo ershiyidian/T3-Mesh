@@ -1,5 +1,8 @@
 import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { threadWorkspaceOptions } from "@t3tools/client-runtime/state/projects";
+import {
+  effectivePrimaryWorkspace,
+  threadWorkspaceOptions,
+} from "@t3tools/client-runtime/state/projects";
 import {
   AuthAccessReadScope,
   AuthOrchestrationOperateScope,
@@ -15,7 +18,7 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { Button } from "../../components/ui/Button";
 import { NavigationRow } from "../../components/ui/NavigationRow";
 import { Sheet } from "../../components/ui/Sheet";
-import { useProjects, useServerConfigs } from "../../state/entities";
+import { useProject, useProjects, useServerConfigs } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { useEnvironmentQuery } from "../../state/query";
@@ -30,9 +33,20 @@ export function ThreadWorkspacesControl({ threadRef }: { readonly threadRef: Sco
   const canEdit = useEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope);
   const [open, setOpen] = useState(false);
   const thread = structure?.projection.thread;
+  const project = useProject(
+    thread ? scopeProjectRef(threadRef.environmentId, thread.projectId) : null,
+  );
+  const config = useServerConfigs().get(threadRef.environmentId);
   if (!thread || !canEdit) return null;
 
   const saved = thread.additionalWorkspaces ?? [];
+  const primaryWorkspace = effectivePrimaryWorkspace({
+    primary: thread.primaryWorkspace,
+    selected: saved,
+    projectRoot: project?.workspaceRoot,
+    scratchRoot: config?.scratchWorkspaceRoot,
+    automaticRoot: config?.automaticProjectsRoot,
+  });
   return (
     <>
       <NavigationRow
@@ -48,6 +62,8 @@ export function ThreadWorkspacesControl({ threadRef }: { readonly threadRef: Sco
         <ThreadWorkspacesSheet
           threadRef={threadRef}
           primary={scopeProjectRef(threadRef.environmentId, thread.projectId)}
+          savedPrimary={primaryWorkspace}
+          persistedPrimary={thread.primaryWorkspace ?? null}
           saved={saved}
           onClose={() => setOpen(false)}
         />
@@ -59,11 +75,15 @@ export function ThreadWorkspacesControl({ threadRef }: { readonly threadRef: Sco
 function ThreadWorkspacesSheet({
   threadRef,
   primary,
+  savedPrimary,
+  persistedPrimary,
   saved,
   onClose,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly primary: ScopedProjectRef;
+  readonly savedPrimary: ScopedProjectRef | null;
+  readonly persistedPrimary: ScopedProjectRef | null;
   readonly saved: ReadonlyArray<ScopedProjectRef>;
   readonly onClose: () => void;
 }) {
@@ -76,6 +96,7 @@ function ThreadWorkspacesSheet({
   const [selection, setSelection] = useState(
     () => new Map(saved.map((ref) => [scopedProjectKey(ref), ref])),
   );
+  const [selectedPrimary, setSelectedPrimary] = useState<ScopedProjectRef | null>(savedPrimary);
   const [pending, setPending] = useState(false);
   const [failed, setFailed] = useState(false);
   const update = useAtomCommand(threadEnvironment.updateMetadata, { reportFailure: false });
@@ -95,8 +116,14 @@ function ThreadWorkspacesSheet({
     environments,
     links: links.data?.links ?? [],
   });
+  const selectedPrimaryKey = selectedPrimary === null ? null : scopedProjectKey(selectedPrimary);
+  const persistedPrimaryKey = persistedPrimary === null ? null : scopedProjectKey(persistedPrimary);
+  const savedPrimaryKey = savedPrimary === null ? null : scopedProjectKey(savedPrimary);
+  const primaryChanged = selectedPrimaryKey !== persistedPrimaryKey;
   const changed =
-    selection.size !== saved.length || saved.some((ref) => !selection.has(scopedProjectKey(ref)));
+    selectedPrimaryKey !== savedPrimaryKey ||
+    selection.size !== saved.length ||
+    saved.some((ref) => !selection.has(scopedProjectKey(ref)));
 
   async function save() {
     if (!changed || pending) return;
@@ -104,7 +131,11 @@ function ThreadWorkspacesSheet({
     setFailed(false);
     const result = await update({
       environmentId: threadRef.environmentId,
-      input: { threadId: threadRef.threadId, additionalWorkspaces: [...selection.values()] },
+      input: {
+        threadId: threadRef.threadId,
+        additionalWorkspaces: [...selection.values()],
+        ...(primaryChanged ? { primaryWorkspace: selectedPrimary } : {}),
+      },
     });
     setPending(false);
     if (result._tag === "Success") onClose();
@@ -115,21 +146,38 @@ function ThreadWorkspacesSheet({
     <Sheet title={gt("Workspaces")} onClose={onClose} dismissDisabled={pending}>
       <ScrollView contentInsetAdjustmentBehavior="automatic">
         {[...options].map(([key, { ref, title, detail }]) => (
-          <NavigationRow
-            key={key}
-            title={title}
-            subtitle={detail}
-            accessibilityRole="checkbox"
-            accessibilityState={{ checked: selection.has(key) }}
-            disabled={pending}
-            trailing={selection.has(key) ? <SymbolView name="checkmark" size={18} /> : null}
-            onPress={() => {
-              const next = new Map(selection);
-              if (next.has(key)) next.delete(key);
-              else next.set(key, ref);
-              setSelection(next);
-            }}
-          />
+          <View key={key}>
+            <NavigationRow
+              title={title}
+              subtitle={detail}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: selection.has(key) }}
+              disabled={pending}
+              trailing={selection.has(key) ? <SymbolView name="checkmark" size={18} /> : null}
+              onPress={() => {
+                const next = new Map(selection);
+                if (next.has(key)) {
+                  next.delete(key);
+                  if (selectedPrimary !== null && scopedProjectKey(selectedPrimary) === key)
+                    setSelectedPrimary(null);
+                } else next.set(key, ref);
+                setSelection(next);
+              }}
+            />
+            {selection.has(key) ? (
+              <Button
+                label={
+                  selectedPrimary !== null && scopedProjectKey(selectedPrimary) === key
+                    ? gt("Primary")
+                    : gt("Set as primary")
+                }
+                disabled={
+                  pending || (selectedPrimary !== null && scopedProjectKey(selectedPrimary) === key)
+                }
+                onPress={() => setSelectedPrimary(ref)}
+              />
+            ) : null}
+          </View>
         ))}
         <View className="gap-3 p-4" style={{ paddingBottom: Math.max(16, insets.bottom) }}>
           {links.isPending ? <AppText>{gt("Loading linked workspaces…")}</AppText> : null}

@@ -5,12 +5,14 @@ import {
   HostResourcesSnapshot,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
+  RemoteOpenTarget,
   ServerSettings,
   ServerSettingsPatch,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
+import * as RemoteOpenTargets from "../../../environment/RemoteOpenTargets.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as HostResources from "../../../resourceTelemetry/HostResources.ts";
@@ -47,6 +49,7 @@ const EnvironmentReadTool = Tool.make("t3_environment_read", {
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     includeResources: Schema.optionalKey(Schema.Boolean),
+    includeRemoteOpenTargets: Schema.optionalKey(Schema.Boolean),
   }),
   success: Schema.Struct({
     environmentId: ExecutionEnvironmentDescriptor.fields.environmentId,
@@ -55,8 +58,13 @@ const EnvironmentReadTool = Tool.make("t3_environment_read", {
     platform: ExecutionEnvironmentDescriptor.fields.platform,
     preferences: Schema.Struct(PreferenceFields),
     resources: Schema.optionalKey(HostResourcesSnapshot),
+    remoteOpenTargets: Schema.optionalKey(Schema.Array(RemoteOpenTarget)),
   }),
-  dependencies: [...shared.dependencies, HostResources.HostResources],
+  dependencies: [
+    ...shared.dependencies,
+    HostResources.HostResources,
+    RemoteOpenTargets.RemoteOpenTargets,
+  ],
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);

@@ -149,7 +149,7 @@ import {
   isBufferedProviderNotification,
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
-import { EventSinkV2 } from "./EventSink.ts";
+import { EventSinkV2, type EventSinkV2Shape } from "./EventSink.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -214,6 +214,9 @@ import {
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ServerConfig from "../config.ts";
+import { promotedWorkspace } from "./AutoWorkspaceSelection.ts";
+import { isAutomaticProjectRoot } from "../project/ManagedProjectFolders.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -664,6 +667,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.pull-request.sync":
     case "thread.title.regeneration.complete":
     case "thread.project.adopt-folder":
+    case "thread.workspace.relocate":
     case "thread.runtime-mode.set":
     case "thread.interaction-mode.set":
     case "thread.model-selection.set":
@@ -1642,6 +1646,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const providerSessions = yield* ProviderSessionManagerV2;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const serverConfig = yield* ServerConfig.ServerConfig;
   const runtimePolicy = yield* RuntimePolicyV2;
   const threadForkService = yield* ThreadForkServiceV2;
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -3995,6 +4000,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
 
+    const additionalWorkspaces = command.additionalWorkspaces;
+    const project =
+      additionalWorkspaces?.length === 1
+        ? yield* projects.get(command.projectId).pipe(mapDispatchError(command))
+        : Option.none();
+    const automaticPrimary =
+      additionalWorkspaces?.length === 1 && Option.isSome(project)
+        ? promotedWorkspace({
+            baseDir: serverConfig.baseDir,
+            projectRoot: project.value.workspaceRoot,
+            current: undefined,
+            selected: additionalWorkspaces,
+            path,
+          })
+        : undefined;
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     const thread: OrchestrationV2AppThread = {
@@ -4009,9 +4029,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       interactionMode: command.interactionMode,
       branch: command.branch,
       worktreePath: command.worktreePath,
-      ...(command.additionalWorkspaces === undefined
-        ? {}
-        : { additionalWorkspaces: command.additionalWorkspaces }),
+      ...(additionalWorkspaces === undefined ? {} : { additionalWorkspaces }),
+      ...(automaticPrimary === undefined ? {} : { primaryWorkspace: automaticPrimary }),
       activeProviderThreadId: null,
       pullRequests: [],
       ...(command.linkOrigin === undefined ? {} : { linkOrigin: command.linkOrigin }),
@@ -4459,6 +4478,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} branch changed before the metadata update could be applied.`,
       });
     }
+    if (
+      command.type === "thread.metadata.update" &&
+      command.expectedPrimaryUnset === true &&
+      thread.primaryWorkspace !== undefined
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "The primary workspace changed before the metadata update could be applied.",
+      });
+    }
+    if (command.type === "thread.metadata.update" && command.primaryWorkspace != null) {
+      const primary = command.primaryWorkspace;
+      const selected = command.additionalWorkspaces ?? thread.additionalWorkspaces ?? [];
+      if (
+        !selected.some(
+          (ref) =>
+            ref.environmentId === primary.environmentId && ref.projectId === primary.projectId,
+        )
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The primary workspace must be in the selected workspaces.",
+        });
+      }
+    }
     if (command.type === "thread.metadata.update" && command.expectedEmpty === true) {
       const records = yield* projectionStore
         .getThreadRecords(command.threadId, ["runs"])
@@ -4902,6 +4948,44 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       markUnreadVisitedAt = DateTime.subtract(latestRunCompletedAt, { milliseconds: 1 });
     }
+    const automaticPrimary =
+      command.type === "thread.metadata.update" &&
+      command.primaryWorkspace === undefined &&
+      command.additionalWorkspaces !== undefined
+        ? yield* projects.get(thread.projectId).pipe(
+            mapDispatchError(command),
+            Effect.map((project) => {
+              if (Option.isSome(project)) {
+                const common = {
+                  baseDir: serverConfig.baseDir,
+                  projectRoot: project.value.workspaceRoot,
+                  path,
+                };
+                const current =
+                  thread.primaryWorkspace === undefined
+                    ? promotedWorkspace({
+                        ...common,
+                        current: undefined,
+                        selected: thread.additionalWorkspaces ?? [],
+                      })
+                    : thread.primaryWorkspace;
+                return promotedWorkspace({
+                  ...common,
+                  current,
+                  selected: command.additionalWorkspaces!,
+                });
+              }
+              return thread.primaryWorkspace != null &&
+                !command.additionalWorkspaces!.some(
+                  (ref) =>
+                    ref.environmentId === thread.primaryWorkspace?.environmentId &&
+                    ref.projectId === thread.primaryWorkspace.projectId,
+                )
+                ? null
+                : undefined;
+            }),
+          )
+        : undefined;
     const updatedThread: OrchestrationV2AppThread = (() => {
       switch (command.type) {
         case "thread.archive":
@@ -5091,6 +5175,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(command.additionalWorkspaces === undefined
               ? {}
               : { additionalWorkspaces: command.additionalWorkspaces }),
+            ...(command.primaryWorkspace === undefined && automaticPrimary === undefined
+              ? {}
+              : { primaryWorkspace: command.primaryWorkspace ?? automaticPrimary ?? null }),
             ...(command.linkedPullRequest === undefined
               ? {}
               : {
@@ -5824,6 +5911,103 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* Ref.update(effects, (existing) => [...existing, pendingEffect]);
     },
   );
+
+  const dispatchThreadWorkspaceRelocate = Effect.fn(
+    "orchestrationV2.dispatch.threadWorkspaceRelocate",
+  )(function* (
+    command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.workspace.relocate" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  ) {
+    const reject = (cause: string) =>
+      new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause,
+      });
+    const projection = yield* projectionStore
+      .getThreadRecords(command.threadId, [
+        "runs",
+        "runtimeRequests",
+        "subagents",
+        "checkpointScopes",
+      ])
+      .pipe(mapDispatchError(command));
+    const thread = projection.thread;
+    const project = yield* projects.get(thread.projectId).pipe(mapDispatchError(command));
+    if (
+      Option.isNone(project) ||
+      thread.deletedAt !== null ||
+      thread.primaryWorkspace == null ||
+      thread.branch !== null
+    ) {
+      return yield* reject("The thread is not an automatic workspace eligible for relocation.");
+    }
+    if (
+      threadHasUnfinishedWork(projection) ||
+      projection.subagents.some((task) => isOrchestrationV2WorkActive(task.status))
+    ) {
+      return yield* reject("The thread still has work in progress.");
+    }
+    if (
+      yield* effectOutbox
+        .hasUnsettledWorkspaceEffects(command.threadId)
+        .pipe(mapDispatchError(command))
+    ) {
+      return yield* reject("The thread has unfinished checkpoint or restore work.");
+    }
+    const normalize = (value: string) => {
+      const resolved = path.resolve(value);
+      return path.sep === "\\" ? resolved.toLowerCase() : resolved;
+    };
+    const source = path.resolve(command.expectedCwd);
+    const destination = path.resolve(command.cwd);
+    const current = thread.worktreePath ?? project.value.workspaceRoot;
+    const automaticRoot = path.resolve(serverConfig.baseDir, "auto-projects");
+    const scratchRoot = path.resolve(serverConfig.baseDir, "scratch");
+    if (
+      normalize(source) !== normalize(current) ||
+      ![normalize(scratchRoot), normalize(automaticRoot)].includes(
+        normalize(path.dirname(source)),
+      ) ||
+      normalize(path.dirname(path.dirname(destination))) !== normalize(automaticRoot) ||
+      !path.basename(path.dirname(destination)).startsWith(".runtime-") ||
+      path.basename(path.dirname(destination)).length <= ".runtime-".length ||
+      path.basename(destination) !== "workspace" ||
+      normalize(source) === normalize(destination)
+    )
+      return yield* reject("The automatic workspace paths changed or are not managed paths.");
+
+    yield* dispatchThreadMutation(
+      {
+        type: "thread.metadata.update",
+        commandId: command.commandId,
+        threadId: command.threadId,
+        expectedWorktreePath: thread.worktreePath,
+        worktreePath: destination,
+      },
+      events,
+      effects,
+    );
+    const now = yield* DateTime.now;
+    for (const scope of projection.checkpointScopes) {
+      const relative = path.relative(source, path.resolve(scope.cwd));
+      if (path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`))
+        continue;
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "checkpoint-scope.created",
+        threadId: command.threadId,
+        ...(scope.runId === null ? {} : { runId: scope.runId }),
+        nodeId: scope.nodeId,
+        providerInstanceId: thread.providerInstanceId,
+        occurredAt: now,
+        payload: { ...scope, cwd: path.join(destination, relative) },
+      });
+    }
+  });
 
   const dispatchThreadProjectAdoptFolder = Effect.fn(
     "orchestrationV2.dispatch.threadProjectAdoptFolder",
@@ -15641,6 +15825,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.project.adopt-folder":
         yield* dispatchThreadProjectAdoptFolder(command, events);
         break;
+      case "thread.workspace.relocate":
+        yield* dispatchThreadWorkspaceRelocate(command, events, effects);
+        break;
       case "message.dispatch": {
         const thread = yield* refuseNativeSubagentMessage(command);
         const guestSend =
@@ -16113,6 +16300,108 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
+    const inheritanceProject =
+      command.type === "thread.create" && command.additionalWorkspaces === undefined
+        ? yield* projects.get(command.projectId).pipe(mapDispatchError(command))
+        : Option.none();
+    const projectWorkspaceInheritance =
+      Option.isSome(inheritanceProject) &&
+      isAutomaticProjectRoot(serverConfig.baseDir, inheritanceProject.value.workspaceRoot, path)
+        ? {
+            projectId: inheritanceProject.value.projectId,
+            expectedWorkspaceRoot: inheritanceProject.value.workspaceRoot,
+          }
+        : undefined;
+    const updatesProjectWorkspaces =
+      (command.type === "thread.metadata.update" &&
+        (command.additionalWorkspaces !== undefined || command.primaryWorkspace !== undefined)) ||
+      (command.type === "thread.create" && command.additionalWorkspaces !== undefined);
+    let projectWorkspaceUpdate: Parameters<
+      EventSinkV2Shape["commitCommand"]
+    >[0]["projectWorkspaceUpdate"];
+    let workspaceRelocation: Parameters<
+      EventSinkV2Shape["commitCommand"]
+    >[0]["workspaceRelocation"];
+    if (updatesProjectWorkspaces || command.type === "thread.workspace.relocate") {
+      const threadEvent = plan.events.find(
+        (event) =>
+          event.threadId === commandThreadId(command) &&
+          (event.type === "thread.created" || event.type === "thread.metadata-updated"),
+      );
+      if (
+        threadEvent?.type === "thread.created" ||
+        threadEvent?.type === "thread.metadata-updated"
+      ) {
+        const thread = threadEvent.payload;
+        if (command.type === "thread.workspace.relocate") {
+          workspaceRelocation = {
+            projectId: thread.projectId,
+            source: path.resolve(command.expectedCwd),
+            destination: path.resolve(command.cwd),
+            sourceDevice: command.sourceDevice,
+            sourceInode: command.sourceInode,
+          };
+        }
+        const project = yield* projects.get(thread.projectId).pipe(mapDispatchError(command));
+        const normalized = (value: string) => {
+          const resolved = path.resolve(value);
+          return path.sep === "\\" ? resolved.toLowerCase() : resolved;
+        };
+        const relocatedProjectRoot =
+          command.type === "thread.workspace.relocate" &&
+          Option.isSome(project) &&
+          normalized(project.value.workspaceRoot) === normalized(command.expectedCwd)
+            ? command.cwd
+            : undefined;
+        if (
+          Option.isSome(project) &&
+          (relocatedProjectRoot !== undefined ||
+            (updatesProjectWorkspaces &&
+              isAutomaticProjectRoot(serverConfig.baseDir, project.value.workspaceRoot, path)))
+        ) {
+          const eventId = yield* idAllocator.allocate
+            .event({
+              threadId: thread.id,
+              commandId: command.commandId,
+            })
+            .pipe(mapDispatchError(command));
+          const occurredAt = DateTime.formatIso(acceptedAt);
+          projectWorkspaceUpdate = {
+            expectedWorkspaceRoot: project.value.workspaceRoot,
+            ...(relocatedProjectRoot === undefined ? {} : { requireExclusiveProjectRoot: true }),
+            event: {
+              eventId,
+              aggregateKind: "project",
+              aggregateId: thread.projectId,
+              occurredAt,
+              commandId: command.commandId,
+              causationEventId: threadEvent.id,
+              correlationId: command.commandId,
+              metadata: {},
+              type: "project.meta-updated",
+              payload: {
+                projectId: thread.projectId,
+                ...(relocatedProjectRoot === undefined
+                  ? {
+                      workspaceSelection: {
+                        workspaces: thread.additionalWorkspaces ?? [],
+                        primary: thread.primaryWorkspace ?? null,
+                      },
+                    }
+                  : {
+                      workspaceRoot: relocatedProjectRoot,
+                      workspaceSelection: project.value.workspaceSelection ?? {
+                        workspaces: thread.additionalWorkspaces ?? [],
+                        primary: thread.primaryWorkspace ?? null,
+                      },
+                    }),
+                updatedAt: occurredAt,
+              },
+            },
+          };
+        }
+      }
+    }
     const committed = yield* eventSink
       .commitCommand({
         commandId: command.commandId,
@@ -16133,6 +16422,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 }).pipe(mapDispatchError(command)),
               ],
         effects: plan.effects,
+        ...(projectWorkspaceUpdate === undefined ? {} : { projectWorkspaceUpdate }),
+        ...(projectWorkspaceInheritance === undefined ? {} : { projectWorkspaceInheritance }),
+        ...(workspaceRelocation === undefined ? {} : { workspaceRelocation }),
         ...(plan.cancelUnsettledEffects === undefined
           ? {}
           : { cancelUnsettledEffects: plan.cancelUnsettledEffects }),
@@ -17045,6 +17337,7 @@ export const layer: Layer.Layer<
   | ProjectionStoreV2
   | RuntimePolicyV2
   | ServerSettings.ServerSettingsService
+  | ServerConfig.ServerConfig
   | ThreadForkServiceV2
 > = Layer.effect(OrchestratorV2, makeOrchestrator()).pipe(
   Layer.provide(ThreadCommandExecutor.layer),

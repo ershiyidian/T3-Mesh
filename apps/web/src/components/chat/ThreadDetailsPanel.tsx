@@ -1,10 +1,11 @@
-import type {
-  EditorId,
-  EnvironmentId,
-  ProjectId,
-  ProjectScript,
-  ResolvedKeybindingsConfig,
-  ThreadId,
+import {
+  type ScopedProjectRef,
+  type EditorId,
+  type EnvironmentId,
+  type ProjectId,
+  type ProjectScript,
+  type ResolvedKeybindingsConfig,
+  type ThreadId,
 } from "@t3tools/contracts";
 
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
@@ -38,9 +39,10 @@ import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
 import { resolveThreadDetailsVisibility, THREAD_DETAILS_ITEMS } from "./threadDetailsItems";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useProject, useServerConfigs } from "../../state/entities";
+import { usePrimaryWorkspace } from "./usePrimaryWorkspace";
 import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
 import { cn } from "../../lib/utils";
-import { SlidersHorizontalIcon } from "lucide-react";
+import { FolderIcon, SlidersHorizontalIcon } from "lucide-react";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
@@ -57,6 +59,7 @@ interface ThreadDetailsPanelProps extends Pick<
   threadId: ThreadId;
   projectId: ProjectId;
   worktreePath: string | null;
+  primaryWorkspace?: ScopedProjectRef | null;
   isServerThread: boolean;
   draftId?: DraftId;
   composerDraftTarget: ComposerThreadTarget;
@@ -104,7 +107,12 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   );
   const activeThreadRef = { environmentId: props.environmentId, threadId: props.threadId };
   const project = useProject(scopeProjectRef(props.environmentId, props.projectId));
-  const serverConfig = useServerConfigs().get(props.environmentId);
+  const primaryRef = props.primaryWorkspace ?? null;
+  const primary = usePrimaryWorkspace(props.environmentId, primaryRef);
+  const serverConfigs = useServerConfigs();
+  const serverConfig = serverConfigs.get(props.environmentId);
+  const serverConfigForPrimary =
+    primaryRef === null ? undefined : serverConfigs.get(primaryRef.environmentId);
   // A No project thread's folder sits inside the shared scratch root, so it must never get git.
   // Until the config and project load, a No project thread looks like any other folder.
   const offersGit =
@@ -170,11 +178,13 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         const show = {
           environment: density === "full" && visible.environment,
           openIn: density !== "essential" && visible.openIn && props.showOpenInPicker,
-          scripts: visible.scripts && props.activeProjectScripts !== undefined,
-          branch: offersGit && props.isGitRepo && visible.branch,
+          scripts:
+            primaryRef === null && visible.scripts && props.activeProjectScripts !== undefined,
+          branch: primaryRef === null && offersGit && props.isGitRepo && visible.branch,
           // Without a branch selector, linked pull requests still need somewhere to show.
           pullRequests: !(offersGit && props.isGitRepo) && visible.branch,
           git:
+            primaryRef === null &&
             offersGit &&
             props.activeProjectName !== undefined &&
             (visible.gitActions || (visible.changes && props.isGitRepo)),
@@ -194,10 +204,23 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                       <ThreadWorkspacesControl
                         key={props.threadId}
                         threadRef={activeThreadRef}
+                        effectivePrimary={primaryRef}
                         panel
                       />
                     ) : null}
-                    {show.environment ? (
+                    {primaryRef !== null ? (
+                      <ThreadDetailsControl panel variant="ghost" size="xs" disabled multiline>
+                        <FolderIcon />
+                        <span className="min-w-0 text-left">
+                          <span className="block truncate">
+                            {primary.label} · {primary.project?.title ?? primaryRef.projectId}
+                          </span>
+                          <span className="block truncate text-muted-foreground">
+                            {primary.project?.workspaceRoot ?? primary.error ?? gt("Loading…")}
+                          </span>
+                        </span>
+                      </ThreadDetailsControl>
+                    ) : show.environment ? (
                       <BranchToolbar
                         layout="panel"
                         panelSection="workspace"
@@ -211,7 +234,22 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                       />
                     ) : null}
 
-                    {show.openIn ? (
+                    {show.openIn && primaryRef !== null && primary.connected && primary.project ? (
+                      <OpenInPicker
+                        keybindings={props.keybindings}
+                        environmentId={primaryRef.environmentId}
+                        availableEditors={serverConfigForPrimary?.availableEditors ?? []}
+                        openInCwd={primary.project.workspaceRoot}
+                        remoteTarget={primary.remoteTarget}
+                        enableShortcut={props.openInShortcutEnabled}
+                        displayMode="panel"
+                      />
+                    ) : show.openIn && primaryRef !== null && primary.project ? (
+                      <ThreadDetailsControl panel variant="ghost" size="xs" disabled>
+                        <FolderIcon />
+                        <span>{gt("No SSH route to this machine")}</span>
+                      </ThreadDetailsControl>
+                    ) : show.openIn && primaryRef === null ? (
                       <OpenInPicker
                         keybindings={props.keybindings}
                         environmentId={props.environmentId}

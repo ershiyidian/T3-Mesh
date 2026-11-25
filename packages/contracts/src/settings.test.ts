@@ -324,9 +324,15 @@ describe("resolveIdleCompaction", () => {
 });
 
 describe("ClientSettings notifications", () => {
-  it("requires opt-in when existing settings omit notification preferences", () => {
-    expect(decodeClientSettings({}).notificationMode).toBe("off");
-    expect(decodeClientSettings({}).inAppNotificationsEnabled).toBe(false);
+  it("enables notifications by default and preserves an explicit opt-out", () => {
+    expect(decodeClientSettings({}).notificationMode).toBe("notifications");
+    expect(decodeClientSettings({}).inAppNotificationsEnabled).toBe(true);
+    const optedOut = decodeClientSettings({
+      notificationMode: "off",
+      inAppNotificationsEnabled: false,
+    });
+    expect(optedOut.notificationMode).toBe("off");
+    expect(optedOut.inAppNotificationsEnabled).toBe(false);
     expect(decodeClientSettingsPatch({})).not.toHaveProperty("inAppNotificationsEnabled");
     expect(decodeClientSettingsPatch({})).not.toHaveProperty("notificationMode");
   });

@@ -47,6 +47,11 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
       label: "environment-data:peer-projects:browse",
       tag: WS_METHODS.peerProjectsBrowse,
     }),
+    readProject: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:peer-projects:read",
+      tag: WS_METHODS.peerProjectsRead,
+      staleTimeMs: 10_000,
+    }),
     createProject: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:peer-projects:create",
       tag: WS_METHODS.peerProjectsCreate,

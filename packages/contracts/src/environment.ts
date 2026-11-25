@@ -274,6 +274,12 @@ export const ScopedProjectRef = Schema.Struct({
 });
 export type ScopedProjectRef = typeof ScopedProjectRef.Type;
 
+export const ProjectWorkspaceSelection = Schema.Struct({
+  workspaces: Schema.Array(ScopedProjectRef),
+  primary: Schema.NullOr(ScopedProjectRef),
+});
+export type ProjectWorkspaceSelection = typeof ProjectWorkspaceSelection.Type;
+
 export const ScopedThreadRef = Schema.Struct({
   environmentId: EnvironmentId,
   threadId: ThreadId,

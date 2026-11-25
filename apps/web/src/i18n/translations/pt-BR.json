@@ -1,4 +1,6 @@
 {
+  "3c7878007372b763": "Principal",
+  "d3b691be1e4e6d5e": "Definir como principal",
   "7346c27f3af4b92a": "Conexão atual",
   "9a967479b82932a5": "GPU {usage}",
   "c93744a2ece42bfc": "Status dos nós",
@@ -3100,10 +3102,7 @@
     {
       "t": "span",
       "i": 2,
-      "c": [
-        " ",
-        "no computador que abriu esta página"
-      ]
+      "c": [" ", "no computador que abriu esta página"]
     }
   ],
   "b2d53b4d1d48fbef": [
@@ -3115,10 +3114,7 @@
     {
       "t": "span",
       "i": 2,
-      "c": [
-        " ",
-        "· quem executar recebe este acesso"
-      ]
+      "c": [" ", "· quem executar recebe este acesso"]
     }
   ],
   "c54cc9c75db9dc58": "Aprove apenas um login que você acabou de iniciar.",

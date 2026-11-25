@@ -211,6 +211,22 @@ export interface EventSinkV2Shape {
     readonly acceptedAt: DateTime.Utc;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
+    readonly projectWorkspaceUpdate?: {
+      readonly expectedWorkspaceRoot: string;
+      readonly event: UnsequencedProjectEvent;
+      readonly requireExclusiveProjectRoot?: boolean;
+    };
+    readonly projectWorkspaceInheritance?: {
+      readonly projectId: ProjectId;
+      readonly expectedWorkspaceRoot: string;
+    };
+    readonly workspaceRelocation?: {
+      readonly projectId: ProjectId;
+      readonly source: string;
+      readonly destination: string;
+      readonly sourceDevice: string;
+      readonly sourceInode: string;
+    };
     readonly cancelUnsettledEffects?: {
       readonly effectTypes: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
       readonly reason: string;
@@ -802,7 +818,139 @@ const layerBase: Layer.Layer<
           });
           if (!reserved) {
             const existing = yield* existingCommandResult(input.commandId);
-            return { ...existing, committed: false as const, cancelledEffectIds: [] };
+            return {
+              ...existing,
+              committed: false as const,
+              cancelledEffectIds: [],
+              projectEvent: undefined,
+            };
+          }
+
+          if (
+            [
+              "thread.delete",
+              "thread.archive",
+              "thread.metadata.update",
+              "thread.project.adopt-folder",
+              "message.dispatch",
+            ].includes(input.commandType)
+          ) {
+            const pending = yield* sql<{ readonly thread_id: string }>`
+              SELECT thread_id FROM workspace_relocations WHERE thread_id = ${input.threadId} LIMIT 1
+            `;
+            if (pending.length > 0) {
+              const receipt: CommandReceiptStore.CommandReceiptV2 = {
+                commandId: input.commandId,
+                threadId: input.threadId,
+                commandType: input.commandType,
+                acceptedAt: input.acceptedAt,
+                resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
+                status: "rejected",
+                error: "The workspace move is still in progress.",
+              };
+              yield* commandReceipts.upsert(receipt);
+              return {
+                receipt,
+                storedEvents: [],
+                committed: false as const,
+                cancelledEffectIds: [],
+                projectEvent: undefined,
+              };
+            }
+          }
+
+          const relocation = input.workspaceRelocation;
+          if (relocation !== undefined) {
+            const source = relocation.source.replaceAll("\\", "/").toLowerCase();
+            const otherThreads = yield* sql<{ readonly thread_id: string }>`
+              SELECT thread_id FROM orchestration_v2_projection_threads t
+              WHERE t.thread_id != ${input.threadId}
+                AND (t.deleted_at IS NULL OR EXISTS (
+                  SELECT 1 FROM orchestration_v2_effect_outbox e
+                  WHERE e.thread_id = t.thread_id AND e.status NOT IN ('succeeded', 'cancelled')
+                ))
+                AND (
+                  lower(replace(json_extract(t.payload_json, '$.worktreePath'), char(92), '/')) = ${source}
+                  OR substr(lower(replace(json_extract(t.payload_json, '$.worktreePath'), char(92), '/')), 1, length(${source}) + 1) = ${source} || '/'
+                )
+              LIMIT 1
+            `;
+            const otherProjects = yield* sql<{ readonly project_id: string }>`
+              SELECT project_id FROM projection_projects
+              WHERE deleted_at IS NULL AND project_id != ${relocation.projectId}
+                AND (lower(replace(workspace_root, char(92), '/')) = ${source}
+                  OR substr(lower(replace(workspace_root, char(92), '/')), 1, length(${source}) + 1) = ${source} || '/')
+              LIMIT 1
+            `;
+            if (otherThreads.length > 0 || otherProjects.length > 0) {
+              const receipt: CommandReceiptStore.CommandReceiptV2 = {
+                commandId: input.commandId,
+                threadId: input.threadId,
+                commandType: input.commandType,
+                acceptedAt: input.acceptedAt,
+                resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
+                status: "rejected",
+                error: "Another thread or project still uses the old directory.",
+              };
+              yield* commandReceipts.upsert(receipt);
+              return {
+                receipt,
+                storedEvents: [],
+                committed: false as const,
+                cancelledEffectIds: [],
+                projectEvent: undefined,
+              };
+            }
+          }
+
+          const rootUpdate = input.projectWorkspaceUpdate;
+          if (rootUpdate?.requireExclusiveProjectRoot === true) {
+            const project = yield* projectStore.get(rootUpdate.event.aggregateId);
+            const destination =
+              rootUpdate.event.type === "project.meta-updated"
+                ? rootUpdate.event.payload.workspaceRoot
+                : undefined;
+            const destinationOwner =
+              destination === undefined
+                ? Option.none()
+                : yield* projectStore.findActiveByWorkspaceRoot(destination);
+            const otherThreads = yield* sql<{ readonly thread_id: string }>`
+              SELECT thread_id FROM orchestration_v2_projection_threads t
+              WHERE t.project_id = ${rootUpdate.event.aggregateId}
+                AND t.thread_id != ${input.threadId}
+                AND (t.deleted_at IS NULL OR EXISTS (
+                  SELECT 1 FROM orchestration_v2_effect_outbox e
+                  WHERE e.thread_id = t.thread_id AND e.status NOT IN ('succeeded', 'cancelled')
+                ))
+              LIMIT 1
+            `;
+            if (
+              Option.isNone(project) ||
+              project.value.workspaceRoot !== rootUpdate.expectedWorkspaceRoot ||
+              destination === undefined ||
+              (Option.isSome(destinationOwner) &&
+                destinationOwner.value.projectId !== rootUpdate.event.aggregateId) ||
+              otherThreads.length > 0
+            ) {
+              const receipt: CommandReceiptStore.CommandReceiptV2 = {
+                commandId: input.commandId,
+                threadId: input.threadId,
+                commandType: input.commandType,
+                acceptedAt: input.acceptedAt,
+                resultSequence: yield* eventStore.latestSequence({ threadId: input.threadId }),
+                status: "rejected",
+                error:
+                  "The project root changed, the destination is owned, or another thread still uses the project.",
+              };
+              yield* commandReceipts.upsert(receipt);
+              return {
+                receipt,
+                storedEvents: [],
+                committed: false as const,
+                cancelledEffectIds: [],
+                projectEvent: undefined,
+              };
+            }
           }
 
           // Planning does not lock the source. Once deletion commits, maintenance
@@ -832,6 +980,7 @@ const layerBase: Layer.Layer<
                   storedEvents: [],
                   committed: false as const,
                   cancelledEffectIds: [],
+                  projectEvent: undefined,
                 };
               }
             }
@@ -843,9 +992,35 @@ const layerBase: Layer.Layer<
               ? input.events
               : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
           );
+          const inheritance = input.projectWorkspaceInheritance;
+          const inheritedProject =
+            inheritance === undefined
+              ? Option.none()
+              : yield* projectStore.get(inheritance.projectId);
+          const selection =
+            inheritance !== undefined &&
+            Option.isSome(inheritedProject) &&
+            inheritedProject.value.workspaceRoot === inheritance.expectedWorkspaceRoot
+              ? inheritedProject.value.workspaceSelection
+              : null;
+          const events =
+            selection === null
+              ? normalized
+              : normalized.map((event) =>
+                  event.type === "thread.created" && event.threadId === input.threadId
+                    ? {
+                        ...event,
+                        payload: {
+                          ...event.payload,
+                          additionalWorkspaces: selection.workspaces,
+                          primaryWorkspace: selection.primary,
+                        },
+                      }
+                    : event,
+                );
           const storedEvents = yield* eventStore.append({
             commandId: input.commandId,
-            events: normalized,
+            events,
           });
           // A Stop that changes nothing can still queue the stop of its delegated tasks.
           const sequence =
@@ -859,6 +1034,29 @@ const layerBase: Layer.Layer<
             );
           }
           const outcomes = yield* applyStoredEvents(storedEvents);
+          if (input.workspaceRelocation !== undefined) {
+            const relocation = input.workspaceRelocation;
+            yield* sql`
+              INSERT INTO workspace_relocations
+                (thread_id, project_id, command_id, source, destination, source_device, source_inode, created_at)
+              VALUES
+                (${input.threadId}, ${relocation.projectId}, ${input.commandId},
+                 ${relocation.source}, ${relocation.destination}, ${relocation.sourceDevice},
+                 ${relocation.sourceInode}, ${DateTime.formatIso(input.acceptedAt)})
+            `;
+          }
+          const projectUpdate = input.projectWorkspaceUpdate;
+          const project =
+            projectUpdate === undefined
+              ? Option.none()
+              : yield* projectStore.get(projectUpdate.event.aggregateId);
+          const projectEvent =
+            projectUpdate !== undefined &&
+            Option.isSome(project) &&
+            project.value.workspaceRoot === projectUpdate.expectedWorkspaceRoot
+              ? yield* eventStore.appendProjectEvent(projectUpdate.event)
+              : undefined;
+          if (projectEvent !== undefined) yield* projectStore.apply(projectEvent);
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,
@@ -877,7 +1075,14 @@ const layerBase: Layer.Layer<
                   threadId: input.threadId,
                   ...input.cancelUnsettledEffects,
                 });
-          return { receipt, storedEvents, outcomes, committed: true as const, cancelledEffectIds };
+          return {
+            receipt,
+            storedEvents,
+            outcomes,
+            projectEvent,
+            committed: true as const,
+            cancelledEffectIds,
+          };
         }),
         (result) =>
           Effect.gen(function* () {
@@ -886,6 +1091,8 @@ const layerBase: Layer.Layer<
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
             if (result.committed) yield* publishStoredEvents(result.storedEvents, result.outcomes);
+            if (result.projectEvent !== undefined)
+              yield* eventStore.publishCommitted([result.projectEvent]);
           }),
       );
       return {
@@ -948,6 +1155,25 @@ const layerBase: Layer.Layer<
             };
             if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
               return { receipt: yield* existingProjectReceipt(input.commandId), event: undefined };
+            }
+            if (
+              input.event.type === "project.deleted" ||
+              (input.event.type === "project.meta-updated" &&
+                input.event.payload.workspaceRoot !== undefined)
+            ) {
+              const pending = yield* sql<{ readonly project_id: string }>`
+                SELECT project_id FROM workspace_relocations WHERE project_id = ${input.projectId} LIMIT 1
+              `;
+              if (pending.length > 0) {
+                const receipt = {
+                  ...reserved,
+                  status: "rejected" as const,
+                  error: "The workspace move is still in progress.",
+                  resultSequence: yield* eventStore.latestApplicationSequence,
+                };
+                yield* commandReceipts.upsert(receipt);
+                return { receipt, event: undefined };
+              }
             }
             const event = yield* eventStore.appendProjectEvent(input.event);
             yield* projectStore.apply(event);

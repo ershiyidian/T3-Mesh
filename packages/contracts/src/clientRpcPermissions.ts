@@ -115,6 +115,8 @@ export function clientRpcRequiredScopes(
   }
   if (method === WS_METHODS.peerProjectsBrowse)
     return [AuthAccessReadScope, AuthFilesystemReadScope];
+  if (method === WS_METHODS.peerProjectsRead)
+    return [AuthAccessReadScope, AuthOrchestrationReadScope];
   if (method === WS_METHODS.peerProjectsCreate || method === WS_METHODS.peerProjectsRegister) {
     return [AuthAccessReadScope, AuthOrchestrationOperateScope];
   }

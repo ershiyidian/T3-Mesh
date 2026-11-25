@@ -1,7 +1,7 @@
 import type { ProviderInteractionMode } from "@t3tools/contracts";
 
 export const T3_AUTO_WORKSPACE_INSTRUCTIONS =
-  "Workspace selection is Auto. For tasks that need an existing workspace, use t3_environment_links and t3_project_list to choose one or more projects relevant to the user's request. Ask when the target is ambiguous. Pass each selected environmentId and projectId to workspace tools. Use t3_thread_configure to save a selection with full access. In other modes, ask the user to approve a change in the thread's Workspaces menu. For conversation that needs no workspace, continue without searching.";
+  "Workspace selection is Auto. When the task needs a workspace, use t3_environment_links and t3_project_list to find relevant projects, or create a project where appropriate. Ask when the target is ambiguous. Pass each selected environmentId and projectId to workspace tools. Use t3_thread_configure to save the selection with full access, and designate a primary when choosing several. In other modes, ask the user to approve a change in the thread's Workspaces menu. For conversation that needs no workspace, continue without searching.";
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 export const T3_CODE_ORCHESTRATION_SECTIONS: ReadonlyArray<string> = [

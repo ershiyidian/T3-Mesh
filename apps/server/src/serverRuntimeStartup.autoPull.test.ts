@@ -34,6 +34,7 @@ import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
+import * as AutoWorkspaceRelocation from "./workspace/AutoWorkspaceRelocation.ts";
 
 it.effect("parks automatic pull until activation without delaying command readiness", () =>
   Effect.gen(function* () {
@@ -112,6 +113,10 @@ it.effect("parks automatic pull until activation without delaying command readin
         recover: Effect.succeed(recovery),
         prepareForShutdown: Effect.void,
         reconcile: () => Effect.succeed(recovery),
+      }),
+      Layer.mock(AutoWorkspaceRelocation.AutoWorkspaceRelocation)({
+        recoverAfterRestart: Effect.void,
+        start: Effect.void,
       }),
       Layer.mock(Orchestrator.OrchestratorV2)({ recoverDelegatedTasks: Effect.void }),
       Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({ shutdown: Effect.void }),

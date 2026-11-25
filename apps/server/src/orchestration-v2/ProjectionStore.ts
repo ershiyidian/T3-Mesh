@@ -1941,6 +1941,9 @@ export function threadShellFromProjection(
     ...(projection.thread.additionalWorkspaces === undefined
       ? {}
       : { additionalWorkspaces: projection.thread.additionalWorkspaces }),
+    ...(projection.thread.primaryWorkspace === undefined
+      ? {}
+      : { primaryWorkspace: projection.thread.primaryWorkspace }),
     latestRunId: latestRun?.id ?? null,
     latestRunRequestedAt: latestRun?.requestedAt ?? null,
     latestRunStartedAt: latestRun?.startedAt ?? null,
@@ -2261,6 +2264,9 @@ function shellFromState(input: {
     ...(input.state.thread.additionalWorkspaces === undefined
       ? {}
       : { additionalWorkspaces: input.state.thread.additionalWorkspaces }),
+    ...(input.state.thread.primaryWorkspace === undefined
+      ? {}
+      : { primaryWorkspace: input.state.thread.primaryWorkspace }),
     latestRunId: input.state.latestRunId,
     latestRunRequestedAt: input.state.latestRunRequestedAt,
     latestRunStartedAt: input.state.latestRunStartedAt,

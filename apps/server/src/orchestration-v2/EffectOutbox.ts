@@ -226,6 +226,12 @@ export interface EffectOutboxV2Shape {
   readonly listByCommandId: (
     commandId: CommandId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationEffectV2>, EffectOutboxError>;
+  readonly hasUnsettledWorkspaceEffects: (
+    threadId: ThreadId,
+  ) => Effect.Effect<boolean, EffectOutboxError>;
+  readonly pendingWorkspaceEffectIds: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
   /** A message's first steer effect: it records which runs were queued before the message. */
   readonly firstSteer: (
     threadId: ThreadId,
@@ -475,6 +481,33 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             isEffectOutboxError(cause)
               ? cause
               : new EffectOutboxError({ operation: "list", cause }),
+          ),
+        ),
+      hasUnsettledWorkspaceEffects: (threadId) =>
+        sql<{ readonly found: number }>`
+          SELECT 1 AS found FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${threadId}
+            AND effect_type IN ('checkpoint.capture', 'provider-thread.rollback')
+            AND status NOT IN ('succeeded', 'cancelled')
+          LIMIT 1
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.map((rows) => rows.length > 0),
+          Effect.mapError(
+            (cause) => new EffectOutboxError({ operation: "workspace-effects", cause }),
+          ),
+        ),
+      pendingWorkspaceEffectIds: (threadId) =>
+        sql<{ readonly effect_id: string }>`
+          SELECT effect_id FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${threadId}
+            AND effect_type IN ('checkpoint.capture', 'provider-thread.rollback')
+            AND status IN ('pending', 'running')
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.map((rows) => rows.map((row) => row.effect_id)),
+          Effect.mapError(
+            (cause) => new EffectOutboxError({ operation: "workspace-effects", cause }),
           ),
         ),
       firstSteer: (threadId, messageId) =>

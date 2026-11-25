@@ -53,7 +53,10 @@ import { useStableCallback } from "../hooks/useStableCallback";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
 import { RightPanelSurfaceContent } from "./chat/RightPanelSurfaceContent";
 import { usePendingThreadRequests } from "./chat/usePendingThreadRequests";
-import { isScratchProject } from "@t3tools/client-runtime/state/projects";
+import {
+  effectivePrimaryWorkspace,
+  isScratchProject,
+} from "@t3tools/client-runtime/state/projects";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import type { UsageLimitSourceSnapshots } from "@t3tools/contracts";
 import { feedbackBannerItem } from "./chat/ComposerFeedback";
@@ -323,6 +326,7 @@ import {
 } from "./chat/PanelLayoutControls";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { ThreadDetailsPanel } from "./chat/ThreadDetailsPanel";
+import { usePrimaryWorkspace } from "./chat/usePrimaryWorkspace";
 import { ThreadWorkspacesControl } from "./chat/ThreadWorkspacesControl";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
@@ -1287,6 +1291,15 @@ export default function ChatView(props: ChatViewProps) {
   const serverConfig = activeThread
     ? (activeEnvironment?.serverConfig ?? null)
     : (primaryEnvironment?.serverConfig ?? null);
+  const workspaceState = activeThreadShell?.source ?? serverProjection?.thread;
+  const primaryWorkspace = effectivePrimaryWorkspace({
+    primary: workspaceState?.primaryWorkspace,
+    selected: workspaceState?.additionalWorkspaces ?? [],
+    projectRoot: activeProject?.workspaceRoot,
+    scratchRoot: serverConfig?.scratchWorkspaceRoot,
+    automaticRoot: serverConfig?.automaticProjectsRoot,
+  });
+  const resolvedPrimaryWorkspace = usePrimaryWorkspace(environmentId, primaryWorkspace);
   const providerEnvironmentId = (activeThread ? activeEnvironment : primaryEnvironment)
     ?.environmentId;
   const gitCwd = activeProject
@@ -1725,6 +1738,10 @@ export default function ChatView(props: ChatViewProps) {
   const openInEnvironmentId = activeThread?.environmentId ?? environmentId;
   const availableEditors =
     useAtomValue(serverEnvironment.configValueAtom(openInEnvironmentId))?.availableEditors ?? [];
+  const primaryEditors =
+    useAtomValue(
+      serverEnvironment.configValueAtom(primaryWorkspace?.environmentId ?? openInEnvironmentId),
+    )?.availableEditors ?? [];
   const hostEnvironmentId = useAtomValue(hostEnvironmentIdAtom);
   const remoteOpenState = useRemoteOpenState(openInEnvironmentId);
   const showOpenInPicker = shouldShowOpenInPicker({
@@ -1735,11 +1752,19 @@ export default function ChatView(props: ChatViewProps) {
     remoteOpenMode: remoteOpenState.mode,
   });
   useOpenFavoriteEditorShortcut({
-    enabled: showOpenInPicker && !backgroundThread,
-    environmentId: openInEnvironmentId,
+    enabled:
+      showOpenInPicker &&
+      !backgroundThread &&
+      (primaryWorkspace === null ||
+        (resolvedPrimaryWorkspace.connected && resolvedPrimaryWorkspace.project !== undefined)),
+    environmentId: primaryWorkspace?.environmentId ?? openInEnvironmentId,
     keybindings,
-    availableEditors,
-    openInCwd: gitCwd,
+    availableEditors: primaryWorkspace === null ? availableEditors : primaryEditors,
+    openInCwd:
+      primaryWorkspace === null
+        ? gitCwd
+        : (resolvedPrimaryWorkspace.project?.workspaceRoot ?? null),
+    remoteTarget: resolvedPrimaryWorkspace.remoteTarget,
   });
   const manualCompactionProviderAvailable = hasAvailableCompactionProvider({
     providers: providerInstanceEntries,
@@ -3920,6 +3945,7 @@ export default function ChatView(props: ChatViewProps) {
                                         trailing: (
                                           <ThreadWorkspacesControl
                                             key={activeThread.id}
+                                            effectivePrimary={primaryWorkspace}
                                             threadRef={{
                                               environmentId: activeThread.environmentId,
                                               threadId: activeThread.id,
@@ -3992,6 +4018,7 @@ export default function ChatView(props: ChatViewProps) {
                   threadId={activeThread.id}
                   projectId={activeThread.projectId}
                   worktreePath={activeThread.worktreePath}
+                  primaryWorkspace={primaryWorkspace}
                   isServerThread={isServerThread}
                   {...(draftId ? { draftId } : {})}
                   composerDraftTarget={composerDraftTarget}

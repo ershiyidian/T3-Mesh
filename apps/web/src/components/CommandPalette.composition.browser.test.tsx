@@ -11,10 +11,16 @@ import { primaryServerKeybindingsAtom } from "../state/server";
 const scopes = vi.hoisted(() => ({
   denied: undefined as string | undefined,
   sourceControl: undefined as unknown,
+  automaticProjects: false,
+  multipleEnvironments: false,
+  createNewProject: vi.fn(async (_input: unknown) => true),
 }));
 const setup = (deniedScope?: string, sourceControl?: unknown) => {
   scopes.denied = deniedScope;
   scopes.sourceControl = sourceControl;
+  scopes.automaticProjects = false;
+  scopes.multipleEnvironments = false;
+  scopes.createNewProject.mockClear();
 };
 const githubAvailable = {
   versionControlSystems: [],
@@ -53,9 +59,30 @@ vi.mock("../hooks/useSettings", async (original) => ({
   useUpdateEnvironmentSettings: () => () => undefined,
 }));
 vi.mock("../hooks/useScratchProject", () => ({
-  useScratchProject: () => ({ scratchEnvironmentId: () => null }),
+  useScratchProject: () => ({
+    scratchEnvironmentId: () => null,
+    scratchWorkspaceRootFor: () => null,
+  }),
 }));
-vi.mock("../hooks/useNewProject", () => ({ useNewProject: () => async () => undefined }));
+
+it("creates an automatic workspace project from Add project", async () => {
+  setup();
+  scopes.automaticProjects = true;
+  scopes.multipleEnvironments = true;
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await act(() => openCommandPalette({ open: "add-project" }));
+  await page.getByText("Auto", { exact: true }).click();
+  await page.getByRole("combobox").fill("My project");
+  await userEvent.keyboard("{Enter}");
+  expect(scopes.createNewProject).toHaveBeenCalledWith({
+    environmentId: "local",
+    name: "My project",
+    publishTo: null,
+    autoWorkspaces: true,
+    openThread: true,
+  });
+});
+vi.mock("../hooks/useNewProject", () => ({ useNewProject: () => scopes.createNewProject }));
 vi.mock("../hooks/useHandleNewThread", () => ({
   useHandleNewThread: () => ({
     activeDraftThread: null,
@@ -87,8 +114,28 @@ vi.mock("../state/environments", async (original) => ({
           environment: { platform: { os: "linux" }, capabilities: { projectCloneTracking: true } },
           settings: { addProjectBaseDirectory: "/workspace/" },
           newProjectsRoot: "/workspace/",
+          ...(scopes.automaticProjects ? { automaticProjectsRoot: "/auto-projects/" } : {}),
         },
       },
+      ...(scopes.multipleEnvironments
+        ? [
+            {
+              environmentId: "remote",
+              label: "Remote",
+              connection: { phase: "connected" },
+              entry: { target: { _tag: "PrimaryConnectionTarget" } },
+              serverConfig: {
+                environment: {
+                  platform: { os: "linux" },
+                  capabilities: { projectCloneTracking: true },
+                },
+                settings: { addProjectBaseDirectory: "/workspace/" },
+                newProjectsRoot: "/workspace/",
+                automaticProjectsRoot: "/auto-projects/",
+              },
+            },
+          ]
+        : []),
     ],
   }),
   usePrimaryEnvironmentId: () => "local",

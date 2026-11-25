@@ -1,4 +1,9 @@
-import { AuthOrchestrationOperateScope, EnvironmentId, type EditorId } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  EnvironmentId,
+  type EditorId,
+  type RemoteOpenTarget,
+} from "@t3tools/contracts";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { Cause } from "effect";
 import { AsyncResult } from "effect/reactivity";
@@ -98,7 +103,11 @@ async function setup() {
   async function renderPicker(
     availableEditors: readonly EditorId[] = editors,
     panel = false,
-    { openInCwd = "/work/project", revealFileManager = false } = {},
+    {
+      openInCwd = "/work/project",
+      revealFileManager = false,
+      remoteTarget = undefined as RemoteOpenTarget | undefined,
+    } = {},
   ) {
     await act(async () => {
       for (const listener of state.listeners) listener();
@@ -109,6 +118,7 @@ async function setup() {
           availableEditors={availableEditors}
           openInCwd={openInCwd}
           revealFileManager={revealFileManager}
+          remoteTarget={remoteTarget}
           displayMode={panel ? "panel" : "toolbar"}
           compact={!panel}
         />
@@ -142,13 +152,17 @@ async function setup() {
     return event;
   }
 
-  function FavoriteEditorFallback() {
+  function FavoriteEditorFallback({
+    cwd = "/work/project",
+    remoteTarget,
+  }: { cwd?: string; remoteTarget?: RemoteOpenTarget } = {}) {
     useOpenFavoriteEditorShortcut({
       enabled: true,
       environmentId: selected,
       keybindings: DEFAULT_RESOLVED_KEYBINDINGS,
       availableEditors: editors,
-      openInCwd: "/work/project",
+      openInCwd: cwd,
+      remoteTarget,
     });
     return null;
   }
@@ -190,6 +204,20 @@ describe("host editor access", () => {
 });
 
 describe("remote editor links", () => {
+  it("opens a linked workspace on its advertised SSH target", async () => {
+    await using fixture = await setup();
+    const { renderPicker, primaryButton, click } = fixture;
+    await renderPicker([], false, {
+      openInCwd: "/data1/guest_work/arena-evo",
+      remoteTarget: { kind: "easytier", host: "10.1.2.3", username: "guest" },
+    });
+    state.openUrl.mockResolvedValueOnce(false);
+    await click(primaryButton());
+    expect(state.openUrl).toHaveBeenCalledWith(
+      "vscode://vscode-remote/ssh-remote+guest%4010.1.2.3/data1/guest_work/arena-evo",
+    );
+    expect(state.run).not.toHaveBeenCalled();
+  });
   it("opens the link from the fallback when the picker is not mounted", async () => {
     await using fixture = await setup();
     const { screen, pressOpenFavorite, FavoriteEditorFallback } = fixture;
@@ -200,6 +228,25 @@ describe("remote editor links", () => {
 
     expect((await pressOpenFavorite()).defaultPrevented).toBe(true);
     expect(state.openUrl).toHaveBeenCalledWith(expect.stringContaining("ssh-remote+sol"));
+    expect(state.run).not.toHaveBeenCalled();
+  });
+
+  it("uses the primary workspace's advertised route from the shortcut fallback", async () => {
+    await using fixture = await setup();
+    const { screen, pressOpenFavorite, FavoriteEditorFallback } = fixture;
+    state.openUrl.mockResolvedValueOnce(false);
+    await act(async () =>
+      screen.rerender(
+        <FavoriteEditorFallback
+          cwd="/work/remote-project"
+          remoteTarget={{ kind: "easytier", host: "10.1.2.3", username: "guest" }}
+        />,
+      ),
+    );
+    expect((await pressOpenFavorite()).defaultPrevented).toBe(true);
+    expect(state.openUrl).toHaveBeenCalledWith(
+      "vscode://vscode-remote/ssh-remote+guest%4010.1.2.3/work/remote-project",
+    );
     expect(state.run).not.toHaveBeenCalled();
   });
 

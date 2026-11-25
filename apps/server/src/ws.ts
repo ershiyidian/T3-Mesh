@@ -2668,6 +2668,7 @@ export const layerWsRpc = (
           return { links: detailedLinks };
         }),
         [WS_METHODS.peerProjectsBrowse]: PeerProjectOperations.browse,
+        [WS_METHODS.peerProjectsRead]: PeerProjectOperations.read,
         [WS_METHODS.peerProjectsCreate]: PeerProjectOperations.create,
         [WS_METHODS.peerProjectsRegister]: PeerProjectOperations.register,
         [WS_METHODS.peerLinksLink]: (input) => peerLinks.link(input),

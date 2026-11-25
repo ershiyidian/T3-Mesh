@@ -491,6 +491,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   additionalWorkspaces: Schema.optional(OrchestrationV2AdditionalWorkspaces),
+  primaryWorkspace: Schema.optional(Schema.NullOr(ScopedProjectRef)),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
@@ -2263,6 +2264,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
   additionalWorkspaces: Schema.optional(OrchestrationV2AdditionalWorkspaces),
+  primaryWorkspace: Schema.optional(Schema.NullOr(ScopedProjectRef)),
   linkedPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
   pullRequests: Schema.optional(Schema.Array(ThreadPullRequestLink)),
   branchPullRequest: Schema.optional(Schema.NullOr(ThreadLinkedPullRequest)),
@@ -3317,6 +3319,8 @@ export const OrchestrationV2Command = Schema.Union([
     branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     worktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     additionalWorkspaces: Schema.optional(OrchestrationV2AdditionalWorkspaces),
+    primaryWorkspace: Schema.optional(Schema.NullOr(ScopedProjectRef)),
+    expectedPrimaryUnset: Schema.optional(Schema.Boolean),
     expectedWorktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     expectedBranch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
     /** A message queued in the same commit, so a workspace change cannot settle the thread first. */
@@ -3670,6 +3674,15 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("thread.workspace.relocate"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    expectedCwd: TrimmedNonEmptyString,
+    cwd: TrimmedNonEmptyString,
+    sourceDevice: TrimmedNonEmptyString.check(Schema.isPattern(/^\d+$/)),
+    sourceInode: TrimmedNonEmptyString.check(Schema.isPattern(/^\d+$/)),
+  }),
   // Guest share commands the server issues after checking T3 Connect and the guest token.
   Schema.Struct({
     type: Schema.Literal("thread.guest-share.open"),

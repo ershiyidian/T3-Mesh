@@ -102,6 +102,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverGetSettings]: AuthOrchestrationReadScope,
   [WS_METHODS.peerLinksList]: AuthAccessReadScope,
   [WS_METHODS.peerProjectsBrowse]: AuthFilesystemReadScope,
+  [WS_METHODS.peerProjectsRead]: AuthOrchestrationReadScope,
   [WS_METHODS.peerProjectsCreate]: AuthOrchestrationOperateScope,
   [WS_METHODS.peerProjectsRegister]: AuthOrchestrationOperateScope,
   [WS_METHODS.serverUpdateSettings]: AuthSettingsWriteScope,

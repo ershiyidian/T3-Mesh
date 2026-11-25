@@ -36,9 +36,11 @@ import { ThreadDetailsControl } from "./ThreadDetailsControl";
 export function ThreadWorkspacesControl({
   threadRef,
   panel,
+  effectivePrimary,
 }: {
   readonly threadRef: ScopedThreadRef;
   readonly panel: boolean;
+  readonly effectivePrimary?: ScopedProjectRef | null;
 }) {
   const gt = useGT();
   const thread = useQuietThreadProjection(threadRef)?.projection.thread;
@@ -48,6 +50,7 @@ export function ThreadWorkspacesControl({
   const configs = useServerConfigs();
   const { environments } = useEnvironments();
   const [selection, setSelection] = useState<ReadonlyMap<string, ScopedProjectRef> | null>(null);
+  const [selectedPrimary, setSelectedPrimary] = useState<ScopedProjectRef | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const links = useEnvironmentQuery(
@@ -81,7 +84,11 @@ export function ThreadWorkspacesControl({
     setPending(true);
     const result = await update({
       environmentId: threadRef.environmentId,
-      input: { threadId: threadRef.threadId, additionalWorkspaces: [...selection.values()] },
+      input: {
+        threadId: threadRef.threadId,
+        additionalWorkspaces: [...selection.values()],
+        ...(primaryChanged ? { primaryWorkspace: selectedPrimary } : {}),
+      },
     });
     setPending(false);
     if (result._tag === "Success") {
@@ -93,9 +100,16 @@ export function ThreadWorkspacesControl({
     }
   }
 
+  const primaryChanged =
+    (selectedPrimary === null ? null : scopedProjectKey(selectedPrimary)) !==
+    (thread.primaryWorkspace == null ? null : scopedProjectKey(thread.primaryWorkspace));
+  const initialPrimary = effectivePrimary ?? thread.primaryWorkspace ?? null;
   const changed =
-    selection !== null &&
-    (selection.size !== saved.length || saved.some((ref) => !selection.has(scopedProjectKey(ref))));
+    (selectedPrimary === null ? null : scopedProjectKey(selectedPrimary)) !==
+      (initialPrimary === null ? null : scopedProjectKey(initialPrimary)) ||
+    (selection !== null &&
+      (selection.size !== saved.length ||
+        saved.some((ref) => !selection.has(scopedProjectKey(ref)))));
   return (
     <Dialog
       open={selection !== null}
@@ -103,6 +117,7 @@ export function ThreadWorkspacesControl({
         if (pending) return;
         setError(null);
         setSelection(open ? new Map(saved.map((ref) => [scopedProjectKey(ref), ref])) : null);
+        setSelectedPrimary(open ? (effectivePrimary ?? thread.primaryWorkspace ?? null) : null);
       }}
     >
       <DialogTrigger render={<ThreadDetailsControl panel={panel} variant="ghost" size="xs" />}>
@@ -131,16 +146,38 @@ export function ThreadWorkspacesControl({
                     if (selection === null) return;
                     const next = new Map(selection);
                     if (checked) next.set(key, ref);
-                    else next.delete(key);
+                    else {
+                      next.delete(key);
+                      if (selectedPrimary !== null && scopedProjectKey(selectedPrimary) === key)
+                        setSelectedPrimary(null);
+                    }
                     setSelection(next);
                   }}
                 />
                 <span className="min-w-0">
                   <span className="block truncate text-sm">{title}</span>
-                  <span className="block truncate text-xs text-muted-foreground" title={detail}>
-                    {detail}
-                  </span>
+                  <span className="block truncate text-xs text-muted-foreground">{detail}</span>
                 </span>
+                {selection?.has(key) ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="ml-auto shrink-0"
+                    disabled={
+                      pending ||
+                      (selectedPrimary !== null && scopedProjectKey(selectedPrimary) === key)
+                    }
+                    onClick={(event) => {
+                      event.preventDefault();
+                      setSelectedPrimary(ref);
+                    }}
+                  >
+                    {selectedPrimary !== null && scopedProjectKey(selectedPrimary) === key
+                      ? gt("Primary")
+                      : gt("Set as primary")}
+                  </Button>
+                ) : null}
               </label>
             ))}
             {links.isPending ? (

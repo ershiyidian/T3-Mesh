@@ -2,6 +2,7 @@ import {
   buildRemoteOpenUrl,
   type EditorId,
   type EnvironmentId,
+  type RemoteOpenTarget,
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
 import { msg } from "gt-react";
@@ -48,15 +49,21 @@ export function useOpenFavoriteEditorShortcut({
   keybindings,
   availableEditors,
   openInCwd,
+  remoteTarget,
 }: {
   enabled: boolean;
   environmentId: EnvironmentId;
   keybindings: ResolvedKeybindingsConfig;
   availableEditors: ReadonlyArray<EditorId>;
   openInCwd: string | null;
+  remoteTarget?: RemoteOpenTarget | undefined;
 }) {
   const openInEditorMutation = useAtomCommand(shellEnvironment.openInEditor, "open in editor");
-  const remote = useRemoteOpenState(environmentId);
+  const discoveredRemote = useRemoteOpenState(environmentId);
+  const remote =
+    remoteTarget === undefined
+      ? discoveredRemote
+      : { mode: "remote-links" as const, host: remoteTarget };
   const remoteCapableEditors = useRemoteCapableEditors();
   // Matches the picker: remote editors run on the viewing machine.
   const [preferredEditor] = usePreferredEditor(

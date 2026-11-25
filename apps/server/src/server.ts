@@ -5,6 +5,11 @@ import * as EnvironmentKeys from "./cloud/environmentKeys.ts";
 import * as AssetSigner from "./assets/AssetSigner.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
+import * as AutoWorkspaceRelocation from "./workspace/AutoWorkspaceRelocation.ts";
+import * as WorkspaceRelocationFiles from "./workspace/WorkspaceRelocationFiles.ts";
+import * as WorkspaceRelocationJournal from "./workspace/WorkspaceRelocationJournal.ts";
+import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
+import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
@@ -830,6 +835,19 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provide(NetService.layer),
 );
 
+const layerAutoWorkspaceRelocation = AutoWorkspaceRelocation.layer.pipe(
+  Layer.provideMerge(WorkspaceRelocationJournal.layer),
+  Layer.provideMerge(WorkspaceRelocationFiles.layer),
+  Layer.provide(
+    Layer.mergeAll(
+      ProjectionStoreV2.layer,
+      EffectOutbox.layer,
+      RuntimeLayer.layerEventSink,
+      ThreadCommandExecutor.layer,
+    ),
+  ),
+);
+
 const layerCommandReadiness = HttpRouter.middleware(
   (httpEffect) =>
     Effect.flatMap(ServerRuntimeStartup.ServerRuntimeStartup, (startup) =>
@@ -1351,7 +1369,11 @@ const layerMakeServer = Layer.unwrap(
         ],
         { concurrency: "unbounded" },
       ).pipe(Effect.asVoid),
-    }).pipe(Layer.provideMerge(layerRuntimeDependencies), Layer.provide(layerLauncher));
+    }).pipe(
+      Layer.provideMerge(layerAutoWorkspaceRelocation),
+      Layer.provideMerge(layerRuntimeDependencies),
+      Layer.provide(layerLauncher),
+    );
 
     const layerRoutes = HttpRouter.serve(layerMakeRoutes.pipe(Layer.provide(layerLauncher)), {
       disableLogger: !config.logWebSocketEvents,

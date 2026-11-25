@@ -6,6 +6,7 @@ import {
   OrchestrationThreadSearchMatch,
   OrchestrationV2ThreadForkSourcePoint,
   OrchestrationV2AdditionalWorkspaces,
+  ScopedProjectRef,
   OrchestrationV2ContextTransfer,
   TrimmedNonEmptyString,
   ModelSelection,
@@ -153,16 +154,18 @@ const threadConfiguration = Schema.Struct({
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   additionalWorkspaces: Schema.optional(OrchestrationV2AdditionalWorkspaces),
+  primaryWorkspace: Schema.optional(Schema.NullOr(ScopedProjectRef)),
 });
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
   description:
-    "Read a thread's model, modes, and additional workspaces. Set `modelSelection` or, with full access, replace `additionalWorkspaces` with environment and project IDs from `t3_environment_links` and `t3_project_list`. Use [] to clear. Omit `threadId` for this thread. Its primary workspace and permissions stay.",
+    "Read a thread's model, modes, and workspaces. Set `modelSelection` or, with full access, replace `additionalWorkspaces` and set `primaryWorkspace` using environment and project IDs from `t3_environment_links` and `t3_project_list`. The primary must be selected. A sole workspace becomes primary for an automatic project. Use [] to clear selections or null to clear the primary. Omit `threadId` for this thread. The execution directory and permissions stay.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
     modelSelection: Schema.optional(ModelSelection),
     additionalWorkspaces: Schema.optional(OrchestrationV2AdditionalWorkspaces),
+    primaryWorkspace: Schema.optional(Schema.NullOr(ScopedProjectRef)),
   }),
   success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),
 }).annotate(Tool.Destructive, true);

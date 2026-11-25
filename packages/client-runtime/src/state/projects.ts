@@ -12,6 +12,36 @@ import type { EnvironmentProject } from "./shell.ts";
 
 export { normalizeProjectPathForComparison };
 
+export function effectivePrimaryWorkspace(input: {
+  readonly primary: ScopedProjectRef | null | undefined;
+  readonly selected: ReadonlyArray<ScopedProjectRef>;
+  readonly projectRoot: string | null | undefined;
+  readonly scratchRoot: string | null | undefined;
+  readonly automaticRoot: string | null | undefined;
+}): ScopedProjectRef | null {
+  if (input.primary !== undefined) return input.primary;
+  if (input.projectRoot == null || input.selected.length !== 1) return null;
+  const normalize = (value: string) =>
+    normalizeProjectPathForComparison(value).replaceAll("\\", "/");
+  const root = normalize(input.projectRoot);
+  const parent = root.slice(0, root.lastIndexOf("/"));
+  const scratch = input.scratchRoot == null ? null : normalize(input.scratchRoot);
+  const automatic = input.automaticRoot == null ? null : normalize(input.automaticRoot);
+  const parentName = parent.slice(parent.lastIndexOf("/") + 1);
+  const grandparent = parent.slice(0, parent.lastIndexOf("/"));
+  const nestedRuntime =
+    root.slice(root.lastIndexOf("/") + 1) === "workspace" &&
+    parentName.startsWith(".runtime-") &&
+    parentName.length > ".runtime-".length &&
+    automatic !== null &&
+    grandparent === automatic;
+  return (scratch !== null && (root === scratch || parent === scratch)) ||
+    (automatic !== null && parent === automatic) ||
+    nestedRuntime
+    ? (input.selected[0] ?? null)
+    : null;
+}
+
 export function threadWorkspaceOptions(input: {
   readonly primary: ScopedProjectRef;
   readonly saved: ReadonlyArray<ScopedProjectRef>;

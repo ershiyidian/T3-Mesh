@@ -1197,9 +1197,25 @@ function OpenCommandPaletteDialog(props: {
       },
     ];
 
+    if (
+      automaticProjectsRootFor(environmentId) !== null &&
+      readEnvironmentScope(environmentId, AuthOrchestrationOperateScope)
+    ) {
+      sourceItems.unshift({
+        kind: "action",
+        value: `action:add-project:${environmentId}:auto`,
+        searchTerms: ["auto", "workspace", "without project"],
+        title: gt("Auto"),
+        description: gt("Let the model choose workspaces"),
+        icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
+        keepOpen: true,
+        run: async () => startNewProject(environmentId, null, true),
+      });
+    }
+
     const peerRoute = peerProjectRouteFor(environmentId);
     if (newProjectsRootFor(environmentId) !== null || peerRoute) {
-      sourceItems.unshift({
+      sourceItems.push({
         kind: "action",
         value: `action:add-project:${environmentId}:new`,
         searchTerms: ["new project", "new folder", "create", "empty", "directory"],
@@ -1352,13 +1368,65 @@ function OpenCommandPaletteDialog(props: {
   const newProjectEnvironmentOptions = addProjectEnvironmentOptions.filter(
     (option) =>
       option.isConnected &&
-      (peerProjectRouteFor(option.environmentId) !== undefined ||
-        (readEnvironmentScope(option.environmentId, AuthOrchestrationOperateScope) &&
-          newProjectsRootFor(option.environmentId) !== null)) &&
-      (!newProjectFlow?.autoWorkspaces || automaticProjectsRootFor(option.environmentId) !== null),
+      (newProjectFlow?.autoWorkspaces
+        ? readEnvironmentScope(option.environmentId, AuthOrchestrationOperateScope) &&
+          automaticProjectsRootFor(option.environmentId) !== null
+        : peerProjectRouteFor(option.environmentId) !== undefined ||
+          (readEnvironmentScope(option.environmentId, AuthOrchestrationOperateScope) &&
+            newProjectsRootFor(option.environmentId) !== null)),
   );
+  const automaticProjectEnvironmentId =
+    [
+      primaryEnvironmentId,
+      ...addProjectEnvironmentOptions
+        .filter((option) => option.isConnected)
+        .map((option) => option.environmentId),
+    ].find(
+      (id): id is EnvironmentId =>
+        id !== null &&
+        addProjectEnvironmentOptions.some(
+          (option) => option.environmentId === id && option.isConnected,
+        ) &&
+        automaticProjectsRootFor(id) !== null &&
+        readEnvironmentScope(id, AuthOrchestrationOperateScope),
+    ) ?? null;
 
-  const addProjectEnvironmentGroups = [
+  const addProjectEnvironmentGroups: CommandPaletteView["groups"] = [
+    {
+      value: "add-project-shortcuts",
+      label: "",
+      items: [
+        ...(automaticProjectEnvironmentId === null
+          ? []
+          : [
+              {
+                kind: "action" as const,
+                value: "action:add-project:auto",
+                searchTerms: ["auto", "workspace", "without project"],
+                title: gt("Auto"),
+                description: gt("Let the model choose workspaces"),
+                icon: <MessageSquareDashedIcon className={ITEM_ICON_CLASS} />,
+                keepOpen: true,
+                run: async () => startNewProject(automaticProjectEnvironmentId, null, true),
+              },
+            ]),
+        ...(newProjectEnvironmentOptions.length === 0
+          ? []
+          : [
+              {
+                kind: "action" as const,
+                value: "action:add-project:new",
+                searchTerms: ["new project", "create", "all environments"],
+                title: gt("New project"),
+                description: gt("Create an empty folder"),
+                icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
+                keepOpen: true,
+                run: async () =>
+                  startNewProject(newProjectEnvironmentOptions[0]!.environmentId, null),
+              },
+            ]),
+      ],
+    },
     {
       value: "environments",
       label: gt("Environments"),

@@ -142,6 +142,7 @@ export type MarkThreadUnreadInput = ThreadCommandInput;
 
 export interface UpdateThreadMetadataInput extends ThreadCommandInput {
   readonly additionalWorkspaces?: import("@t3tools/contracts").OrchestrationV2AdditionalWorkspaces;
+  readonly primaryWorkspace?: import("@t3tools/contracts").ScopedProjectRef | null;
   readonly limitRecovery?: import("@t3tools/contracts").OrchestrationV2LimitRecoveryUpdate | null;
   readonly title?: string;
   readonly modelSelection?: ModelSelection;
@@ -696,6 +697,7 @@ export const updateThreadMetadata = Effect.fn("EnvironmentCommands.updateThreadM
     if (
       input.title !== undefined ||
       input.additionalWorkspaces !== undefined ||
+      input.primaryWorkspace !== undefined ||
       input.branch !== undefined ||
       input.worktreePath !== undefined ||
       input.regenerateTitle !== undefined ||
@@ -711,6 +713,9 @@ export const updateThreadMetadata = Effect.fn("EnvironmentCommands.updateThreadM
         ...(input.additionalWorkspaces === undefined
           ? {}
           : { additionalWorkspaces: input.additionalWorkspaces }),
+        ...(input.primaryWorkspace === undefined
+          ? {}
+          : { primaryWorkspace: input.primaryWorkspace }),
         ...(input.branch === undefined ? {} : { branch: input.branch }),
         ...(input.worktreePath === undefined ? {} : { worktreePath: input.worktreePath }),
         ...(input.expectedEmpty === true ? { expectedEmpty: true } : {}),

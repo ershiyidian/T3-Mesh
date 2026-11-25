@@ -71,6 +71,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.serverReclaimDatabaseSpace]: "server",
   [WS_METHODS.peerLinksList]: "peerLinks",
   [WS_METHODS.peerProjectsBrowse]: "peerLinks",
+  [WS_METHODS.peerProjectsRead]: "peerLinks",
   [WS_METHODS.peerProjectsCreate]: "peerLinks",
   [WS_METHODS.peerProjectsRegister]: "peerLinks",
   [WS_METHODS.peerLinksLink]: "peerLinks",

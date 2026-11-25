@@ -885,6 +885,11 @@ it.effect("a read-only client reads threads and is refused every write before it
       modelSelection: { instanceId: "codex", model: "gpt-5" },
     });
     expect(declaredFailure(configure)).toMatchObject({ code: "capability_denied" });
+    const setPrimary = yield* call("t3_thread_configure", {
+      threadId: "other-project-thread",
+      primaryWorkspace: { environmentId: "remote", projectId: "repo" },
+    });
+    expect(declaredFailure(setPrimary)).toMatchObject({ code: "capability_denied" });
     expect(dispatched).toEqual([]);
   }).pipe(
     Effect.provide(
@@ -922,6 +927,66 @@ it.effect("a read-only client reads threads and is refused every write before it
   ),
 );
 const dispatched: Array<string> = [];
+
+it.effect("a full-access caller can choose a primary among selected workspaces", () => {
+  const commands: Array<OrchestrationV2ServerCommand> = [];
+  const primary = { environmentId: "remote", projectId: "repo" };
+  const other = { environmentId: "remote", projectId: "other" };
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const result = yield* server
+      .callTool({
+        name: "t3_thread_configure",
+        arguments: {
+          threadId: "target",
+          additionalWorkspaces: [primary, other],
+          primaryWorkspace: primary,
+        },
+      })
+      .pipe(
+        Effect.provideService(
+          McpInvocationContext.McpInvocationContext,
+          clientScope("full-access"),
+        ),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+    expect(result.isError).toBe(false);
+    expect(commands).toMatchObject([
+      {
+        type: "thread.metadata.update",
+        additionalWorkspaces: [primary, other],
+        primaryWorkspace: primary,
+      },
+    ]);
+  }).pipe(
+    Effect.provide(
+      layerThreadToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getThreadShell: (id) =>
+              Effect.succeed(
+                McpToolAccessTestkit.liveThreadShell(id, { runtimeMode: "full-access" }),
+              ),
+            getProjectThreadRecords: ({ threadId: id }) =>
+              Effect.succeed({
+                thread: {
+                  ...McpToolAccessTestkit.liveThreadShell(id, { runtimeMode: "full-access" }),
+                  deletedAt: null,
+                },
+              } as never),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return { sequence: 7, storedEvents: [] };
+              }),
+          }),
+        ),
+      ),
+    ),
+  );
+});
 
 it.effect("hides act-as-caller tools from a client caller", () =>
   Effect.gen(function* () {

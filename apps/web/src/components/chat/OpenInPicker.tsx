@@ -4,6 +4,7 @@ import {
   buildRemoteOpenUrl,
   EditorId,
   type EnvironmentId,
+  type RemoteOpenTarget,
   type ResolvedKeybindingsConfig,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages, Var } from "gt-react";
@@ -224,6 +225,7 @@ export const OpenInPicker = memo(function OpenInPicker({
   enableShortcut = true,
   displayMode = "toolbar",
   revealFileManager = false,
+  remoteTarget,
 }: {
   environmentId: EnvironmentId;
   keybindings: ResolvedKeybindingsConfig;
@@ -235,6 +237,7 @@ export const OpenInPicker = memo(function OpenInPicker({
   enableShortcut?: boolean;
   displayMode?: "toolbar" | "panel";
   revealFileManager?: boolean;
+  remoteTarget?: RemoteOpenTarget | undefined;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -242,7 +245,11 @@ export const OpenInPicker = memo(function OpenInPicker({
   const ActionGroup = isPanel ? "div" : Group;
   const panelAnchorRef = useRef<HTMLDivElement | null>(null);
   const openInEditorMutation = useAtomCommand(shellEnvironment.openInEditor, "open in editor");
-  const remote = useRemoteOpenState(environmentId);
+  const discoveredRemote = useRemoteOpenState(environmentId);
+  const remote =
+    remoteTarget === undefined
+      ? discoveredRemote
+      : { mode: "remote-links" as const, host: remoteTarget };
   const canOperateHost = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const isHostEditorDenied = remote.mode === "local-exec" && !canOperateHost;
   const canOpenEditor = remote.mode !== "remote-unavailable" && !isHostEditorDenied;

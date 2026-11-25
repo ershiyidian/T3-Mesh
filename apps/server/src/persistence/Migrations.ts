@@ -112,6 +112,8 @@ import Migration0101 from "./Migrations/101_DelegatedTaskReadIndexes.ts";
 import Migration0102 from "./Migrations/102_ThreadItemCounts.ts";
 import Migration0103 from "./Migrations/103_WorkspaceTransfers.ts";
 import Migration0104 from "./Migrations/104_MeshCheckpointBackups.ts";
+import Migration0105 from "./Migrations/105_ProjectWorkspaceSelection.ts";
+import Migration0106 from "./Migrations/106_WorkspaceRelocations.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -219,6 +221,8 @@ const migrationEntries = [
   [102, "ThreadItemCounts", Migration0102],
   [103, "WorkspaceTransfers", Migration0103],
   [104, "MeshCheckpointBackups", Migration0104],
+  [105, "ProjectWorkspaceSelection", Migration0105],
+  [106, "WorkspaceRelocations", Migration0106],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

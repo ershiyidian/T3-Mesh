@@ -39,7 +39,7 @@ import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 import * as RpcMiddleware from "effect/rpc/RpcMiddleware";
-import { EnvironmentId, NonNegativeInt, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, NonNegativeInt, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -80,7 +80,7 @@ import {
   AcpRegistrySetProviderInput,
   AcpRegistrySetProviderResult,
 } from "./acpRegistry.ts";
-import { ExternalLauncherError, LaunchEditorInput } from "./editor.ts";
+import { ExternalLauncherError, LaunchEditorInput, RemoteOpenTarget } from "./editor.ts";
 import {
   AuthAccessStreamError,
   AuthAccessStreamEvent,
@@ -553,6 +553,7 @@ export const WS_METHODS = {
   serverReclaimDatabaseSpace: "server.reclaimDatabaseSpace",
   peerLinksList: "peerLinks.list",
   peerProjectsBrowse: "peerProjects.browse",
+  peerProjectsRead: "peerProjects.read",
   peerProjectsCreate: "peerProjects.create",
   peerProjectsRegister: "peerProjects.register",
   peerLinksLink: "peerLinks.link",
@@ -927,6 +928,11 @@ const WsPeerLinksListRpc = Rpc.make(WS_METHODS.peerLinksList, {
 const WsPeerProjectsBrowseRpc = Rpc.make(WS_METHODS.peerProjectsBrowse, {
   payload: Schema.Struct({ environmentId: EnvironmentId, ...FilesystemBrowseInput.fields }),
   success: FilesystemBrowseResult,
+  error: Schema.Union([OrchestratorMcpFailure, EnvironmentAuthorizationError]),
+});
+const WsPeerProjectsReadRpc = Rpc.make(WS_METHODS.peerProjectsRead, {
+  payload: Schema.Struct({ environmentId: EnvironmentId, projectId: ProjectId }),
+  success: Schema.Struct({ project: Project, remoteOpenTargets: Schema.Array(RemoteOpenTarget) }),
   error: Schema.Union([OrchestratorMcpFailure, EnvironmentAuthorizationError]),
 });
 const WsPeerProjectsCreateRpc = Rpc.make(WS_METHODS.peerProjectsCreate, {
@@ -2364,6 +2370,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerUpdateSettingsRpc,
   WsPeerLinksListRpc,
   WsPeerProjectsBrowseRpc,
+  WsPeerProjectsReadRpc,
   WsPeerProjectsCreateRpc,
   WsPeerProjectsRegisterRpc,
   WsPeerLinksLinkRpc,

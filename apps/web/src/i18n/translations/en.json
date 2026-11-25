@@ -1,4 +1,6 @@
 {
+  "3c7878007372b763": "Primary",
+  "d3b691be1e4e6d5e": "Set as primary",
   "7346c27f3af4b92a": "Current connection",
   "9a967479b82932a5": "GPU {usage}",
   "c93744a2ece42bfc": "Node status",
@@ -3100,10 +3102,7 @@
     {
       "t": "span",
       "i": 2,
-      "c": [
-        " ",
-        "on the computer that opened this page"
-      ]
+      "c": [" ", "on the computer that opened this page"]
     }
   ],
   "b2d53b4d1d48fbef": [
@@ -3115,10 +3114,7 @@
     {
       "t": "span",
       "i": 2,
-      "c": [
-        " ",
-        "· whoever runs it gets this access"
-      ]
+      "c": [" ", "· whoever runs it gets this access"]
     }
   ],
   "c54cc9c75db9dc58": "Only approve a sign-in you just started.",

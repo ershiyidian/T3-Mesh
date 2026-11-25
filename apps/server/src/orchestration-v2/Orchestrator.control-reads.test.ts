@@ -1,8 +1,12 @@
 import * as NodeSqlite from "node:sqlite";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  CheckpointScopeId,
+  EnvironmentId,
   MessageId,
   EventId,
   NodeId,
@@ -25,9 +29,11 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -39,12 +45,18 @@ import {
   orchestrationCommandsTotal,
 } from "../observability/Metrics.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerConfig from "../config.ts";
+import * as TerminalManager from "../terminal/Manager.ts";
+import * as WorkspaceRelocationFiles from "../workspace/WorkspaceRelocationFiles.ts";
+import * as WorkspaceRelocationJournal from "../workspace/WorkspaceRelocationJournal.ts";
+import * as AutoWorkspaceRelocation from "../workspace/AutoWorkspaceRelocation.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -75,6 +87,901 @@ const layerTest = Layer.mergeAll(
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
     { databaseLayer: layerDatabase, runEffectWorker: false },
   ),
+);
+const layerAutoConfig = Layer.effect(
+  ServerConfig.ServerConfig,
+  ProviderReplayHarness.makeReplayServerConfig("auto-workspace").pipe(Effect.orDie),
+).pipe(Layer.provide(NodeServices.layer));
+const layerAutoTest = Layer.mergeAll(
+  layerDatabase,
+  layerAutoConfig,
+  EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
+  ProjectStore.layer.pipe(Layer.provide(layerDatabase)),
+  ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
+  ProviderReplayHarness.layerWithRegistry(
+    { name: "auto-workspace" },
+    ProviderAdapterRegistry.layerFromAdapters([adapter]),
+    { databaseLayer: layerDatabase, runEffectWorker: false, serverConfigLayer: layerAutoConfig },
+  ),
+);
+const layerRelocationTest = AutoWorkspaceRelocation.layer.pipe(
+  Layer.provideMerge(
+    WorkspaceRelocationJournal.layer.pipe(
+      Layer.provideMerge(
+        Layer.mergeAll(
+          layerAutoTest,
+          WorkspaceRelocationFiles.layer,
+          Layer.mock(TerminalManager.TerminalManager)({
+            subscribeMetadata: (listener) =>
+              listener({ type: "snapshot", terminals: [] }).pipe(Effect.as(() => {})),
+          }),
+        ).pipe(Layer.provideMerge(NodeServices.layer), Layer.provideMerge(NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
+it.effect("automatically moves the idle project and keeps its files", () =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const projects = yield* ProjectStore.ProjectStoreV2;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const relocation = yield* AutoWorkspaceRelocation.AutoWorkspaceRelocation;
+    const journal = yield* WorkspaceRelocationJournal.WorkspaceRelocationJournal;
+    const sink = yield* EventSink.EventSinkV2;
+    const source = path.join(config.baseDir, "auto-projects", "project");
+    const projectId = ProjectId.make("project:auto-move");
+    const threadId = ThreadId.make("thread:auto-move");
+    const at = "2026-03-24T00:00:00.000Z";
+    yield* fs.makeDirectory(source, { recursive: true });
+    yield* fs.writeFileString(path.join(source, "keep.txt"), "important");
+    yield* projects.apply({
+      sequence: 1,
+      eventId: EventId.make("auto-move-project"),
+      aggregateKind: "project",
+      aggregateId: projectId,
+      occurredAt: at,
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.created",
+      payload: {
+        projectId,
+        title: "Project",
+        workspaceRoot: source,
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: at,
+        updatedAt: at,
+      },
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("auto-move-create"),
+      threadId,
+      projectId,
+      title: "Thread",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const now = DateTime.makeUnsafe(at);
+    const runId = RunId.make("run:auto-move");
+    const running = {
+      id: runId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId: instanceId,
+      modelSelection,
+      providerThreadId: null,
+      userMessageId: MessageId.make("message:auto-move"),
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: "running" as const,
+      requestedAt: now,
+      startedAt: now,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("auto-move-run"),
+          type: "run.created",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: running,
+        },
+      ],
+    });
+    const afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
+    yield* relocation.start;
+    const movedEvent = yield* orchestrator.streamStoredEventsFrom({ threadId, afterSequence }).pipe(
+      Stream.filter(
+        ({ event }) =>
+          event.type === "thread.metadata-updated" && event.payload.worktreePath !== null,
+      ),
+      Stream.runHead,
+      Effect.forkScoped,
+    );
+    const remote = { environmentId: EnvironmentId.make("g20"), projectId: ProjectId.make("repo") };
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("auto-move-select"),
+      threadId,
+      additionalWorkspaces: [remote],
+    });
+    assert.isFalse(yield* relocation.tryRelocate(threadId));
+    assert.isTrue(yield* fs.exists(source));
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("auto-move-completed"),
+          type: "run.updated",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: { ...running, status: "completed", completedAt: now },
+        },
+      ],
+    });
+    assert.isTrue(Option.isSome(yield* Fiber.join(movedEvent)));
+    yield* journal.finish(threadId);
+    const moved = (yield* projections.getThreadProjection(threadId)).thread;
+    assert.isNotNull(moved.worktreePath);
+    assert.isFalse(yield* fs.exists(source));
+    assert.equal(yield* fs.readFileString(path.join(moved.worktreePath!, "keep.txt")), "important");
+    assert.equal(
+      Option.getOrNull(yield* projects.get(projectId))?.workspaceRoot,
+      moved.worktreePath,
+    );
+    assert.deepEqual(yield* journal.pending, []);
+    assert.isFalse(yield* relocation.tryRelocate(threadId));
+  }).pipe(Effect.scoped, Effect.provide(layerRelocationTest)),
+);
+
+it.effect("does not change a scratch thread while another thread shares its directory", () =>
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const path = yield* Path.Path;
+    const fs = yield* FileSystem.FileSystem;
+    const projects = yield* ProjectStore.ProjectStoreV2;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const relocation = yield* AutoWorkspaceRelocation.AutoWorkspaceRelocation;
+    const journal = yield* WorkspaceRelocationJournal.WorkspaceRelocationJournal;
+    const root = path.join(config.baseDir, "scratch");
+    const source = path.join(root, "shared");
+    const projectId = ProjectId.make("project:auto-shared");
+    const threadId = ThreadId.make("thread:auto-shared");
+    const otherId = ThreadId.make("thread:auto-shared-other");
+    const at = "2026-03-24T00:00:00.000Z";
+    yield* fs.makeDirectory(source, { recursive: true });
+    yield* fs.writeFileString(path.join(source, "keep.txt"), "important");
+    yield* projects.apply({
+      sequence: 1,
+      eventId: EventId.make("auto-shared-project"),
+      aggregateKind: "project",
+      aggregateId: projectId,
+      occurredAt: at,
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.created",
+      payload: {
+        projectId,
+        title: "Scratch",
+        workspaceRoot: root,
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: at,
+        updatedAt: at,
+      },
+    });
+    for (const id of [threadId, otherId]) {
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`auto-shared-create:${id}`),
+        threadId: id,
+        projectId,
+        title: "Thread",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: source,
+        createdBy: "user",
+        creationSource: "web",
+      });
+    }
+    const remote = { environmentId: EnvironmentId.make("g20"), projectId: ProjectId.make("repo") };
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("auto-shared-select"),
+      threadId,
+      additionalWorkspaces: [remote],
+    });
+    yield* Effect.exit(relocation.tryRelocate(threadId));
+    assert.equal((yield* projections.getThreadProjection(threadId)).thread.worktreePath, source);
+    assert.equal(yield* fs.readFileString(path.join(source, "keep.txt")), "important");
+    assert.deepEqual(yield* journal.pending, []);
+  }).pipe(Effect.provide(layerRelocationTest)),
+);
+
+it.effect("relocates an idle automatic workspace and its checkpoint scopes together", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const projects = yield* ProjectStore.ProjectStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const sql = yield* SqlClient.SqlClient;
+    const config = yield* ServerConfig.ServerConfig;
+    const path = yield* Path.Path;
+    const oldRoot = path.join(config.baseDir, "scratch", "project");
+    const newRoot = path.join(config.baseDir, "auto-projects", ".runtime-project", "workspace");
+    const sourceIdentity = { sourceDevice: "10", sourceInode: "20" };
+    const threadId = ThreadId.make("thread:workspace-relocation");
+    const projectId = ProjectId.make("project:workspace-relocation");
+    const now = DateTime.makeUnsafe("2026-03-24T00:00:00.000Z");
+    yield* projects.apply({
+      sequence: 1,
+      eventId: EventId.make("project:workspace-relocation"),
+      aggregateKind: "project",
+      aggregateId: projectId,
+      occurredAt: "2026-03-24T00:00:00.000Z",
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.created",
+      payload: {
+        projectId,
+        title: "Temporary",
+        workspaceRoot: oldRoot,
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: "2026-03-24T00:00:00.000Z",
+        updatedAt: "2026-03-24T00:00:00.000Z",
+      },
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("relocate:create"),
+      threadId,
+      projectId,
+      title: "Temporary",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const remote = {
+      environmentId: EnvironmentId.make("remote"),
+      projectId: ProjectId.make("repo"),
+    };
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("relocate:primary"),
+      threadId,
+      additionalWorkspaces: [remote],
+      primaryWorkspace: remote,
+    });
+    for (const [name, cwd] of [
+      ["nested", path.join(oldRoot, "nested")],
+      ["other", path.join(config.baseDir, "elsewhere")],
+    ] as const) {
+      yield* projections.apply({
+        id: EventId.make(`relocate:scope:${name}`),
+        type: "checkpoint-scope.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: CheckpointScopeId.make(`scope:${name}`),
+          threadId,
+          runId: null,
+          nodeId: NodeId.make(`node:${name}`),
+          parentScopeId: null,
+          providerThreadId: null,
+          kind: "manual",
+          ordinalWithinParent: 0,
+          advancesAppRunCount: false,
+          cwd,
+          createdAt: now,
+        },
+      });
+    }
+    const runId = RunId.make("run:workspace-relocation");
+    const running = {
+      id: runId,
+      threadId,
+      ordinal: 1,
+      providerInstanceId: instanceId,
+      modelSelection,
+      providerThreadId: null,
+      userMessageId: MessageId.make("message:workspace-relocation"),
+      rootNodeId: null,
+      activeAttemptId: null,
+      status: "running" as const,
+      requestedAt: now,
+      startedAt: now,
+      completedAt: null,
+      checkpointId: null,
+      contextHandoffId: null,
+    };
+    yield* projections.apply({
+      id: EventId.make("relocate:running"),
+      type: "run.created",
+      threadId,
+      runId,
+      occurredAt: now,
+      payload: running,
+    });
+    const blocked = yield* Effect.exit(
+      orchestrator.dispatch({
+        type: "thread.workspace.relocate",
+        commandId: CommandId.make("relocate:busy"),
+        threadId,
+        expectedCwd: oldRoot,
+        cwd: newRoot,
+        ...sourceIdentity,
+      }),
+    );
+    assert.isTrue(Exit.isFailure(blocked));
+    assert.isNull((yield* projections.getThreadProjection(threadId)).thread.worktreePath);
+    yield* projections.apply({
+      id: EventId.make("relocate:completed"),
+      type: "run.updated",
+      threadId,
+      runId,
+      occurredAt: now,
+      payload: { ...running, status: "completed", completedAt: now },
+    });
+    yield* outbox.enqueue([
+      {
+        id: "relocate:checkpoint",
+        commandId: CommandId.make("relocate:checkpoint"),
+        threadId,
+        request: {
+          type: "checkpoint.capture",
+          runId,
+          scopeId: CheckpointScopeId.make("scope:nested"),
+        },
+      },
+    ]);
+    const checkpointPending = yield* Effect.exit(
+      orchestrator.dispatch({
+        type: "thread.workspace.relocate",
+        commandId: CommandId.make("relocate:checkpoint-pending"),
+        threadId,
+        expectedCwd: oldRoot,
+        cwd: newRoot,
+        ...sourceIdentity,
+      }),
+    );
+    assert.isTrue(Exit.isFailure(checkpointPending));
+    yield* outbox.cancelUnsettled({
+      threadId,
+      effectTypes: ["checkpoint.capture"],
+      reason: "test",
+    });
+    const otherThread = ThreadId.make("thread:workspace-relocation-shared");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("relocate:create-shared"),
+      threadId: otherThread,
+      projectId,
+      title: "Shared",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const shared = yield* Effect.exit(
+      orchestrator.dispatch({
+        type: "thread.workspace.relocate",
+        commandId: CommandId.make("relocate:shared"),
+        threadId,
+        expectedCwd: oldRoot,
+        cwd: newRoot,
+        ...sourceIdentity,
+      }),
+    );
+    assert.isTrue(Exit.isFailure(shared));
+    assert.equal(Option.getOrNull(yield* projects.get(projectId))?.workspaceRoot, oldRoot);
+    assert.lengthOf(
+      yield* sql`SELECT thread_id FROM workspace_relocations WHERE thread_id = ${threadId}`,
+      0,
+    );
+    yield* orchestrator.dispatch({
+      type: "thread.delete",
+      commandId: CommandId.make("relocate:delete-shared"),
+      threadId: otherThread,
+    });
+    yield* outbox.cancelUnsettled({
+      threadId: otherThread,
+      effectTypes: ["scheduled-tasks.cleanup", "terminal.cleanup", "preview.cleanup"],
+      reason: "test",
+    });
+    const destinationProject = ProjectId.make("project:relocation-destination");
+    const projectEvent = {
+      aggregateKind: "project" as const,
+      aggregateId: destinationProject,
+      occurredAt: "2026-03-24T00:00:00.000Z",
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+    };
+    yield* projects.apply({
+      ...projectEvent,
+      sequence: 2,
+      eventId: EventId.make("relocate:destination-created"),
+      type: "project.created",
+      payload: {
+        projectId: destinationProject,
+        title: "Destination",
+        workspaceRoot: newRoot,
+        defaultModelSelection: null,
+        scripts: [],
+        createdAt: projectEvent.occurredAt,
+        updatedAt: projectEvent.occurredAt,
+      },
+    });
+    const owned = yield* Effect.exit(
+      orchestrator.dispatch({
+        type: "thread.workspace.relocate",
+        commandId: CommandId.make("relocate:owned"),
+        threadId,
+        expectedCwd: oldRoot,
+        cwd: newRoot,
+        ...sourceIdentity,
+      }),
+    );
+    assert.isTrue(Exit.isFailure(owned));
+    yield* projects.apply({
+      ...projectEvent,
+      sequence: 3,
+      eventId: EventId.make("relocate:destination-deleted"),
+      type: "project.deleted",
+      payload: { projectId: destinationProject, deletedAt: projectEvent.occurredAt },
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.workspace.relocate",
+      commandId: CommandId.make("relocate:move"),
+      threadId,
+      expectedCwd: oldRoot,
+      cwd: newRoot,
+      ...sourceIdentity,
+    });
+    const result = yield* projections.getThreadProjection(threadId);
+    assert.equal(result.thread.worktreePath, newRoot);
+    assert.equal(Option.getOrNull(yield* projects.get(projectId))?.workspaceRoot, newRoot);
+    assert.deepEqual(Option.getOrNull(yield* projects.get(projectId))?.workspaceSelection, {
+      workspaces: [remote],
+      primary: remote,
+    });
+    const journal = yield* sql<{
+      readonly source: string;
+      readonly destination: string;
+      readonly project_id: string;
+      readonly source_device: string;
+      readonly source_inode: string;
+    }>`
+      SELECT source, destination, project_id, source_device, source_inode
+      FROM workspace_relocations WHERE thread_id = ${threadId}
+    `;
+    assert.deepEqual(journal, [
+      {
+        source: oldRoot,
+        destination: newRoot,
+        project_id: projectId,
+        source_device: "10",
+        source_inode: "20",
+      },
+    ]);
+    const deleteDuringMove = yield* Effect.exit(
+      orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make("relocate:delete-during-move"),
+        threadId,
+      }),
+    );
+    assert.isTrue(Exit.isFailure(deleteDuringMove));
+    assert.isNull((yield* projections.getThreadProjection(threadId)).thread.deletedAt);
+    const messageDuringMove = yield* Effect.exit(
+      orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("relocate:message-during-move"),
+        threadId,
+        messageId: MessageId.make("relocate:message"),
+        text: "Continue",
+        attachments: [],
+        dispatchMode: { type: "defer_start" },
+        createdBy: "user",
+        creationSource: "web",
+      }),
+    );
+    assert.isTrue(Exit.isFailure(messageDuringMove));
+    const projectChange = yield* sink.commitProjectCommand({
+      commandId: CommandId.make("relocate:project-change"),
+      projectId,
+      commandType: "project.meta.update",
+      acceptedAt: now,
+      event: {
+        eventId: EventId.make("relocate:project-change"),
+        aggregateKind: "project",
+        aggregateId: projectId,
+        occurredAt: DateTime.formatIso(now),
+        commandId: CommandId.make("relocate:project-change"),
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "project.meta-updated",
+        payload: {
+          projectId,
+          workspaceRoot: path.join(config.baseDir, "elsewhere"),
+          updatedAt: DateTime.formatIso(now),
+        },
+      },
+    });
+    assert.equal(projectChange.receipt.status, "rejected");
+    assert.equal(Option.getOrNull(yield* projects.get(projectId))?.workspaceRoot, newRoot);
+    yield* orchestrator.dispatch({
+      type: "thread.workspace.relocate",
+      commandId: CommandId.make("relocate:move"),
+      threadId,
+      expectedCwd: oldRoot,
+      cwd: newRoot,
+      ...sourceIdentity,
+    });
+    assert.lengthOf(
+      yield* sql`SELECT thread_id FROM workspace_relocations WHERE thread_id = ${threadId}`,
+      1,
+    );
+    assert.equal(
+      result.checkpointScopes.find((scope) => scope.id === "scope:nested")?.cwd,
+      path.join(newRoot, "nested"),
+    );
+    assert.equal(
+      result.checkpointScopes.find((scope) => scope.id === "scope:other")?.cwd,
+      path.join(config.baseDir, "elsewhere"),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(layerAutoTest, NodeServices.layer))),
+);
+
+it.effect("promotes a sole selected workspace only for a temporary project", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const projects = yield* ProjectStore.ProjectStoreV2;
+    const config = yield* ServerConfig.ServerConfig;
+    const remote = {
+      environmentId: EnvironmentId.make("remote"),
+      projectId: ProjectId.make("remote-project"),
+    };
+    const other = {
+      environmentId: EnvironmentId.make("other"),
+      projectId: ProjectId.make("other-project"),
+    };
+    const now = "2026-03-24T00:00:00.000Z";
+    for (const kind of ["scratch", "auto-projects", "projects"] as const) {
+      const projectId = ProjectId.make(`project:${kind}`);
+      const threadId = ThreadId.make(`thread:${kind}`);
+      yield* projects.apply({
+        sequence: 1,
+        eventId: EventId.make(`project-event:${kind}`),
+        aggregateKind: "project",
+        aggregateId: projectId,
+        occurredAt: now,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "project.created",
+        payload: {
+          projectId,
+          title: kind,
+          workspaceRoot: `${config.baseDir}/${kind}/project`,
+          defaultModelSelection: null,
+          scripts: [],
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${kind}`),
+        threadId,
+        projectId,
+        title: kind,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const selectedAtCreation = ThreadId.make(`thread:${kind}:selected-at-creation`);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create-selected:${kind}`),
+        threadId: selectedAtCreation,
+        projectId,
+        title: kind,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        additionalWorkspaces: [remote],
+        createdBy: "user",
+        creationSource: "web",
+      });
+      assert.deepEqual(
+        (yield* projections.getThreadProjection(selectedAtCreation)).thread.primaryWorkspace,
+        kind === "projects" ? undefined : remote,
+      );
+      assert.deepEqual(
+        (yield* projections.getThreadShell(selectedAtCreation))?.primaryWorkspace,
+        kind === "projects" ? undefined : remote,
+      );
+      if (kind !== "projects") {
+        const { primaryWorkspace: _primary, ...legacyThread } =
+          (yield* projections.getThreadProjection(selectedAtCreation)).thread;
+        yield* projections.apply({
+          id: EventId.make(`legacy-primary:${kind}`),
+          type: "thread.metadata-updated",
+          threadId: selectedAtCreation,
+          occurredAt: DateTime.makeUnsafe(now),
+          payload: legacyThread,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`legacy-add-workspace:${kind}`),
+          threadId: selectedAtCreation,
+          additionalWorkspaces: [remote, other],
+        });
+        assert.deepEqual(
+          (yield* projections.getThreadProjection(selectedAtCreation)).thread.primaryWorkspace,
+          remote,
+        );
+      }
+      const multipleAtCreation = ThreadId.make(`thread:${kind}:multiple-at-creation`);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create-multiple:${kind}`),
+        threadId: multipleAtCreation,
+        projectId,
+        title: kind,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        additionalWorkspaces: [remote, other],
+        createdBy: "user",
+        creationSource: "web",
+      });
+      assert.isUndefined(
+        (yield* projections.getThreadProjection(multipleAtCreation)).thread.primaryWorkspace,
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make(`multiple:${kind}`),
+        threadId,
+        additionalWorkspaces: [remote, other],
+      });
+      assert.isUndefined(
+        (yield* projections.getThreadProjection(threadId)).thread.primaryWorkspace,
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make(`single:${kind}`),
+        threadId,
+        additionalWorkspaces: [remote],
+      });
+      const projection = yield* projections.getThreadProjection(threadId);
+      assert.equal(projection.thread.projectId, projectId);
+      assert.deepEqual(
+        projection.thread.primaryWorkspace,
+        kind === "projects" ? undefined : remote,
+      );
+      assert.deepEqual(
+        (yield* projections.getThreadShell(threadId))?.primaryWorkspace,
+        kind === "projects" ? undefined : remote,
+      );
+      assert.deepEqual(
+        Option.getOrNull(yield* projects.get(projectId))?.workspaceSelection,
+        kind === "auto-projects" ? { workspaces: [remote], primary: remote } : null,
+      );
+      const nextThreadId = ThreadId.make(`thread:${kind}:next`);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create-next:${kind}`),
+        threadId: nextThreadId,
+        projectId,
+        title: "Next",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const nextThread = (yield* projections.getThreadProjection(nextThreadId)).thread;
+      assert.deepEqual(
+        nextThread.additionalWorkspaces,
+        kind === "auto-projects" ? [remote] : undefined,
+      );
+      assert.deepEqual(nextThread.primaryWorkspace, kind === "auto-projects" ? remote : undefined);
+      if (kind === "auto-projects") {
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`project-multiple:${kind}`),
+          threadId,
+          additionalWorkspaces: [remote, other],
+          primaryWorkspace: other,
+        });
+        assert.deepEqual(Option.getOrNull(yield* projects.get(projectId))?.workspaceSelection, {
+          workspaces: [remote, other],
+          primary: other,
+        });
+        for (const [suffix, explicit] of [
+          ["inherited", false],
+          ["explicit", true],
+        ] as const) {
+          const id = ThreadId.make(`thread:${kind}:${suffix}`);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create-${suffix}:${kind}`),
+            threadId: id,
+            projectId,
+            title: suffix,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            ...(explicit ? { additionalWorkspaces: [] } : {}),
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const created = (yield* projections.getThreadProjection(id)).thread;
+          assert.deepEqual(created.additionalWorkspaces, explicit ? [] : [remote, other]);
+          assert.deepEqual(created.primaryWorkspace, explicit ? undefined : other);
+        }
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`project-no-primary:${kind}`),
+          threadId,
+          additionalWorkspaces: [remote, other],
+          primaryWorkspace: null,
+        });
+        const noPrimaryId = ThreadId.make(`thread:${kind}:no-primary`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create-no-primary:${kind}`),
+          threadId: noPrimaryId,
+          projectId,
+          title: "No primary",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const noPrimary = (yield* projections.getThreadProjection(noPrimaryId)).thread;
+        assert.deepEqual(noPrimary.additionalWorkspaces, [remote, other]);
+        assert.isNull(noPrimary.primaryWorkspace);
+      }
+      if (kind !== "projects") {
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`remove:${kind}`),
+          threadId,
+          additionalWorkspaces: [],
+        });
+        assert.isNull((yield* projections.getThreadProjection(threadId)).thread.primaryWorkspace);
+        if (kind === "auto-projects") {
+          assert.deepEqual(Option.getOrNull(yield* projects.get(projectId))?.workspaceSelection, {
+            workspaces: [],
+            primary: null,
+          });
+        }
+      }
+    }
+  }).pipe(Effect.provide(layerAutoTest)),
+);
+
+it.effect("persists a thread's primary workspace independently of its execution project", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:primary-workspace");
+    const projectId = ProjectId.make("project:execution");
+    const primaryWorkspace = {
+      environmentId: EnvironmentId.make("remote"),
+      projectId: ProjectId.make("project:remote"),
+    };
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-primary-workspace"),
+      threadId,
+      projectId,
+      title: "Workspace",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("set-primary-workspace"),
+      threadId,
+      additionalWorkspaces: [primaryWorkspace],
+      primaryWorkspace,
+    });
+    const projection = yield* projections.getThreadProjection(threadId);
+    const shell = yield* projections.getThreadShell(threadId);
+    assert.equal(projection.thread.projectId, projectId);
+    assert.deepEqual(projection.thread.primaryWorkspace, primaryWorkspace);
+    assert.deepEqual(shell?.primaryWorkspace, primaryWorkspace);
+    const invalid = yield* Effect.exit(
+      orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("invalid-primary-workspace"),
+        threadId,
+        primaryWorkspace: {
+          environmentId: EnvironmentId.make("other"),
+          projectId: ProjectId.make("other"),
+        },
+      }),
+    );
+    assert.isTrue(Exit.isFailure(invalid));
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("clear-primary-workspace"),
+      threadId,
+      primaryWorkspace: null,
+    });
+    assert.isNull((yield* projections.getThreadProjection(threadId)).thread.primaryWorkspace);
+    const stalePromotion = yield* Effect.exit(
+      orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("stale-primary-promotion"),
+        threadId,
+        primaryWorkspace,
+        expectedPrimaryUnset: true,
+      }),
+    );
+    assert.isTrue(Exit.isFailure(stalePromotion));
+    assert.isNull((yield* projections.getThreadProjection(threadId)).thread.primaryWorkspace);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect.each(

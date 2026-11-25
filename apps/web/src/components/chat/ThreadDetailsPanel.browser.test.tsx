@@ -4,6 +4,7 @@ import {
   ThreadId,
   type ScopedThreadRef,
   type ThreadPullRequestLink,
+  type ScopedProjectRef,
 } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
@@ -16,20 +17,25 @@ const state = vi.hoisted(() => ({
   folder: "",
   pullRequests: [] as unknown[],
   configLoaded: true,
+  primary: null as { title: string; workspaceRoot: string } | null,
 }));
 
 vi.mock(import("~/state/entities"), async (importOriginal) => ({
   ...(await importOriginal()),
-  useProject: ((ref: unknown) =>
+  useProject: ((ref: { projectId?: string } | null) =>
     ref === null
       ? null
-      : {
-          id: "project",
-          environmentId: "environment",
-          title: state.workspaceRoot === SCRATCH_ROOT ? "No project" : "plain",
-          workspaceRoot: state.workspaceRoot,
-          scripts: [],
-        }) as never,
+      : ref.projectId === "remote-project"
+        ? state.primary === null
+          ? null
+          : { id: "remote-project", environmentId: "remote", ...state.primary, scripts: [] }
+        : {
+            id: "project",
+            environmentId: "environment",
+            title: state.workspaceRoot === SCRATCH_ROOT ? "No project" : "plain",
+            workspaceRoot: state.workspaceRoot,
+            scripts: [],
+          }) as never,
   useProjects: (() => []) as never,
   useQuietThreadShell: ((ref: unknown) =>
     ref === null
@@ -56,6 +62,11 @@ vi.mock(import("~/state/entities"), async (importOriginal) => ({
           ]
         : [],
     )) as never,
+}));
+vi.mock("./OpenInPicker", () => ({
+  OpenInPicker: ({ openInCwd }: { openInCwd: string }) => (
+    <span data-testid="open-in-picker">{openInCwd}</span>
+  ),
 }));
 // Neither folder is a repository, which is what the server reports for both.
 vi.mock(import("~/state/vcs"), async (importOriginal) => {
@@ -112,6 +123,7 @@ function setup(input: {
   configLoaded?: boolean;
 }) {
   state.configLoaded = input.configLoaded ?? true;
+  state.primary = null;
   state.workspaceRoot = input.workspaceRoot;
   state.folder = input.folder;
   state.pullRequests = input.pullRequests ?? [];
@@ -125,7 +137,15 @@ function setup(input: {
   };
 }
 
-function Panel({ fixture }: { fixture: ReturnType<typeof setup> }) {
+function Panel({
+  fixture,
+  primaryWorkspace,
+  showOpenInPicker = false,
+}: {
+  fixture: ReturnType<typeof setup>;
+  primaryWorkspace?: ScopedProjectRef;
+  showOpenInPicker?: boolean;
+}) {
   const noop = () => {};
   const scriptResult = async () => ({ ok: true }) as never;
   return (
@@ -150,13 +170,14 @@ function Panel({ fixture }: { fixture: ReturnType<typeof setup> }) {
         projectId={ProjectId.make("project")}
         composerDraftTarget={threadRef}
         worktreePath={state.folder}
+        {...(primaryWorkspace === undefined ? {} : { primaryWorkspace })}
         isServerThread
         activeProjectName={state.workspaceRoot === SCRATCH_ROOT ? "No project" : "plain"}
         activeProjectScripts={undefined}
         preferredScriptId={null}
         keybindings={[]}
         availableEditors={[]}
-        showOpenInPicker={false}
+        showOpenInPicker={showOpenInPicker}
         openInShortcutEnabled={false}
         gitCwd={state.folder}
         workspaceMutationId={null}
@@ -177,6 +198,46 @@ function Panel({ fixture }: { fixture: ReturnType<typeof setup> }) {
     </ChatCanvasContext>
   );
 }
+
+it("shows the selected primary workspace instead of the temporary execution folder", async () => {
+  using fixture = setup({
+    workspaceRoot: "/auto-projects/example",
+    folder: "/auto-projects/example",
+  });
+  state.primary = { title: "Remote project", workspaceRoot: "/work/remote-project" };
+  await using _screen = await render(
+    <Panel
+      fixture={fixture}
+      primaryWorkspace={{
+        environmentId: EnvironmentId.make("remote"),
+        projectId: ProjectId.make("remote-project"),
+      }}
+    />,
+  );
+  await expect.element(page.getByText("/work/remote-project")).toBeVisible();
+  await expect.element(page.getByText("/auto-projects/example")).not.toBeInTheDocument();
+  await expect
+    .element(page.getByRole("button", { name: "Initialize Git" }))
+    .not.toBeInTheDocument();
+});
+
+it("does not offer the temporary folder while the primary workspace is unavailable", async () => {
+  using fixture = setup({
+    workspaceRoot: "/auto-projects/example",
+    folder: "/auto-projects/example",
+  });
+  await using _screen = await render(
+    <Panel
+      fixture={fixture}
+      primaryWorkspace={{
+        environmentId: EnvironmentId.make("remote"),
+        projectId: ProjectId.make("remote-project"),
+      }}
+      showOpenInPicker
+    />,
+  );
+  await expect.element(page.getByTestId("open-in-picker")).not.toBeInTheDocument();
+});
 
 it("offers no git controls in a No project thread, but shows its linked pull request", async () => {
   using fixture = setup({
