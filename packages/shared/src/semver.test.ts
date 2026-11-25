@@ -14,6 +14,8 @@ describe("semver helpers", () => {
     expect(satisfiesSemverRange("22.16.0", range)).toBe(true);
     expect(satisfiesSemverRange("23.11.1", range)).toBe(true);
     expect(satisfiesSemverRange("24.10.0", range)).toBe(true);
+    expect(satisfiesSemverRange("24.10.0+mesh.11", range)).toBe(true);
+    expect(satisfiesSemverRange("24.10.0+", range)).toBe(false);
     expect(satisfiesSemverRange("22.15.9", range)).toBe(false);
     expect(satisfiesSemverRange("23.10.9", range)).toBe(false);
     expect(satisfiesSemverRange("24.9.9", range)).toBe(false);

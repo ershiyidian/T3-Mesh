@@ -239,6 +239,7 @@ function withFakeCodexEnv<A, E, R>(
             config,
             environment: input.environment ?? process.env,
             revision: "test",
+            supportsServiceTier: false,
           })
         : undefined,
     );

@@ -36,11 +36,15 @@ const readConversationText = Effect.fn("readConversationText")(function* (
           id: item.id,
           heading: item.type === "user_message" ? "User" : "Assistant",
           text: item.text,
+          images:
+            item.type === "user_message"
+              ? item.attachments.filter((attachment) => attachment.type === "image")
+              : [],
         },
       ];
     }
     if (item.type === "proposed_plan")
-      return [{ id: item.id, heading: "Assistant plan", text: item.markdown }];
+      return [{ id: item.id, heading: "Assistant plan", text: item.markdown, images: [] }];
     return [];
   });
 });
@@ -77,6 +81,7 @@ export const readProviderSwitchAttachment = Effect.fn("readProviderSwitchAttachm
     name: `conversation-${runs[0]!.ordinal}-${runs.at(-1)!.ordinal}.txt`,
     text,
     itemIds: items.map(({ id }) => id),
+    images: items.flatMap(({ images }) => images),
   };
 });
 

@@ -24,6 +24,7 @@ export interface CodexEffectiveRuntime {
   readonly config: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
   readonly revision: string;
+  readonly supportsServiceTier: boolean;
 }
 const decodeSettings = Schema.decodeSync(CodexSettings);
 const API_PROVIDER = "t3_mesh_api";
@@ -181,6 +182,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
       }),
       environment,
       revision,
+      supportsServiceTier: Boolean(apiKey),
     } satisfies CodexEffectiveRuntime;
   });
   return { auth, resolve, installation, homePath, homeLayout, usesApiKey: Boolean(apiKey) };

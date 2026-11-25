@@ -549,6 +549,131 @@ class ClaudeMcpRegistrationTimeoutError extends Schema.TaggedError<ClaudeMcpRegi
 ) {}
 
 describe("orchestration v2 provider switching", () => {
+  it.live("returns to Gemini with only intervening Codex conversation and images", () =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace("gemini-return");
+      const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const gemini = { instanceId: ProviderInstanceId.make("gemini-web"), model: "gemini" };
+      const registry = ProviderAdapterRegistry.layerFromAdapters(
+        (
+          [
+            [gemini, GROK_DRIVER, AcpProviderCapabilitiesV2],
+            [CODEX_MODEL_SELECTION, CODEX_DRIVER, CodexProviderCapabilitiesV2],
+          ] as const
+        ).map(([modelSelection, driver, capabilities]) =>
+          makeTestAdapter({
+            instanceId: modelSelection.instanceId,
+            driver,
+            capabilities,
+            modelSelection,
+            responseByRunOrdinal: {
+              1: "Gemini answer",
+              2: "Codex answer one",
+              3: "Codex answer two",
+              4: "Gemini return",
+            },
+            capturedTurns,
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const image: ChatAttachment = {
+          type: "image",
+          id: "intervening-image",
+          name: "past.png",
+          mimeType: "image/png",
+          sizeBytes: 20,
+        };
+        const currentImage: ChatAttachment = { ...image, id: "current-image", name: "current.png" };
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("gemini-return:create"),
+          threadId,
+          projectId,
+          createdBy: "user",
+          creationSource: "web",
+          title: "Gemini return",
+          modelSelection: gemini,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const dispatch = (
+          ordinal: number,
+          text: string,
+          modelSelection: ModelSelection,
+          attachments: ReadonlyArray<ChatAttachment> = [],
+        ) =>
+          orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`gemini-return:${ordinal}`),
+            threadId,
+            messageId: MessageId.make(`gemini-return:${ordinal}`),
+            createdBy: "user",
+            creationSource: "web",
+            text,
+            attachments,
+            modelSelection,
+            dispatchMode: { type: "start_immediately" },
+          });
+        for (const [ordinal, text, selection, attachments] of [
+          [1, "Gemini original", gemini, []],
+          [2, "Codex request one", CODEX_MODEL_SELECTION, [image]],
+          [3, "Codex request two", CODEX_MODEL_SELECTION, []],
+          [4, "Return request", gemini, [currentImage]],
+          [5, "Ordinary next request", gemini, []],
+        ] as const) {
+          yield* dispatch(ordinal, text, selection, attachments);
+          yield* worker.drain();
+          yield* waitForIdle(threadId);
+          if (ordinal === 4) {
+            const projection = yield* orchestrator.getThreadProjection(threadId);
+            const sessionId = projection.providerThreads.find(
+              (thread) => thread.providerInstanceId === gemini.instanceId,
+            )!.providerSessionId!;
+            yield* orchestrator.dispatch({
+              type: "provider-session.detach",
+              commandId: CommandId.make("gemini-return:detach"),
+              threadId,
+              providerSessionId: sessionId,
+            });
+            yield* worker.drain();
+          }
+        }
+        const turns = yield* Ref.get(capturedTurns);
+        assert.lengthOf(turns, 5);
+        assert.equal(turns[3]!.nativeThreadId, turns[0]!.nativeThreadId);
+        assert.equal(turns[3]!.contextAttachment?.name, "conversation-2-3.txt");
+        assert.include(turns[3]!.contextAttachment!.text, "Codex request one");
+        assert.include(turns[3]!.contextAttachment!.text, "Codex answer one");
+        assert.include(turns[3]!.contextAttachment!.text, "Codex request two");
+        assert.include(turns[3]!.contextAttachment!.text, "Codex answer two");
+        assert.notInclude(turns[3]!.contextAttachment!.text, "Gemini original");
+        assert.notInclude(turns[3]!.contextAttachment!.text, "Return request");
+        assert.deepEqual(turns[3]!.attachments, [image, currentImage]);
+        assert.isUndefined(turns[4]!.contextAttachment);
+        assert.deepEqual(turns[4]!.attachments, []);
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            {
+              name: "gemini-return",
+              runtimePolicyOverride: {
+                cwd,
+                approvalPolicy: "never",
+                sandboxPolicy: { type: "readOnly" },
+              },
+            },
+            registry,
+          ),
+        ),
+      );
+    }),
+  );
+
   it.live("delivers a delegated first turn's background as an attachment", () =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("delegated-first-turn");

@@ -42,47 +42,68 @@ const localProjId = ProjectId.make("proj-local-1");
 const s1ProjA = ProjectId.make("proj-s1-aaaa1111");
 const s1ProjB = ProjectId.make("proj-s1-bbbb2222");
 
-const makeMockFederationEnv = (remoteCodexTools: () => ReadonlyArray<CodexNativeTool>) => {
+const makeMockFederationEnv = (
+  remoteCodexTools: () => ReadonlyArray<CodexNativeTool>,
+  onProjectList = () => {},
+) => {
+  const links = [
+    {
+      environmentId: s1Env,
+      label: "s1",
+      status: "reachable" as const,
+      access: "full-access" as const,
+      expiresAt: DateTime.makeUnsafe("2027-01-01T00:00:00Z"),
+      lastError: null,
+      urls: [],
+      linkedAt: DateTime.makeUnsafe("2025-01-01T00:00:00Z"),
+      lastReachedAt: null,
+      lastRenewedAt: null,
+    },
+    {
+      environmentId: s2Env,
+      label: "s2",
+      status: "reachable" as const,
+      access: "full-access" as const,
+      expiresAt: DateTime.makeUnsafe("2027-01-01T00:00:00Z"),
+      lastError: null,
+      urls: [],
+      linkedAt: DateTime.makeUnsafe("2025-01-01T00:00:00Z"),
+      lastReachedAt: null,
+      lastRenewedAt: null,
+    },
+  ];
   const peerLinksLayer = Layer.mock(PeerLinks.PeerLinks)({
     enabled: Effect.succeed(true),
-    list: Effect.succeed([
-      {
-        environmentId: s1Env,
-        label: "s1",
-        status: "reachable",
-        access: "full-access",
-        expiresAt: DateTime.makeUnsafe("2027-01-01T00:00:00Z"),
-        lastError: null,
-      },
-      {
-        environmentId: s2Env,
-        label: "s2",
-        status: "reachable",
-        access: "full-access",
-        expiresAt: DateTime.makeUnsafe("2027-01-01T00:00:00Z"),
-        lastError: null,
-      },
-    ] as any),
+    list: Effect.succeed(links),
+    listStored: Effect.succeed(links),
   });
   const peerClientLayer = Layer.mock(PeerMcpClient.PeerMcpClient)({
     call: (input) => {
       if (input.environmentId === s2Env) {
         return Effect.fail(
-          new OrchestratorMcpFailure({ code: "orchestration_error", message: "connection refused" }),
+          new OrchestratorMcpFailure({
+            code: "orchestration_error",
+            message: "connection refused",
+          }),
         );
       }
       if (input.tool === "t3_project_list") {
-        return Effect.succeed({
-          projects: [
-            { id: s1ProjA, title: "ml-lab", workspaceRoot: "/data/ml-lab" },
-            { id: s1ProjB, title: "ml-lab", workspaceRoot: "/data/ml-lab-2" },
-          ],
-        } as any);
+        return Effect.sync(() => {
+          onProjectList();
+          return {
+            projects: [
+              { id: s1ProjA, title: "ml-lab", workspaceRoot: "/data/ml-lab" },
+              { id: s1ProjB, title: "ml-lab", workspaceRoot: "/data/ml-lab-2" },
+            ],
+          } as any;
+        });
       }
       if (input.tool === "t3_workspace_codex_tools") {
         return Effect.succeed({ tools: remoteCodexTools() } as any);
       }
-      return Effect.fail(new OrchestratorMcpFailure({ code: "invalid_request", message: "unexpected" }));
+      return Effect.fail(
+        new OrchestratorMcpFailure({ code: "invalid_request", message: "unexpected" }),
+      );
     },
   });
   const envLayer = Layer.mock(ServerEnvironment.ServerEnvironment)({
@@ -100,9 +121,38 @@ const makeMockFederationEnv = (remoteCodexTools: () => ReadonlyArray<CodexNative
     getInstance: () => Effect.undefined,
   });
   return MeshFederation.layer.pipe(
-    Layer.provide(Layer.mergeAll(peerLinksLayer, peerClientLayer, envLayer, projectLayer, providerLayer)),
+    Layer.provide(
+      Layer.mergeAll(peerLinksLayer, peerClientLayer, envLayer, projectLayer, providerLayer),
+    ),
   );
 };
+
+it.effect(
+  "shares the same peer refresh across concurrent catalog reads and workspace resolution",
+  () => {
+    let projectLists = 0;
+    return Effect.gen(function* () {
+      const federation = yield* MeshFederation.MeshFederation;
+      const handle = `s1/ml-lab#${s1ProjA.slice(0, 6)}`;
+      const [catalog, repeated, workspace] = yield* Effect.all(
+        [federation.catalog(), federation.catalog(), federation.resolveWorkspace(handle)],
+        { concurrency: "unbounded" },
+      );
+      expect(repeated).toEqual(catalog);
+      expect(workspace.projectId).toBe(s1ProjA);
+      expect(projectLists).toBe(1);
+    }).pipe(
+      Effect.provide(
+        makeMockFederationEnv(
+          () => [],
+          () => {
+            projectLists += 1;
+          },
+        ),
+      ),
+    );
+  },
+);
 
 it.effect("aggregates online/offline nodes, disambiguates handles, and isolates failed peers", () =>
   Effect.gen(function* () {

@@ -2079,8 +2079,21 @@ export const layer: Layer.Layer<
                   (missed) =>
                     !turnInput.message.attachments.some((current) => current.id === missed.id),
                 );
+          const existingAttachmentIds = new Set([
+            ...missedAttachments.map((attachment) => attachment.id),
+            ...turnInput.message.attachments.map((attachment) => attachment.id),
+          ]);
+          const switchImages =
+            run.providerInstanceId === MESH_GEMINI_WEB.instanceId
+              ? (switchAttachment?.images ?? []).filter((image) => {
+                  if (existingAttachmentIds.has(image.id)) return false;
+                  existingAttachmentIds.add(image.id);
+                  return true;
+                })
+              : [];
           const attachments = [
             ...missedAttachments,
+            ...switchImages,
             ...turnInput.message.attachments,
             ...(file === undefined ? [] : [file]),
           ];

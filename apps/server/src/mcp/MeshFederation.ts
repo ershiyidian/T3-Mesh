@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -81,7 +82,7 @@ const RemoteCodexToolsSchema = Schema.Struct({
 });
 
 const REMOTE_PROBE_TIMEOUT = Duration.seconds(4);
-const CATALOG_CACHE_TTL_MS = 10_000;
+const CATALOG_CACHE_TTL = Duration.seconds(5);
 const FEDERATED_LIMITS: PeerMcpClient.PeerCallLimits = {
   runtimeMode: "full-access",
   interactionMode: "default",
@@ -135,11 +136,18 @@ export const layer = Layer.effect(
     const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
     const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
     const resources = yield* Effect.serviceOption(HostResources.HostResources);
-    const instances = yield* Effect.serviceOption(ProviderInstanceRegistry.ProviderInstanceRegistry);
+    const instances = yield* Effect.serviceOption(
+      ProviderInstanceRegistry.ProviderInstanceRegistry,
+    );
     const peerLinks = yield* Effect.serviceOption(PeerLinks.PeerLinks);
     const peerClient = yield* Effect.serviceOption(PeerMcpClient.PeerMcpClient);
 
-    let cachedCatalog: { readonly fetchedAt: number; readonly result: MeshCatalogResult } | undefined;
+    const storedLinks = Option.isSome(peerLinks)
+      ? peerLinks.value.enabled.pipe(
+          Effect.flatMap((enabled) => (enabled ? peerLinks.value.listStored : Effect.succeed([]))),
+          Effect.orElseSucceed(() => []),
+        )
+      : Effect.succeed([]);
 
     const localCodexNative = Effect.gen(function* () {
       if (Option.isNone(instances)) return undefined;
@@ -199,20 +207,15 @@ export const layer = Layer.effect(
         hasNativeCodex: localNative !== undefined,
       }));
 
-      const linksEnabled = Option.isSome(peerLinks)
-        ? yield* peerLinks.value.enabled.pipe(Effect.orElseSucceed(() => false))
-        : false;
-      const links =
-        linksEnabled && Option.isSome(peerLinks)
-          ? yield* peerLinks.value.list.pipe(Effect.orElseSucceed(() => []))
-          : [];
+      const links = yield* storedLinks;
+      const now = yield* DateTime.now;
 
       if (links.length > 0 && Option.isSome(peerClient)) {
         const remoteResults = yield* Effect.forEach(
           links,
           (link) =>
             Effect.gen(function* () {
-              if (link.status !== "reachable") {
+              if (DateTime.isLessThanOrEqualTo(link.expiresAt, now)) {
                 return {
                   node: {
                     environmentId: link.environmentId,
@@ -221,9 +224,13 @@ export const layer = Layer.effect(
                     status: "offline" as const,
                     hasNativeCodex: false,
                     projectCount: 0,
-                    lastError: link.lastError ?? `Peer status is ${link.status}.`,
+                    lastError: "The peer link expired.",
                   } satisfies MeshCatalogNode,
-                  projects: [] as ReadonlyArray<{ readonly id: ProjectId; readonly title: string; readonly workspaceRoot: string }>,
+                  projects: [] as ReadonlyArray<{
+                    readonly id: ProjectId;
+                    readonly title: string;
+                    readonly workspaceRoot: string;
+                  }>,
                   hasNativeCodex: false,
                 };
               }
@@ -251,7 +258,11 @@ export const layer = Layer.effect(
                     projectCount: 0,
                     lastError: reason,
                   } satisfies MeshCatalogNode,
-                  projects: [] as ReadonlyArray<{ readonly id: ProjectId; readonly title: string; readonly workspaceRoot: string }>,
+                  projects: [] as ReadonlyArray<{
+                    readonly id: ProjectId;
+                    readonly title: string;
+                    readonly workspaceRoot: string;
+                  }>,
                   hasNativeCodex: false,
                 };
               }
@@ -327,28 +338,46 @@ export const layer = Layer.effect(
         nodes,
         workspaces: formatWorkspaceHandles(rawWorkspaces),
       };
-      const now = yield* Clock.currentTimeMillis;
-      cachedCatalog = { fetchedAt: now, result };
       return result;
     });
+
+    let catalogFetchedAt: number | undefined;
+    const [cachedCatalog, invalidateCatalog] = yield* Effect.cachedInvalidateWithTTL(
+      buildCatalog().pipe(
+        Effect.tap(() =>
+          Clock.currentTimeMillis.pipe(
+            Effect.map((now) => {
+              catalogFetchedAt = now;
+            }),
+          ),
+        ),
+      ),
+      CATALOG_CACHE_TTL,
+    );
+    const cachedResources = yield* Effect.cachedWithTTL(
+      buildCatalog({ includeResources: true }),
+      CATALOG_CACHE_TTL,
+    );
 
     const resolveWorkspace = Effect.fn("MeshFederation.resolveWorkspace")(function* (
       workspaceInput: string,
     ) {
       const normalized = workspaceInput.trim();
       const now = yield* Clock.currentTimeMillis;
-      let catalogResult =
-        cachedCatalog !== undefined && now - cachedCatalog.fetchedAt < CATALOG_CACHE_TTL_MS
-          ? cachedCatalog.result
-          : yield* buildCatalog();
+      let catalogResult = yield* cachedCatalog;
 
       const findMatch = (cat: MeshCatalogResult) =>
         cat.workspaces.find((entry) => entry.workspace === normalized) ??
         cat.workspaces.find((entry) => entry.workspace.toLowerCase() === normalized.toLowerCase());
 
       let match = findMatch(catalogResult);
-      if (match === undefined && cachedCatalog !== undefined && now - cachedCatalog.fetchedAt > 0) {
-        catalogResult = yield* buildCatalog();
+      if (
+        match === undefined &&
+        catalogFetchedAt !== undefined &&
+        now - catalogFetchedAt >= 1_000
+      ) {
+        yield* invalidateCatalog;
+        catalogResult = yield* cachedCatalog;
         match = findMatch(catalogResult);
       }
 
@@ -356,7 +385,9 @@ export const layer = Layer.effect(
         const offlineNode = catalogResult.nodes.find(
           (node) =>
             node.status === "offline" &&
-            normalized.toLowerCase().startsWith(`${normalizeHandleSegment(node.label).toLowerCase()}/`),
+            normalized
+              .toLowerCase()
+              .startsWith(`${normalizeHandleSegment(node.label).toLowerCase()}/`),
         );
         const onlineHandles = catalogResult.workspaces
           .filter((entry) => entry.status === "online")
@@ -406,42 +437,45 @@ export const layer = Layer.effect(
           if (localTools.length > 0) return localTools;
         }
         // Federated fallback: if this gateway has no local Codex, discover tools from any online peer with Codex.
-        if (Option.isNone(peerLinks) || Option.isNone(peerClient)) return [];
-        const linksEnabled = yield* peerLinks.value.enabled.pipe(Effect.orElseSucceed(() => false));
-        if (!linksEnabled) return [];
-        const links = yield* peerLinks.value.list.pipe(Effect.orElseSucceed(() => []));
-        for (const link of links) {
-          if (link.status !== "reachable") continue;
-          const listed = yield* peerClient.value
-            .call({
-              environmentId: link.environmentId,
-              tool: "t3_project_list",
-              arguments: { limit: 10 },
-              limits: FEDERATED_LIMITS,
-              success: RemoteProjectListSchema,
-            })
-            .pipe(Effect.timeoutOption(REMOTE_PROBE_TIMEOUT), Effect.orElseSucceed(() => Option.none()));
-          const firstProject = Option.isSome(listed) ? listed.value.projects[0] : undefined;
-          if (firstProject === undefined) continue;
-          const remoteTools = yield* peerClient.value
-            .call({
-              environmentId: link.environmentId,
-              tool: "t3_workspace_codex_tools",
-              arguments: { projectId: firstProject.id },
-              limits: FEDERATED_LIMITS,
-              success: RemoteCodexToolsSchema,
-            })
-            .pipe(Effect.timeoutOption(REMOTE_PROBE_TIMEOUT), Effect.orElseSucceed(() => Option.none()));
-          if (Option.isSome(remoteTools) && remoteTools.value.tools.length > 0) {
-            return remoteTools.value.tools;
-          }
-        }
-        return [];
+        if (Option.isNone(peerClient)) return [];
+        const links = yield* storedLinks;
+        const now = yield* DateTime.now;
+        const candidates = links.filter((link) => DateTime.isGreaterThan(link.expiresAt, now));
+        if (candidates.length === 0) return [];
+
+        return yield* Effect.raceAll(
+          candidates.map((link) =>
+            Effect.gen(function* () {
+              const listed = yield* peerClient.value.call({
+                environmentId: link.environmentId,
+                tool: "t3_project_list",
+                arguments: { limit: 1 },
+                limits: FEDERATED_LIMITS,
+                success: RemoteProjectListSchema,
+              });
+              const firstProject = yield* Effect.fromOption(
+                Option.fromUndefinedOr(listed.projects[0]),
+              );
+              const { tools } = yield* peerClient.value.call({
+                environmentId: link.environmentId,
+                tool: "t3_workspace_codex_tools",
+                arguments: { projectId: firstProject.id },
+                limits: FEDERATED_LIMITS,
+                success: RemoteCodexToolsSchema,
+              });
+              return yield* Effect.fromOption(
+                Option.liftPredicate(tools, (tools) => tools.length > 0),
+              );
+            }).pipe(Effect.timeout(REMOTE_PROBE_TIMEOUT)),
+          ),
+        ).pipe(Effect.orElseSucceed(() => []));
       },
     );
 
     return MeshFederation.of({
-      catalog: buildCatalog,
+      catalog: Effect.fn("MeshFederation.catalog")((options) =>
+        options?.includeResources === true ? cachedResources : cachedCatalog,
+      ),
       resolveWorkspace,
       discoverNativeCodexTools,
     });

@@ -7649,7 +7649,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               hasAdditionalWorkspaces: (turnInput.appThread.additionalWorkspaces?.length ?? 0) > 0,
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
-              omitServiceTier: adapterOptions.resolveRuntime !== undefined,
+              omitServiceTier: resolvedRuntime?.supportsServiceTier === false,
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
@@ -7958,7 +7958,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           modelSelection: ModelSelection | undefined,
         ) {
           const serviceTier =
-            adapterOptions.resolveRuntime === undefined
+            resolvedRuntime?.supportsServiceTier !== false
               ? getCodexServiceTierOptionValue(modelSelection)
               : undefined;
           if (serviceTier === undefined) return;
