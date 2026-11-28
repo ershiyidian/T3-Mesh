@@ -19,7 +19,7 @@ import { resolveGeminiTurnBinding } from "../../GeminiTurnBindings.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
 
 const handlers = {
-  t3_notify_user: McpToolAccess.actsAsCaller((input) =>
+  t3_notify_user: McpToolAccess.reads((input) =>
     Effect.sync(() => {
       const bound = resolveGeminiTurnBinding(undefined);
       const candidateTid = input.threadId ?? bound?.parentThreadId ?? resolveActiveGeminiThreadId(input);
@@ -38,7 +38,7 @@ const handlers = {
       };
     }),
   ),
-  t3_delegate_async: McpToolAccess.actsAsCaller((input) =>
+  t3_delegate_async: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.delegateAsyncExternal(input);
