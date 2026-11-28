@@ -362,7 +362,81 @@ const EnvironmentUnlinkTool = Tool.make("t3_environment_unlink", {
   .annotate(Tool.Idempotent, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileLinksOff);
 
+const NotifyUserTool = Tool.make("t3_notify_user", {
+  description:
+    "Send a live Markdown progress update or steer reply directly to the user in T3-Mesh mid-turn without ending your turn.",
+  parameters: Schema.Struct({
+    message: Schema.String.annotate({ description: "Markdown message shown to the user." }),
+    threadId: Schema.optionalKey(Schema.String).annotate({
+      description: "Optional T3 threadId when running multiple parallel Gemini threads.",
+    }),
+  }),
+  success: Schema.Struct({
+    delivered: Schema.Boolean,
+    threadId: Schema.optionalKey(Schema.String),
+    note: Schema.String,
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Notify user mid-turn")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false);
+
+const DelegateAsyncTool = Tool.make("t3_delegate_async", {
+  description:
+    "Launch an asynchronous subagent task without blocking or ending your current turn. Returns immediately with taskId; when the subagent finishes, its result is automatically appended to the tail of your next MCP tool response.",
+  parameters: Schema.Struct({
+    task: Schema.String.annotate({ description: "Self-contained task instructions for the subagent." }),
+    title: Schema.optionalKey(Schema.String),
+    projectId: Schema.optionalKey(Schema.String),
+    providerInstanceId: Schema.optionalKey(Schema.String),
+    model: Schema.optionalKey(Schema.String),
+    reasoningEffort: Schema.optionalKey(Schema.String),
+    serviceTier: Schema.optionalKey(Schema.String),
+    turnRefId: Schema.optionalKey(Schema.String).annotate({
+      description: "Optional T3 Mesh task/turn reference ID to attach this subagent to the active parent thread.",
+    }),
+    parentThreadId: Schema.optionalKey(Schema.String).annotate({
+      description: "Optional parent T3 threadId for routing results when running parallel Gemini threads.",
+    }),
+  }),
+  success: Schema.Struct({
+    taskId: Schema.String,
+    threadId: Schema.String,
+    status: Schema.String,
+    note: Schema.String,
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Delegate async subagent")
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.OpenWorld, true);
+
+const DelegateStatusTool = Tool.make("t3_delegate_status", {
+  description: "Check the current status and latest output of an async delegated subagent thread.",
+  parameters: Schema.Struct({
+    taskId: Schema.String.annotate({ description: "The threadId/taskId returned by t3_delegate_async." }),
+  }),
+  success: Schema.Struct({
+    taskId: Schema.String,
+    status: Schema.String,
+    output: Schema.String,
+  }),
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Check async subagent status")
+  .annotate(Tool.Readonly, true);
+
 export const OrchestratorToolkit = Toolkit.make(
+  NotifyUserTool,
+  DelegateAsyncTool,
+  DelegateStatusTool,
   OrchestratorCapabilitiesTool,
   DelegateTaskTool,
   TaskStatusTool,

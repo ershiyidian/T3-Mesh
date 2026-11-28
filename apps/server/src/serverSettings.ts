@@ -554,6 +554,7 @@ const ATOMIC_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "textGenerationModelSelection",
   "fallbackModelSelection",
   "pullRequestMergeMethod",
+  "providerSystemPrompts",
   // Empty by default, these hold one whole value, which a managed policy can default.
   ...Object.entries(DEFAULT_SERVER_SETTINGS).flatMap(([key, value]) =>
     value === null ? [key] : [],
@@ -811,19 +812,47 @@ const make = Effect.gen(function* () {
       }
       if (decoded._tag === "Failure" || legacySettings._tag === "Failure") {
         const failure = decoded._tag === "Failure" ? decoded : legacySettings;
-        // The file may hold an opt-out we can no longer read; never resume threads on a guess.
-        settings = {
+        // Field-level recovery: salvage every valid top-level key from a valid JSON object
+        // so one stale/corrupt field never resets the entire settings.json back to defaults.
+        let recovered: ServerSettings = {
           ...managed.defaults,
           continueThreadsAfterServerUpdate: false,
           usageHistoryRetentionDays: "unlimited",
         };
+        const droppedKeys: Array<string> = [];
+        if (
+          Exit.isSuccess(parsed) &&
+          parsed.value !== null &&
+          typeof parsed.value === "object" &&
+          !Array.isArray(parsed.value)
+        ) {
+          for (const [key, value] of Object.entries(parsed.value as Record<string, unknown>)) {
+            const candidate = decodePersistedServerSettingsExit(
+              managed.withDefaults({ ...recovered, [key]: value }),
+            );
+            if (Exit.isSuccess(candidate)) {
+              recovered = candidate.value;
+            } else {
+              droppedKeys.push(key);
+            }
+          }
+          // Keep the conservative safety floor for auto-resume if that key itself failed.
+          if (droppedKeys.includes("continueThreadsAfterServerUpdate")) {
+            recovered = { ...recovered, continueThreadsAfterServerUpdate: false };
+          }
+        }
+        settings = recovered;
         if (failure._tag === "Failure") {
           parseFailure = Option.some(Cause.squash(failure.cause));
-          yield* Effect.logWarning("failed to parse settings.json, using defaults", {
+          yield* Effect.logWarning(
+            "failed to parse settings.json cleanly, recovered valid fields and fell back only on invalid keys",
+            {
             path: settingsPath,
+            droppedKeys,
             issues: Cause.pretty(failure.cause),
             cause: failure.cause,
-          });
+            },
+          );
         }
       } else {
         settings = decoded.value;

@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { cast, pipe } from "effect/Function";
@@ -32,6 +33,17 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { OtlpTracer, OtlpSerialization } from "effect/observability";
 
 import * as ServerConfig from "./config.ts";
+import { popProgressNotes, popReturnedSteers } from "./mcp/GeminiPiggybackInbox.ts";
+import { subscribeMcpActivity } from "./mcp/McpActivityBus.ts";
+import {
+  registerGeminiTurnBinding,
+  unregisterGeminiTurnBinding,
+} from "./mcp/GeminiTurnBindings.ts";
+import {
+  applyIncomingClusterFieldSync,
+  getHubClusterFieldSyncState,
+  type ClusterFieldSyncState,
+} from "./mesh/ClusterConfigSync.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
@@ -633,6 +645,137 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
 
     if (Option.isNone(url)) {
       return HttpServerResponse.text("Bad Request", { status: 400 });
+    }
+
+    if (url.value.pathname === "/api/gemini-piggyback") {
+      const threadId = url.value.searchParams.get("threadId") ?? "";
+      if (!threadId) {
+        return HttpServerResponse.jsonUnsafe({ returnedSteers: [], progressNotes: [] });
+      }
+      return HttpServerResponse.jsonUnsafe({
+        returnedSteers: popReturnedSteers(threadId),
+        progressNotes: popProgressNotes(threadId),
+      });
+    }
+
+    if (url.value.pathname === "/api/mcp/activity-stream") {
+      const filterClientLabel = url.value.searchParams.get("clientLabel")?.trim() || null;
+      const filterTaskId = url.value.searchParams.get("taskId")?.trim() || null;
+      const strictTaskId = url.value.searchParams.get("strictTaskId") === "1";
+      const filterWorkspace = url.value.searchParams.get("workspace")?.trim() || null;
+      const encoder = new TextEncoder();
+      const sseStream = Stream.callback<Uint8Array>((queue) =>
+        Effect.gen(function* () {
+          Queue.offerUnsafe(queue, encoder.encode(": connected\n\n"));
+          const unsubscribe = subscribeMcpActivity((event) => {
+            if (filterClientLabel && event.clientLabel !== filterClientLabel) return;
+            if (filterTaskId) {
+              if (strictTaskId && event.taskId !== filterTaskId) return;
+              if (!strictTaskId && event.taskId && event.taskId !== filterTaskId) return;
+            }
+            if (filterWorkspace && event.workspace && event.workspace !== filterWorkspace) return;
+            Queue.offerUnsafe(queue, encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+          });
+          yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+          yield* Effect.forkScoped(
+            Effect.forever(
+              Effect.sleep("15 seconds").pipe(
+                Effect.andThen(
+                  Effect.sync(() => {
+                    Queue.offerUnsafe(queue, encoder.encode(": keepalive\n\n"));
+                  }),
+                ),
+              ),
+            ),
+          );
+        }),
+      );
+      return HttpServerResponse.stream(sseStream, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+        },
+      });
+    }
+
+    if (url.value.pathname === "/api/mcp/turn-bindings") {
+      const remoteAddr = Option.getOrUndefined(request.remoteAddress) ?? "";
+      const isLocalSocket =
+        remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1";
+      if (!isLocalSocket) {
+        yield* authenticateRawRouteWithScope(AuthOrchestrationOperateScope);
+      }
+      if (request.method === "POST") {
+        const body = yield* request.json.pipe(Effect.orElseSucceed(() => null));
+        if (
+          body &&
+          typeof body === "object" &&
+          typeof (body as Record<string, unknown>).turnRefId === "string" &&
+          typeof (body as Record<string, unknown>).parentThreadId === "string"
+        ) {
+          const rec = body as Record<string, unknown>;
+          const binding = registerGeminiTurnBinding({
+            turnRefId: rec.turnRefId as string,
+            parentThreadId: rec.parentThreadId as string,
+            ownerEnvironmentId:
+              typeof rec.ownerEnvironmentId === "string" ? rec.ownerEnvironmentId : null,
+            parentRunId: typeof rec.parentRunId === "string" ? rec.parentRunId : null,
+            projectId: typeof rec.projectId === "string" ? rec.projectId : null,
+            providerInstanceId:
+              typeof rec.providerInstanceId === "string" ? rec.providerInstanceId : null,
+          });
+          return HttpServerResponse.jsonUnsafe({ ok: true, binding });
+        }
+        return HttpServerResponse.jsonUnsafe(
+          { ok: false, error: "turnRefId and parentThreadId are required" },
+          { status: 400 },
+        );
+      }
+      if (request.method === "DELETE") {
+        const turnRefId = url.value.searchParams.get("turnRefId")?.trim() || "";
+        if (turnRefId) unregisterGeminiTurnBinding(turnRefId);
+        return HttpServerResponse.jsonUnsafe({ ok: true });
+      }
+      return HttpServerResponse.text("Method Not Allowed", { status: 405 });
+    }
+
+    if (url.value.pathname === "/api/mesh/config-sync") {
+      const remoteAddr = Option.getOrUndefined(request.remoteAddress) ?? "";
+      const isLocalSocket =
+        remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1";
+      if (!isLocalSocket) {
+        yield* authenticateRawRouteWithScope(AuthOrchestrationOperateScope);
+      }
+      if (request.method === "GET") {
+        return HttpServerResponse.jsonUnsafe({
+          ok: true,
+          state: getHubClusterFieldSyncState(),
+        });
+      }
+      if (request.method === "POST") {
+        const body = yield* request.json.pipe(Effect.orElseSucceed(() => null));
+        if (
+          body &&
+          typeof body === "object" &&
+          (body as Record<string, unknown>).version === 2 &&
+          typeof (body as Record<string, unknown>).clusterId === "string" &&
+          typeof (body as Record<string, unknown>).fields === "object" &&
+          (body as Record<string, unknown>).fields !== null
+        ) {
+          const merged = applyIncomingClusterFieldSync(body as ClusterFieldSyncState);
+          return HttpServerResponse.jsonUnsafe({
+            ok: true,
+            changedFields: merged.changedFields,
+            state: merged.state,
+          });
+        }
+        return HttpServerResponse.jsonUnsafe(
+          { ok: false, error: "Invalid ClusterFieldSyncState payload" },
+          { status: 400 },
+        );
+      }
+      return HttpServerResponse.text("Method Not Allowed", { status: 405 });
     }
 
     const config = yield* ServerConfig.ServerConfig;

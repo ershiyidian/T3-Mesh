@@ -113,19 +113,28 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const serverConfig = serverConfigs.get(props.environmentId);
   const serverConfigForPrimary =
     primaryRef === null ? undefined : serverConfigs.get(primaryRef.environmentId);
+  const useRemotePrimary =
+    primaryRef !== null && primary.connected && primary.project !== null;
+  const effectiveEnvironmentId = useRemotePrimary ? primaryRef.environmentId : props.environmentId;
+  const effectiveProjectId = useRemotePrimary ? primary.project.id : props.projectId;
+  const effectiveGitCwd = useRemotePrimary ? primary.project.workspaceRoot : props.gitCwd;
+  const effectiveProjectName = useRemotePrimary ? primary.project.title : props.activeProjectName;
+  const effectiveServerConfig = useRemotePrimary ? serverConfigForPrimary : serverConfig;
+  const effectiveIsGitRepo = useRemotePrimary ? true : props.isGitRepo;
   // A No project thread's folder sits inside the shared scratch root, so it must never get git.
   // Until the config and project load, a No project thread looks like any other folder.
   const offersGit =
-    props.gitCwd !== null &&
-    serverConfig !== undefined &&
-    project !== null &&
-    !isScratchProject(project, serverConfig.scratchWorkspaceRoot);
+    effectiveGitCwd !== null &&
+    effectiveServerConfig !== undefined &&
+    (useRemotePrimary
+      ? !isScratchProject(primary.project, effectiveServerConfig.scratchWorkspaceRoot)
+      : project !== null && !isScratchProject(project, effectiveServerConfig.scratchWorkspaceRoot));
   const branchToolbarProps = {
-    showGitControls: props.isGitRepo,
-    environmentId: props.environmentId,
+    showGitControls: effectiveIsGitRepo,
+    environmentId: effectiveEnvironmentId,
     threadId: props.threadId,
-    projectId: props.projectId,
-    worktreePath: props.worktreePath,
+    projectId: effectiveProjectId,
+    worktreePath: useRemotePrimary ? null : props.worktreePath,
     isServerThread: props.isServerThread,
     ...(props.draftId ? { draftId: props.draftId } : {}),
     onEnvModeChange: props.onEnvModeChange,
@@ -175,19 +184,20 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
     >
       {(density) => {
         // Section flags follow the rows that will render, so no empty section steals the divider rule.
+        const canOperateWorkspace = primaryRef === null || useRemotePrimary;
         const show = {
           environment: density === "full" && visible.environment,
           openIn: density !== "essential" && visible.openIn && props.showOpenInPicker,
           scripts:
-            primaryRef === null && visible.scripts && props.activeProjectScripts !== undefined,
-          branch: primaryRef === null && offersGit && props.isGitRepo && visible.branch,
+            canOperateWorkspace && visible.scripts && props.activeProjectScripts !== undefined,
+          branch: canOperateWorkspace && offersGit && effectiveIsGitRepo && visible.branch,
           // Without a branch selector, linked pull requests still need somewhere to show.
-          pullRequests: !(offersGit && props.isGitRepo) && visible.branch,
+          pullRequests: !(offersGit && effectiveIsGitRepo) && visible.branch,
           git:
-            primaryRef === null &&
+            canOperateWorkspace &&
             offersGit &&
-            props.activeProjectName !== undefined &&
-            (visible.gitActions || (visible.changes && props.isGitRepo)),
+            effectiveProjectName !== undefined &&
+            (visible.gitActions || (visible.changes && effectiveIsGitRepo)),
         };
         return (
           <>
@@ -234,7 +244,10 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                       />
                     ) : null}
 
-                    {show.openIn && primaryRef !== null && primary.connected && primary.project ? (
+                    {show.openIn &&
+                    primaryRef !== null &&
+                    (primary.connected || primary.remoteTarget !== undefined) &&
+                    primary.project ? (
                       <OpenInPicker
                         keybindings={props.keybindings}
                         environmentId={primaryRef.environmentId}
@@ -262,7 +275,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
 
                     {show.scripts && props.activeProjectScripts ? (
                       <ProjectScriptsControl
-                        environmentId={props.environmentId}
+                        environmentId={effectiveEnvironmentId}
                         displayMode="panel"
                         scripts={props.activeProjectScripts}
                         fileScripts={fileScripts}
@@ -295,14 +308,17 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                         composerTarget={props.composerDraftTarget}
                       />
                     ) : null}
-                    {show.git && props.gitCwd ? (
+                    {show.git && effectiveGitCwd ? (
                       <GitActionsControl
                         compact={density !== "full"}
                         showActions={visible.gitActions}
                         showChanges={visible.changes}
-                        gitCwd={props.gitCwd}
+                        gitCwd={effectiveGitCwd}
                         workspaceMutationId={props.workspaceMutationId}
-                        activeThreadRef={activeThreadRef}
+                        activeThreadRef={{
+                          environmentId: effectiveEnvironmentId,
+                          threadId: props.threadId,
+                        }}
                         {...(props.draftId ? { draftId: props.draftId } : {})}
                         {...(props.onOpenChanges ? { onOpenChanges: props.onOpenChanges } : {})}
                       />

@@ -110,6 +110,17 @@ import {
   runOutcome,
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  enqueueSubagentResult,
+  getActiveGeminiThread,
+  requeueSubagentResults,
+  resolveActiveGeminiThreadId,
+  setIdleSubagentWakeHandler,
+} from "./GeminiPiggybackInbox.ts";
+import { resolveGeminiTurnBinding } from "./GeminiTurnBindings.ts";
+
+const externalDelegationTaskThreadMap = new Map<string, ThreadId>();
+let nextExternalDelegateSeq = 1;
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -233,6 +244,26 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadInterruptInput,
   ) => Effect.Effect<OrchestratorMcpThreadInterruptResult, OrchestratorMcpFailure>;
+  readonly delegateAsyncExternal: (input: {
+    readonly task: string;
+    readonly title?: string;
+    readonly projectId?: string;
+    readonly providerInstanceId?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+    readonly serviceTier?: string;
+    readonly turnRefId?: string;
+    readonly parentThreadId?: string;
+  }) => Effect.Effect<
+    { readonly taskId: string; readonly threadId: string; readonly status: string; readonly note: string },
+    OrchestratorMcpFailure
+  >;
+  readonly delegateStatusExternal: (input: {
+    readonly taskId: string;
+  }) => Effect.Effect<
+    { readonly taskId: string; readonly status: string; readonly output: string },
+    OrchestratorMcpFailure
+  >;
 }
 
 export class OrchestratorMcpService extends Context.Service<
@@ -3668,6 +3699,267 @@ const make = Effect.gen(function* () {
         delivery: result.delivery,
       } satisfies OrchestratorMcpThreadSendResult;
     }),
+    delegateAsyncExternal: Effect.fn("OrchestratorMcpService.delegateAsyncExternal")(
+      function* (input) {
+        const turnBinding = resolveGeminiTurnBinding(input.turnRefId);
+        // Never let a caller-supplied parentThreadId override an explicit validated turn binding.
+        const parentThreadId =
+          turnBinding?.parentThreadId ?? input.parentThreadId ?? resolveActiveGeminiThreadId(input);
+        const activeParent = parentThreadId ? getActiveGeminiThread(parentThreadId) : undefined;
+        let resolvedProjectId = input.projectId ?? turnBinding?.projectId ?? activeParent?.projectId;
+        const modelSelection = {
+          instanceId: (input.providerInstanceId ?? "codex") as any,
+          model: input.model ?? "gpt-6.2-sol",
+          ...(input.reasoningEffort || input.serviceTier
+            ? {
+                options: {
+                  ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+                  ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
+                },
+              }
+            : {}),
+        } as any;
+        const title = (input.title ?? input.task.slice(0, 60)).trim() || "Async Subagent";
+
+        // First-class path: when an active local parent thread & run exist, dispatch a real
+        // `delegated_task.request` so the child appears inline in chat AND in "Previous agents".
+        if (parentThreadId) {
+          const parentRecords = yield* threadManagement
+            .getThreadRecords(parentThreadId as ThreadId, ["runs"])
+            .pipe(Effect.orElseSucceed(() => null));
+          const parentRun = parentRecords
+            ? ThreadManagementService.latestActiveRun(parentRecords)
+            : undefined;
+          if (
+            turnBinding?.parentRunId &&
+            (!parentRun || parentRun.id !== turnBinding.parentRunId)
+          ) {
+            return yield* failure(
+              "parent_not_active",
+              "Turn binding references a superseded run; start delegation from the active turn.",
+            );
+          }
+          if (turnBinding?.ownerEnvironmentId && !parentRecords) {
+            return yield* failure(
+              "invalid_request",
+              `Parent thread belongs to environment ${turnBinding.ownerEnvironmentId} and is not local to this gateway.`,
+            );
+          }
+          if (parentRecords && parentRun && parentRun.rootNodeId !== null) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const commandId = CommandId.make(
+              `mcp:gemini-delegate:${nowMs}-${nextExternalDelegateSeq++}`,
+            );
+            const delegated = yield* threadManagement
+              .dispatch({
+                type: "delegated_task.request",
+                createdBy: "agent",
+                creationSource: "mcp",
+                commandId,
+                parentThreadId: parentRecords.thread.id,
+                parentRunId: parentRun.id,
+                parentNodeId: parentRun.rootNodeId,
+                task: input.task,
+                title,
+                modelSelection,
+                runtimeMode: parentRecords.thread.runtimeMode,
+                interactionMode: parentRecords.thread.interactionMode,
+                completionWake: "always",
+              })
+              .pipe(
+                Effect.mapError((error) =>
+                  failure(
+                    "orchestration_error",
+                    `Unable to delegate subagent task: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                  ),
+                ),
+              );
+            const createdChildThreadId =
+              (delegated as any)?.childThreadId ??
+              (delegated as any)?.threadId ??
+              (delegated as any)?.taskId ??
+              String(commandId);
+            const createdTaskId = (delegated as any)?.taskId ?? String(createdChildThreadId);
+            if (typeof createdChildThreadId === "string" && createdChildThreadId.length > 0) {
+              externalDelegationTaskThreadMap.set(
+                String(createdTaskId),
+                createdChildThreadId as ThreadId,
+              );
+            }
+            return {
+              taskId: String(createdTaskId),
+              threadId: String(createdChildThreadId),
+              status: "running",
+              note: "Subagent delegated as a first-class child thread (visible inline and in Previous agents). Continue working or check status with t3_delegate_status.",
+            };
+          }
+        }
+
+        if (!resolvedProjectId) {
+          const allProjects = yield* projectStore.list().pipe(
+            Effect.mapError((err) => failure("orchestration_error", errorMessage(err))),
+          );
+          resolvedProjectId = allProjects[0]?.id;
+        }
+        if (!resolvedProjectId) {
+          return yield* failure("project_not_found", "No project found to launch async subagent.");
+        }
+        const childThreadId = ThreadId.makeUnsafe(crypto.randomUUID());
+        externalDelegationTaskThreadMap.set(String(childThreadId), childThreadId);
+        const commandId = CommandId.makeUnsafe(crypto.randomUUID());
+        const messageId = MessageId.makeUnsafe(crypto.randomUUID());
+        yield* threadManagement
+          .dispatch({
+            type: "thread.create",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId,
+            threadId: childThreadId,
+            projectId: resolvedProjectId as ProjectId,
+            title,
+            modelSelection,
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            initialMessage: {
+              messageId,
+              text: input.task,
+              attachments: [],
+            },
+          })
+          .pipe(
+            Effect.mapError((error) =>
+              failure(
+                "orchestration_error",
+                `Unable to create async subagent thread: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+              ),
+            ),
+          );
+        if (parentThreadId) {
+          const wakeServices = yield* Effect.context<never>();
+          setIdleSubagentWakeHandler(({ threadId: wakeThreadId, items, promptText }) => {
+            const wakeEffect = Effect.gen(function* () {
+              const tid = wakeThreadId as ThreadId;
+              const records = yield* threadManagement
+                .getThreadRecords(tid, ["runs"])
+                .pipe(Effect.orElseSucceed(() => null));
+              if (!records) {
+                requeueSubagentResults(wakeThreadId, items);
+                return;
+              }
+              const latestStatus = records.runs.at(-1)?.status;
+              if (
+                latestStatus === "running" ||
+                latestStatus === "starting" ||
+                latestStatus === "preparing" ||
+                latestStatus === "queued"
+              ) {
+                // Parent became active (e.g. user sent a new turn) ? re-queue for Branch 1 piggyback.
+                requeueSubagentResults(wakeThreadId, items);
+                return;
+              }
+              const wakeNonce = `${Date.now()}-${items.map((item) => item.taskId).join(",")}`;
+              yield* threadManagement
+                .sendToThread({
+                  projectId: records.thread.projectId,
+                  commandId: CommandId.make(`mcp:gemini-idle-wake:${wakeThreadId}:${wakeNonce}`),
+                  threadId: tid,
+                  messageId: MessageId.make(`msg:gemini-idle-wake:${wakeThreadId}:${wakeNonce}`),
+                  text: promptText,
+                  attachments: [],
+                  mode: "auto",
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                })
+                .pipe(
+                  Effect.catch((err) =>
+                    Effect.logWarning("Failed to auto-wake idle Gemini parent thread", {
+                      threadId: wakeThreadId,
+                      err,
+                    }).pipe(
+                      Effect.andThen(Effect.sync(() => requeueSubagentResults(wakeThreadId, items))),
+                    ),
+                  ),
+                );
+            });
+            Effect.runForkWith(wakeServices)(wakeEffect);
+          });
+          yield* Effect.forkDetach(
+            Effect.gen(function* () {
+              const waited = yield* threadManagement
+                .waitForThread({
+                  projectId: resolvedProjectId as ProjectId,
+                  threadId: childThreadId,
+                  timeoutMs: 1_800_000,
+                })
+                .pipe(Effect.catch((err) => Effect.succeed({ run: null, timedOut: false, error: String(err) } as any)));
+              const status = (waited as any)?.timedOut
+                ? "timed_out"
+                : (waited as any)?.run
+                  ? runOutcome((waited as any).run)
+                  : (waited as any)?.error
+                    ? "failed"
+                    : "completed";
+              const page = yield* threadManagement
+                .getTimelinePage(childThreadId, { limit: 10, view: "messages" })
+                .pipe(Effect.catch(() => Effect.succeed({ items: [] } as any)));
+              const assistantItems = ((page as any)?.items ?? []).filter(
+                (it: any) => it?.kind === "message" && it?.role === "assistant",
+              );
+              const lastAssistant = assistantItems.at(-1);
+              const output =
+                (typeof lastAssistant?.text === "string" && lastAssistant.text.trim()) ||
+                (typeof (waited as any)?.error === "string" && (waited as any).error) ||
+                `Subagent finished with status: ${status}`;
+              enqueueSubagentResult(parentThreadId, {
+                taskId: childThreadId,
+                title,
+                status,
+                output: output.slice(0, 8000),
+              });
+            }),
+          );
+        }
+        return {
+          taskId: childThreadId,
+          threadId: childThreadId,
+          status: "running",
+          note: "Subagent started asynchronously. Continue working; its output will be appended to your next MCP tool return once complete.",
+        };
+      },
+    ),
+    delegateStatusExternal: Effect.fn("OrchestratorMcpService.delegateStatusExternal")(
+      function* (input) {
+        const tid = externalDelegationTaskThreadMap.get(input.taskId);
+        if (!tid) {
+          return yield* failure(
+            "invalid_request",
+            `Unknown or unauthorized delegated taskId: ${input.taskId}`,
+          );
+        }
+        const records = yield* threadManagement
+          .getThreadRecords(tid, [])
+          .pipe(Effect.mapError(threadManagementFailure));
+        const latestRun = records.runs.at(-1);
+        const status = latestRun ? runOutcome(latestRun) : "idle";
+        const page = yield* threadManagement
+          .getTimelinePage(tid, { limit: 10, view: "messages" })
+          .pipe(Effect.catch(() => Effect.succeed({ items: [] } as any)));
+        const assistantItems = ((page as any)?.items ?? []).filter(
+          (it: any) => it?.kind === "message" && it?.role === "assistant",
+        );
+        const lastAssistant = assistantItems.at(-1);
+        const output =
+          (typeof lastAssistant?.text === "string" && lastAssistant.text.trim()) ||
+          `Current status: ${status}`;
+        return {
+          taskId: input.taskId,
+          status,
+          output: output.slice(0, 8000),
+        };
+      },
+    ),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
       const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
       const result = yield* threadManagement

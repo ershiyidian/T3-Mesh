@@ -44,6 +44,12 @@ import { advertisedJsonSchema, compactAdvertisedJsonSchema } from "./advertisedJ
 import { isGeminiClient, withGeminiReadOnlyToolHints } from "./GeminiToolHints.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
+import { drainPiggybackTextForMcpCall } from "./GeminiPiggybackInbox.ts";
+import {
+  extractMcpCallMetadata,
+  extractMcpOutputPreview,
+  publishMcpActivity,
+} from "./McpActivityBus.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as MeshFederation from "./MeshFederation.ts";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
@@ -1048,6 +1054,8 @@ const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(funct
   );
 });
 
+let nextMcpActivityCallSeq = 1;
+
 const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, R>(
   registration: Effect.Effect<A, E, R>,
 ) {
@@ -1069,7 +1077,134 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                 "mcp.tool.name": name,
               },
             },
-            () => options.handle(payload),
+            () =>
+              Effect.gen(function* () {
+                const scopeOpt = yield* Effect.serviceOption(
+                  McpInvocationContext.McpInvocationContext,
+                );
+                const clientLabel = Option.getOrUndefined(scopeOpt)?.client?.label ?? null;
+                const clientSessionId = Option.getOrUndefined(scopeOpt)?.client?.sessionId ?? null;
+                const shouldMirror = name !== T3_INVOKE_TOOL;
+                const startedAt = yield* Clock.currentTimeMillis;
+                const callId = `${name}-${startedAt}-${nextMcpActivityCallSeq++}`;
+                const meta = shouldMirror ? extractMcpCallMetadata(name, payload) : null;
+                if (shouldMirror && meta) {
+                  publishMcpActivity({
+                    callId,
+                    clientLabel,
+                    clientSessionId,
+                    toolName: name,
+                    kind: meta.kind,
+                    workspace: meta.workspace,
+                    taskId: meta.taskId,
+                    command: meta.command,
+                    ...(meta.paths === undefined ? {} : { paths: meta.paths }),
+                    ...(meta.diffPreview === undefined ? {} : { diffPreview: meta.diffPreview }),
+                    ...(meta.terminalSessionId === undefined
+                      ? {}
+                      : { terminalSessionId: meta.terminalSessionId }),
+                    summary: meta.summary,
+                    status: "in_progress",
+                  });
+                }
+                const result = yield* options.handle(payload).pipe(
+                  Effect.tapError((err) =>
+                    Clock.currentTimeMillis.pipe(
+                      Effect.map((nowMs) => {
+                        if (!shouldMirror || !meta) return;
+                        publishMcpActivity({
+                          callId,
+                          clientLabel,
+                          clientSessionId,
+                          toolName: name,
+                          kind: meta.kind,
+                          workspace: meta.workspace,
+                          taskId: meta.taskId,
+                          command: meta.command,
+                          ...(meta.paths === undefined ? {} : { paths: meta.paths }),
+                          ...(meta.diffPreview === undefined
+                            ? {}
+                            : { diffPreview: meta.diffPreview }),
+                          ...(meta.terminalSessionId === undefined
+                            ? {}
+                            : { terminalSessionId: meta.terminalSessionId }),
+                          summary: meta.summary,
+                          status: "failed",
+                          durationMs: nowMs - startedAt,
+                          outputPreview:
+                            err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500),
+                        });
+                      }),
+                    ),
+                  ),
+                  Effect.onInterrupt(() =>
+                    Clock.currentTimeMillis.pipe(
+                      Effect.map((nowMs) => {
+                        if (!shouldMirror || !meta) return;
+                        publishMcpActivity({
+                          callId,
+                          clientLabel,
+                          clientSessionId,
+                          toolName: name,
+                          kind: meta.kind,
+                          workspace: meta.workspace,
+                          taskId: meta.taskId,
+                          command: meta.command,
+                          ...(meta.paths === undefined ? {} : { paths: meta.paths }),
+                          ...(meta.diffPreview === undefined
+                            ? {}
+                            : { diffPreview: meta.diffPreview }),
+                          ...(meta.terminalSessionId === undefined
+                            ? {}
+                            : { terminalSessionId: meta.terminalSessionId }),
+                          summary: meta.summary,
+                          status: "failed",
+                          durationMs: nowMs - startedAt,
+                          outputPreview: "Interrupted",
+                        });
+                      }),
+                    ),
+                  ),
+                );
+                if (shouldMirror && meta) {
+                  const nowMs = yield* Clock.currentTimeMillis;
+                  const { isError, preview, terminalSessionId } = extractMcpOutputPreview(result);
+                  publishMcpActivity({
+                    callId,
+                    clientLabel,
+                    clientSessionId,
+                    toolName: name,
+                    kind: meta.kind,
+                    workspace: meta.workspace,
+                    taskId: meta.taskId,
+                    command: meta.command,
+                    ...(meta.paths === undefined ? {} : { paths: meta.paths }),
+                    ...(meta.diffPreview === undefined ? {} : { diffPreview: meta.diffPreview }),
+                    ...(terminalSessionId !== undefined
+                      ? { terminalSessionId }
+                      : meta.terminalSessionId !== undefined
+                        ? { terminalSessionId: meta.terminalSessionId }
+                        : {}),
+                    summary: meta.summary,
+                    status: isError ? "failed" : "completed",
+                    durationMs: nowMs - startedAt,
+                    ...(preview === undefined ? {} : { outputPreview: preview }),
+                  });
+                }
+                const piggyback = drainPiggybackTextForMcpCall(payload);
+                if (
+                  !piggyback ||
+                  !result ||
+                  !("content" in result) ||
+                  !Array.isArray(result.content)
+                ) {
+                  return result;
+                }
+                return {
+                  ...result,
+                  content: [...result.content, { type: "text" as const, text: piggyback }],
+                };
+              }),
           ),
       });
     }),
@@ -1296,13 +1431,23 @@ const layerToolExposure = Layer.effect(
  */
 const T3_INVOKE_TOOL = "t3_invoke";
 
-/** Direct tools shown to external Gemini clients before `tool_search` loads others. */
+/** Curated, stable direct tools listed to external Gemini clients (all others stay callable via tool_search + t3_invoke). */
 const GEMINI_DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "t3_mesh_catalog",
-  "t3_environment_links",
-  "t3_project_list",
+  "t3_workspace_read_file",
+  "t3_delegate_async",
+  "t3_delegate_status",
+  "t3_notify_user",
   McpToolExposure.TOOL_SEARCH,
   T3_INVOKE_TOOL,
+]);
+
+/** Curated subset of native Codex tools listed to external Gemini clients (excludes plan/goal/elicitation tools). */
+const GEMINI_NATIVE_TOOLS: ReadonlySet<string> = new Set([
+  "exec_command",
+  "write_stdin",
+  "apply_patch",
+  "view_image",
 ]);
 
 const makeLayerDeferredListing = (nativeToolNames: ReadonlySet<string>) =>
@@ -1323,9 +1468,10 @@ const makeLayerDeferredListing = (nativeToolNames: ReadonlySet<string>) =>
           !invocation.client.linked &&
           isGeminiClient(invocation.client.label, headers["user-agent"]);
         if (geminiClient) {
-          if (nativeToolNames.has(target)) return canListNativeTools(invocation);
-          if (GEMINI_DIRECT_TOOLS.has(target)) return true;
-          return exposure.isLoaded(invocation.client.sessionId, target);
+          if (nativeToolNames.has(target)) {
+            return canListNativeTools(invocation) && GEMINI_NATIVE_TOOLS.has(target);
+          }
+          return GEMINI_DIRECT_TOOLS.has(target);
         }
         if (target === T3_INVOKE_TOOL) return false;
         if (nativeToolNames.has(target) && !canListNativeTools(invocation)) return false;
@@ -1563,7 +1709,7 @@ export const layer = Layer.unwrap(
     const nativeToolNames = new Set<string>();
     let prepare: Effect.Effect<void> = Effect.void;
     const registrations = Layer.effectDiscard(
-      makeNativeToolRegistration(nativeToolNames).pipe(
+      withToolSpans(makeNativeToolRegistration(nativeToolNames)).pipe(
         Effect.tap((load) =>
           Effect.sync(() => {
             prepare = load;

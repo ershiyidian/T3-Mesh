@@ -113,7 +113,8 @@ import * as PortScanner from "../../preview/PortScanner.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
-import { buildCodexAdditionalContext } from "../../provider/CodexDeveloperInstructions.ts";
+import { buildCodexAdditionalContext, type LayeredSystemPromptInput } from "../../provider/CodexDeveloperInstructions.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import {
   describeMcpElicitation,
   toMcpElicitationResponse,
@@ -819,6 +820,8 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
     readonly configuredReasoningSummary?: CodexSchema.V2TurnStartParams__ReasoningSummary;
+    /** Layered global + project user system prompts (AGENTS.md / Settings). */
+    readonly userSystemPrompt?: LayeredSystemPromptInput;
   }) {
     const runtimeModeDefaults = codexRuntimeModeTurnDefaults(input.runtimePolicy.runtimeMode);
     const approvalPolicy =
@@ -861,6 +864,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
               browser: input.browserToolsAvailable ?? true,
               device: input.deviceToolsAvailable ?? false,
             },
+            input.userSystemPrompt,
           )
         : undefined;
     const additionalContext =
@@ -7638,6 +7642,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined)),
                 ),
               );
+            const maybeServerSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+            const liveSettings =
+              maybeServerSettings._tag === "Some"
+                ? yield* maybeServerSettings.value.getSettings.pipe(Effect.orElseSucceed(() => null))
+                : null;
+            const globalSystemPrompt = liveSettings?.systemPrompt?.trim() || undefined;
+            const providerSystemPrompt =
+              liveSettings?.providerSystemPrompts?.[turnInput.modelSelection.instanceId]?.trim() || undefined;
+            const projectSystemPrompt =
+              liveSettings?.projectSettingsOverrides?.[turnInput.appThread.projectId]?.systemPrompt?.trim() || undefined;
+            const userSystemPrompt =
+              globalSystemPrompt || providerSystemPrompt || projectSystemPrompt
+                ? { globalSystemPrompt, providerSystemPrompt, projectSystemPrompt }
+                : undefined;
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               nativeThreadId: threadId,
@@ -7652,6 +7670,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               omitServiceTier: resolvedRuntime?.supportsServiceTier === false,
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
+              ...(userSystemPrompt === undefined ? {} : { userSystemPrompt }),
             });
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);

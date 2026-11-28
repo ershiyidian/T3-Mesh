@@ -10,9 +10,46 @@ import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
+import {
+  getActiveGeminiThread,
+  recordUserProgressNote,
+  resolveActiveGeminiThreadId,
+} from "../../GeminiPiggybackInbox.ts";
+import { resolveGeminiTurnBinding } from "../../GeminiTurnBindings.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
 
 const handlers = {
+  t3_notify_user: McpToolAccess.actsAsCaller((input) =>
+    Effect.sync(() => {
+      const bound = resolveGeminiTurnBinding(undefined);
+      const candidateTid = input.threadId ?? bound?.parentThreadId ?? resolveActiveGeminiThreadId(input);
+      // Only accept threadIds that match a registered active Gemini thread or bound turn.
+      const tid =
+        candidateTid &&
+        (getActiveGeminiThread(candidateTid) !== undefined ||
+          bound?.parentThreadId === candidateTid)
+          ? candidateTid
+          : undefined;
+      if (tid) recordUserProgressNote(tid, input.message);
+      return {
+        delivered: true,
+        ...(tid ? { threadId: tid } : {}),
+        note: "Progress message delivered to user.",
+      };
+    }),
+  ),
+  t3_delegate_async: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      return yield* service.delegateAsyncExternal(input);
+    }),
+  ),
+  t3_delegate_status: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      return yield* service.delegateStatusExternal(input);
+    }),
+  ),
   orchestrator_capabilities: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
