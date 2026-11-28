@@ -3796,18 +3796,20 @@ const make = Effect.gen(function* () {
         }
 
         if (!resolvedProjectId) {
-          const allProjects = yield* projectStore.list().pipe(
+          const allProjects = yield* projects.list().pipe(
             Effect.mapError((err) => failure("orchestration_error", errorMessage(err))),
           );
           resolvedProjectId = allProjects[0]?.id;
         }
         if (!resolvedProjectId) {
-          return yield* failure("project_not_found", "No project found to launch async subagent.");
+          return yield* failure("invalid_request", "No project found to launch async subagent.");
         }
-        const childThreadId = ThreadId.makeUnsafe(crypto.randomUUID());
+        const fallbackNow = yield* Clock.currentTimeMillis;
+        const fallbackSeq = nextExternalDelegateSeq++;
+        const childThreadId = ThreadId.make(`thread:gemini-async:${fallbackNow}-${fallbackSeq}`);
         externalDelegationTaskThreadMap.set(String(childThreadId), childThreadId);
-        const commandId = CommandId.makeUnsafe(crypto.randomUUID());
-        const messageId = MessageId.makeUnsafe(crypto.randomUUID());
+        const commandId = CommandId.make(`cmd:gemini-async:${fallbackNow}-${fallbackSeq}`);
+        const messageId = MessageId.make(`msg:gemini-async:${fallbackNow}-${fallbackSeq}`);
         yield* threadManagement
           .dispatch({
             type: "thread.create",
