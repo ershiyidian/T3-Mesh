@@ -1,5 +1,4 @@
 import {
-  AuthAccessReadScope,
   AuthOrchestrationReadScope,
   type EnvironmentId,
   type ScopedProjectRef,
@@ -12,21 +11,22 @@ import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope } from "../../state/session";
 
 export function usePrimaryWorkspace(
-  environmentId: EnvironmentId,
+  environmentId: EnvironmentId | null,
   primary: ScopedProjectRef | null,
 ) {
   const gt = useGT();
   const directProject = useProject(primary);
   const environment = useEnvironment(primary?.environmentId ?? null);
   const directConnected = environment?.connection.phase === "connected";
-  const canReadLinks = useEnvironmentScope(environmentId, AuthAccessReadScope);
   const canReadProjects = useEnvironmentScope(environmentId, AuthOrchestrationReadScope);
-  const linkedNames = useLinkedEnvironments(primary === null ? null : environmentId);
+  const linkedNames = useLinkedEnvironments(
+    primary === null || environmentId === null ? null : environmentId,
+  );
   const peerProject = useEnvironmentQuery(
     primary !== null &&
+      environmentId !== null &&
       primary.environmentId !== environmentId &&
       (directProject === null || !directConnected) &&
-      canReadLinks &&
       canReadProjects
       ? peerLinkEnvironment.readProject({ environmentId, input: primary })
       : null,
@@ -49,7 +49,7 @@ export function usePrimaryWorkspace(
         (primary !== null &&
         primary.environmentId !== environmentId &&
         environment?.connection.phase !== "connected" &&
-        (!canReadLinks || !canReadProjects)
+        !canReadProjects
           ? gt("The environment request failed.")
           : null)),
   };

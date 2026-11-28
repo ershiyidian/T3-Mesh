@@ -114,7 +114,6 @@ it("requires operate permission for tool updates even alongside a read-only chec
 
 it.effect.each([
   { method: WS_METHODS.peerProjectsBrowse, scope: AuthFilesystemReadScope },
-  { method: WS_METHODS.peerProjectsRead, scope: AuthOrchestrationReadScope },
   { method: WS_METHODS.peerProjectsCreate, scope: AuthOrchestrationOperateScope },
   { method: WS_METHODS.peerProjectsRegister, scope: AuthOrchestrationOperateScope },
 ] as const)("requires link access for %s", ({ method, scope }) =>

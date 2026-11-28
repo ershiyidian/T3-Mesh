@@ -3810,6 +3810,33 @@ const make = Effect.gen(function* () {
         externalDelegationTaskThreadMap.set(String(childThreadId), childThreadId);
         const commandId = CommandId.make(`cmd:gemini-async:${fallbackNow}-${fallbackSeq}`);
         const messageId = MessageId.make(`msg:gemini-async:${fallbackNow}-${fallbackSeq}`);
+        let fallbackTaskText = input.task;
+        if (parentThreadId) {
+          const parentTimeline = yield* threadManagement
+            .getTimelinePage(parentThreadId as ThreadId, { limit: 24, view: "messages" })
+            .pipe(Effect.orElseSucceed(() => null));
+          if (parentTimeline) {
+            const excerpts = parentTimeline.items
+              .filter(
+                (item) =>
+                  item.status === "completed" &&
+                  ((item.type === "user_message" &&
+                    item.createdBy === "user" &&
+                    item.text.trim().length > 0) ||
+                    (item.type === "assistant_message" && item.text.trim().length > 0)),
+              )
+              .slice(-5)
+              .map((item) => {
+                const label = item.type === "user_message" ? "User" : "Assistant";
+                const body =
+                  item.text.length > 3000 ? `${item.text.slice(0, 3000)}...` : item.text;
+                return `## ${label}\n\n${body}`;
+              });
+            if (excerpts.length > 0) {
+              fallbackTaskText = `${input.task}\n\n# Parent conversation (last 2 turns, pure user/assistant dialogue without tool calls)\n\n${excerpts.join("\n\n")}`;
+            }
+          }
+        }
         yield* threadManagement
           .dispatch({
             type: "thread.create",
@@ -3826,7 +3853,7 @@ const make = Effect.gen(function* () {
             worktreePath: null,
             initialMessage: {
               messageId,
-              text: input.task,
+              text: fallbackTaskText,
               attachments: [],
             },
           })

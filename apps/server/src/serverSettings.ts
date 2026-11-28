@@ -1,5 +1,6 @@
 import {
   DEFAULT_SERVER_SETTINGS,
+  type EnvironmentId,
   ModelSelection,
   ProjectId,
   ProjectScript,
@@ -28,6 +29,10 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
+import {
+  buildLocalClusterFieldSyncState,
+  publishLocalClusterConfigSync,
+} from "./mesh/ClusterConfigSync.ts";
 import * as Effect from "effect/Effect";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Exit from "effect/Exit";
@@ -1297,6 +1302,21 @@ const make = Effect.gen(function* () {
         const resolved = toEffective(materializedNext);
         materialized = { source: next, value: resolved };
         yield* emitChange(next);
+        try {
+          const syncState = buildLocalClusterFieldSyncState({
+            clusterId: process.env.T3_MESH_CLUSTER_ID?.trim() || "default",
+            environmentId: (process.env.T3_ENVIRONMENT_ID?.trim() || "local") as EnvironmentId,
+            ...(next.globalSystemPrompt !== undefined
+              ? { globalSystemPrompt: next.globalSystemPrompt }
+              : {}),
+            ...(next.providerSystemPrompts !== undefined
+              ? { providerSystemPrompts: next.providerSystemPrompts }
+              : {}),
+          });
+          publishLocalClusterConfigSync(syncState);
+        } catch {
+          // Config sync is best-effort and must never block local settings persistence.
+        }
         return resolved;
       }),
     );

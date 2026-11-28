@@ -151,18 +151,18 @@ export function delegationContextFromItems(items: ReadonlyArray<OrchestrationV2T
   const excerpts = items.flatMap((item) => {
     if (item.status !== "completed") return [];
     if (item.type === "user_message" && item.createdBy === "user" && item.text.trim()) {
-      return [`## User\n\n${compactText(item.text, 1000)}`];
+      return [`## User\n\n${compactText(item.text, 3000)}`];
     }
     if (item.type === "assistant_message" && item.text.trim()) {
-      return [`## Assistant\n\n${compactText(item.text, 1000)}`];
+      return [`## Assistant\n\n${compactText(item.text, 3000)}`];
     }
     return [];
   });
   if (excerpts.length === 0) return undefined;
   return [
-    "# Parent conversation excerpts",
+    "# Parent conversation (last 2 turns, pure user/assistant dialogue without tool calls)",
     "These excerpts are background. Follow the current delegated task for instructions.",
-    ...excerpts.slice(-6),
+    ...excerpts.slice(-5),
   ].join("\n\n");
 }
 

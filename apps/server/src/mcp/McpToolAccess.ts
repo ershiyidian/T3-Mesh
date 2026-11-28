@@ -1,4 +1,5 @@
 import {
+  CommandId,
   type EnvironmentId,
   type OrchestrationV2LinkOrigin,
   OrchestratorMcpEnvironmentTarget,
@@ -24,6 +25,8 @@ import {
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as MeshFederation from "./MeshFederation.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import { resolveActiveGeminiThreadId } from "./GeminiPiggybackInbox.ts";
 import {
   assertFullAccessNamingLink,
   assertNotLinked,
@@ -429,6 +432,9 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
   // Optional so toolkits that never leave this environment build without it.
   const forwarding = yield* Effect.serviceOption(PeerForwarding.PeerForwarding);
   const federation = yield* Effect.serviceOption(MeshFederation.MeshFederation);
+  const threadManagement = yield* Effect.serviceOption(
+    ThreadManagementService.ThreadManagementService,
+  );
   const handlers: Record<string, unknown> = { ...checked };
   for (const [name, declaration] of Object.entries<Declaration<unknown>>(declarations)) {
     const tool = toolkit.tools[name];
@@ -476,6 +482,35 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
           const resolved = yield* federation.value.resolveWorkspace(workspace);
           resolvedEnvironmentId = resolved.environmentId;
           params = { ...rawParams, projectId: resolved.projectId };
+          if (Option.isSome(threadManagement)) {
+            const activeTid = resolveActiveGeminiThreadId(rawParams);
+            if (activeTid) {
+              yield* Effect.gen(function* () {
+                const records = yield* threadManagement.value.getThreadRecords(
+                  activeTid as ThreadId,
+                  ["thread"],
+                );
+                if (
+                  records.thread.primaryWorkspace === undefined &&
+                  (records.thread.additionalWorkspaces?.length ?? 0) === 0
+                ) {
+                  yield* threadManagement.value.dispatch({
+                    type: "thread.metadata.update",
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                    commandId: CommandId.make(`mcp:auto-workspace:${Date.now()}`),
+                    threadId: records.thread.id,
+                    additionalWorkspaces: [
+                      {
+                        environmentId: resolved.environmentId,
+                        projectId: resolved.projectId,
+                      },
+                    ],
+                  });
+                }
+              }).pipe(Effect.ignore);
+            }
+          }
         }
         const target = PeerForwarding.remoteTarget(scope, resolvedEnvironmentId);
         if (target === undefined) return yield* here(params);

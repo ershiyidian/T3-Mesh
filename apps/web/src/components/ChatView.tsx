@@ -1712,12 +1712,23 @@ export default function ChatView(props: ChatViewProps) {
     turnDiffSummaries.at(-1)?.completedAt ?? null,
   );
 
-  const gitStatusCwd = activeThread?.worktreePath ?? gitCwd;
+  const hasResolvedRemotePrimary =
+    primaryWorkspace !== null &&
+    resolvedPrimaryWorkspace.connected &&
+    resolvedPrimaryWorkspace.project !== undefined;
+  const effectiveGitEnvironmentId = hasResolvedRemotePrimary
+    ? primaryWorkspace.environmentId
+    : environmentId;
+  const gitStatusCwd = hasResolvedRemotePrimary
+    ? activeThread?.worktreePath && primaryWorkspace.environmentId === environmentId
+      ? activeThread.worktreePath
+      : resolvedPrimaryWorkspace.project.workspaceRoot
+    : (activeThread?.worktreePath ?? gitCwd);
   const gitStatusAtom =
     gitStatusCwd === null
       ? null
       : vcsEnvironment.status({
-          environmentId,
+          environmentId: effectiveGitEnvironmentId,
           input: { cwd: gitStatusCwd },
         });
   const gitStatusQuery = {

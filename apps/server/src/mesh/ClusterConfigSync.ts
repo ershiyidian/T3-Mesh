@@ -148,3 +148,62 @@ export function applyIncomingClusterFieldSync(incoming: ClusterFieldSyncState): 
   hubFieldSyncState = next;
   return { state: next, changedFields };
 }
+
+let localConfigSyncSeq = 0;
+
+export function buildLocalClusterFieldSyncState(input: {
+  readonly clusterId: string;
+  readonly environmentId: EnvironmentId;
+  readonly globalSystemPrompt?: string;
+  readonly providerSystemPrompts?: Readonly<Record<string, string>>;
+  readonly peerDisplayNames?: Readonly<Record<string, string>>;
+}): ClusterFieldSyncState {
+  const updatedAt = Date.now();
+  const nextClock = (): LamportClock => ({
+    counter: ++localConfigSyncSeq,
+    nodeId: input.environmentId,
+  });
+  const fields: Partial<Record<SyncedConfigFieldKey, VersionedFieldEntry>> = {};
+  if (input.globalSystemPrompt !== undefined) {
+    fields.globalSystemPrompt = {
+      value: input.globalSystemPrompt,
+      clock: nextClock(),
+      updatedAt,
+    };
+  }
+  if (input.providerSystemPrompts !== undefined) {
+    fields.providerSystemPrompts = {
+      value: input.providerSystemPrompts,
+      clock: nextClock(),
+      updatedAt,
+    };
+  }
+  if (input.peerDisplayNames !== undefined) {
+    fields.peerDisplayNames = {
+      value: input.peerDisplayNames,
+      clock: nextClock(),
+      updatedAt,
+    };
+  }
+  return {
+    version: 2,
+    clusterId: input.clusterId,
+    fields,
+  };
+}
+
+export function publishLocalClusterConfigSync(state: ClusterFieldSyncState): void {
+  applyIncomingClusterFieldSync(state);
+  const hubUrl = process.env.T3_MESH_CONFIG_SYNC_HUB_URL?.trim();
+  if (!hubUrl) return;
+  const targetUrl = `${hubUrl.replace(/\/+$/, "")}/api/mesh/config-sync`;
+  const token = process.env.T3_MESH_CONFIG_SYNC_TOKEN?.trim();
+  void fetch(targetUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(state),
+  }).catch(() => {});
+}

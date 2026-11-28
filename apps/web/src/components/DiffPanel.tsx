@@ -73,6 +73,8 @@ import { formatRelativeTimeLabel, formatShortTimestamp } from "../timestampForma
 import { DiffFilePathCopyButton } from "./DiffFilePathCopyButton";
 import { DiffPanelLoadingState, DiffPanelShell, type DiffPanelMode } from "./DiffPanelShell";
 import { DiffStatLabel } from "./chat/DiffStatLabel";
+import { effectivePrimaryWorkspace } from "@t3tools/client-runtime/state/projects";
+import { usePrimaryWorkspace } from "./chat/usePrimaryWorkspace";
 import { AnnotatableCodeView, type AnnotatableCodeViewHandle } from "./diffs/AnnotatableCodeView";
 import { DiffFileTree } from "./diffs/DiffFileTree";
 import { FileExplorerPane } from "./files/FileExplorerPane";
@@ -249,8 +251,6 @@ export default function DiffPanel({
   const routeThreadRef = useThreadRouteRef();
   const activeThreadId = routeThreadRef?.threadId ?? null;
   const activeThread = useQuietThreadShell(routeThreadRef);
-  const fileAccess = useFilesystemReadAccess(activeThread?.environmentId ?? null, messages);
-  const { canReadFiles } = fileAccess;
   const activeProjectId = activeThread?.projectId ?? null;
   const activeProject = useProject(
     activeThread && activeProjectId
@@ -260,20 +260,49 @@ export default function DiffPanel({
         }
       : null,
   );
-  const activeCwd = activeThread?.worktreePath ?? activeProject?.workspaceRoot;
   const serverConfig = useAtomValue(
     serverEnvironment.configValueAtom(activeThread?.environmentId ?? null),
   );
-  const onFileContextMenu = useFileContextMenuHandler(activeThread?.environmentId ?? null);
-  const openInPreferredEditor = useOpenInPreferredEditor(
+  const primaryWorkspace = activeThread
+    ? effectivePrimaryWorkspace({
+        primary: activeThread.source?.primaryWorkspace,
+        selected: activeThread.source?.additionalWorkspaces ?? [],
+        projectRoot: activeProject?.workspaceRoot,
+        scratchRoot: serverConfig?.scratchWorkspaceRoot,
+        automaticRoot: serverConfig?.automaticProjectsRoot,
+      })
+    : null;
+  const resolvedPrimaryWorkspace = usePrimaryWorkspace(
     activeThread?.environmentId ?? null,
-    serverConfig?.availableEditors ?? [],
+    primaryWorkspace,
+  );
+  const hasResolvedRemotePrimary =
+    primaryWorkspace !== null &&
+    resolvedPrimaryWorkspace.connected &&
+    resolvedPrimaryWorkspace.project !== undefined;
+  const effectiveGitEnvironmentId = hasResolvedRemotePrimary
+    ? primaryWorkspace.environmentId
+    : (activeThread?.environmentId ?? null);
+  const activeCwd = hasResolvedRemotePrimary
+    ? activeThread?.worktreePath && primaryWorkspace.environmentId === activeThread.environmentId
+      ? activeThread.worktreePath
+      : resolvedPrimaryWorkspace.project.workspaceRoot
+    : (activeThread?.worktreePath ?? activeProject?.workspaceRoot);
+  const fileAccess = useFilesystemReadAccess(effectiveGitEnvironmentId, messages);
+  const { canReadFiles } = fileAccess;
+  const effectiveServerConfig = useAtomValue(
+    serverEnvironment.configValueAtom(effectiveGitEnvironmentId),
+  );
+  const onFileContextMenu = useFileContextMenuHandler(effectiveGitEnvironmentId);
+  const openInPreferredEditor = useOpenInPreferredEditor(
+    effectiveGitEnvironmentId,
+    effectiveServerConfig?.availableEditors ?? serverConfig?.availableEditors ?? [],
   );
   const getDiffFileContents = useAtomCommand(reviewEnvironment.diffFileContents);
   const gitStatusQuery = useEnvironmentQuery(
-    activeThread !== null && activeThread !== undefined && activeCwd != null
+    effectiveGitEnvironmentId !== null && activeCwd != null
       ? vcsEnvironment.status({
-          environmentId: activeThread.environmentId,
+          environmentId: effectiveGitEnvironmentId,
           input: { cwd: activeCwd },
         })
       : null,
@@ -395,10 +424,10 @@ export default function DiffPanel({
   // Read under the workspace mutation id, so each mutation refetches the diff; the panel stays
   // mounted while hidden, so a mutation made then is already reflected when it shows.
   const branchDiffPreview = useEnvironmentQuery(
-    branchDiffPreviewInput && activeThread
+    branchDiffPreviewInput && effectiveGitEnvironmentId
       ? revisionedQuery(
           reviewEnvironment.diffPreview({
-            environmentId: activeThread.environmentId,
+            environmentId: effectiveGitEnvironmentId,
             input: branchDiffPreviewInput,
           }),
           canRefreshGitDiff ? workspaceMutationId : undefined,
@@ -407,9 +436,9 @@ export default function DiffPanel({
     messages,
   );
   const branchCommitsQuery = useEnvironmentQuery(
-    visible && isGitRepo && canReadFiles && activeThread && activeCwd
+    visible && isGitRepo && canReadFiles && effectiveGitEnvironmentId && activeCwd
       ? reviewEnvironment.branchCommits({
-          environmentId: activeThread.environmentId,
+          environmentId: effectiveGitEnvironmentId,
           input: {
             cwd: activeCwd,
             ...(rememberedBaseRef ? { baseRef: rememberedBaseRef } : {}),
@@ -552,9 +581,9 @@ export default function DiffPanel({
         )
       : null;
   const currentLoadDiffFiles =
-    isGitSelection && activeThread && preview && selectedGitSource && canReadFiles
+    isGitSelection && effectiveGitEnvironmentId && preview && selectedGitSource && canReadFiles
       ? createGitDiffFileContentsLoader(getDiffFileContents, {
-          environmentId: activeThread.environmentId,
+          environmentId: effectiveGitEnvironmentId,
           cwd: preview.cwd,
           sourceKind: selectedGitSource.kind,
           baseRef: selectedGitSource.baseRef,
@@ -571,9 +600,9 @@ export default function DiffPanel({
   const canSelectBranchBase = canReadFiles && canRefreshGitDiff && selectedGitScope === "branch";
   const branchRefsCwd = branchDiffPreview.data?.cwd ?? activeCwd;
   const localBranchRefs = useEnvironmentQuery(
-    canSelectBranchBase && activeThread && branchRefsCwd
+    canSelectBranchBase && effectiveGitEnvironmentId && branchRefsCwd
       ? vcsEnvironment.listRefs({
-          environmentId: activeThread.environmentId,
+          environmentId: effectiveGitEnvironmentId,
           input: {
             cwd: branchRefsCwd,
             includeMatchingRemoteRefs: true,
@@ -585,9 +614,9 @@ export default function DiffPanel({
       : null,
   );
   const remoteBranchRefs = useEnvironmentQuery(
-    canSelectBranchBase && activeThread && branchRefsCwd
+    canSelectBranchBase && effectiveGitEnvironmentId && branchRefsCwd
       ? vcsEnvironment.listRefs({
-          environmentId: activeThread.environmentId,
+          environmentId: effectiveGitEnvironmentId,
           input: {
             cwd: branchRefsCwd,
             includeMatchingRemoteRefs: true,
