@@ -40,12 +40,39 @@ const handlers = {
   ),
   t3_delegate_async: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const bound = resolveGeminiTurnBinding(input.turnRefId);
+      const targetEnv =
+        input.environmentId ?? (bound?.ownerEnvironmentId as typeof input.environmentId);
+      const remoteEnvId = PeerForwarding.remoteTarget(scope, targetEnv);
+      if (remoteEnvId !== undefined) {
+        const forwarding = yield* PeerForwarding.PeerForwarding;
+        const { environmentId: _env, ...rest } = input;
+        return yield* forwarding.call(
+          scope,
+          OrchestratorToolkit.tools.t3_delegate_async,
+          remoteEnvId,
+          rest,
+        );
+      }
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.delegateAsyncExternal(input);
     }),
   ),
   t3_delegate_status: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const remoteEnvId = PeerForwarding.remoteTarget(scope, input.environmentId);
+      if (remoteEnvId !== undefined) {
+        const forwarding = yield* PeerForwarding.PeerForwarding;
+        const { environmentId: _env, ...rest } = input;
+        return yield* forwarding.call(
+          scope,
+          OrchestratorToolkit.tools.t3_delegate_status,
+          remoteEnvId,
+          rest,
+        );
+      }
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
       return yield* service.delegateStatusExternal(input);
     }),

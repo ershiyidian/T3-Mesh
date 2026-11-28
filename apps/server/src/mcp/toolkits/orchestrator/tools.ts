@@ -390,6 +390,7 @@ const DelegateAsyncTool = Tool.make("t3_delegate_async", {
   parameters: Schema.Struct({
     task: Schema.String.annotate({ description: "Self-contained task instructions for the subagent." }),
     title: Schema.optionalKey(Schema.String),
+    environmentId: Schema.optionalKey(OrchestratorMcpEnvironmentTarget),
     projectId: Schema.optionalKey(Schema.String),
     providerInstanceId: Schema.optionalKey(Schema.String),
     model: Schema.optionalKey(Schema.String),
@@ -410,7 +411,7 @@ const DelegateAsyncTool = Tool.make("t3_delegate_async", {
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies,
+  dependencies: linkDependencies,
 })
   .annotate(Tool.Title, "Delegate async subagent")
   .annotate(Tool.Destructive, true)
@@ -420,6 +421,7 @@ const DelegateStatusTool = Tool.make("t3_delegate_status", {
   description: "Check the current status and latest output of an async delegated subagent thread.",
   parameters: Schema.Struct({
     taskId: Schema.String.annotate({ description: "The threadId/taskId returned by t3_delegate_async." }),
+    environmentId: Schema.optionalKey(OrchestratorMcpEnvironmentTarget),
   }),
   success: Schema.Struct({
     taskId: Schema.String,
@@ -428,7 +430,7 @@ const DelegateStatusTool = Tool.make("t3_delegate_status", {
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies,
+  dependencies: linkDependencies,
 })
   .annotate(Tool.Title, "Check async subagent status")
   .annotate(Tool.Readonly, true);
