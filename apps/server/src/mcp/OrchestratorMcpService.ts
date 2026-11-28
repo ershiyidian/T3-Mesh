@@ -3703,21 +3703,44 @@ const make = Effect.gen(function* () {
       function* (input) {
         const turnBinding = resolveGeminiTurnBinding(input.turnRefId);
         // Never let a caller-supplied parentThreadId override an explicit validated turn binding.
-        const parentThreadId =
+        let parentThreadId =
           turnBinding?.parentThreadId ?? input.parentThreadId ?? resolveActiveGeminiThreadId(input);
         const activeParent = parentThreadId ? getActiveGeminiThread(parentThreadId) : undefined;
         let resolvedProjectId = input.projectId ?? turnBinding?.projectId ?? activeParent?.projectId;
+        if (!parentThreadId) {
+          // Fallback to projection store: locate the active running gemini-web parent thread
+          // so delegation still attaches as a first-class child even if in-memory maps missed it.
+          const [liveShells, allThreads] = yield* Effect.all([
+            threadManagement
+              .listActiveShellIndex()
+              .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly id: ThreadId; readonly mayBeLive: boolean }>)),
+            threadManagement
+              .listProjectThreads({ projectId: undefined, includeSubagents: false })
+              .pipe(Effect.orElseSucceed(() => [])),
+          ]);
+          const liveIds = new Set(liveShells.filter((s) => s.mayBeLive).map((s) => s.id));
+          const geminiCandidates = allThreads
+            .filter((t) => liveIds.has(t.id) && t.providerInstanceId === "gemini-web")
+            .toSorted((a, b) => (b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
+          const matched =
+            (resolvedProjectId
+              ? geminiCandidates.find((t) => t.projectId === resolvedProjectId)
+              : undefined) ?? geminiCandidates[0];
+          if (matched) {
+            parentThreadId = matched.id;
+            resolvedProjectId = resolvedProjectId ?? matched.projectId;
+          }
+        }
+        const normalizedServiceTier =
+          input.serviceTier === "fast" ? "priority" : input.serviceTier;
+        const modelOptions: Array<{ readonly id: string; readonly value: string }> = [
+          ...(input.reasoningEffort ? [{ id: "reasoningEffort", value: input.reasoningEffort }] : []),
+          ...(normalizedServiceTier ? [{ id: "serviceTier", value: normalizedServiceTier }] : []),
+        ];
         const modelSelection = {
           instanceId: (input.providerInstanceId ?? "codex") as any,
           model: input.model ?? "gpt-6.2-sol",
-          ...(input.reasoningEffort || input.serviceTier
-            ? {
-                options: {
-                  ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
-                  ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
-                },
-              }
-            : {}),
+          ...(modelOptions.length > 0 ? { options: modelOptions } : {}),
         } as any;
         const title = (input.title ?? input.task.slice(0, 60)).trim() || "Async Subagent";
 
@@ -3774,21 +3797,50 @@ const make = Effect.gen(function* () {
                   ),
                 ),
               );
+            const taskEvent = delegated.storedEvents.find(
+              (stored) =>
+                stored.event.type === "subagent.updated" &&
+                stored.event.payload.origin === "app_owned",
+            );
+            const createdTaskId =
+              taskEvent?.event.type === "subagent.updated"
+                ? String(taskEvent.event.payload.id)
+                : String(commandId);
             const createdChildThreadId =
-              (delegated as any)?.childThreadId ??
-              (delegated as any)?.threadId ??
-              (delegated as any)?.taskId ??
-              String(commandId);
-            const createdTaskId = (delegated as any)?.taskId ?? String(createdChildThreadId);
-            if (typeof createdChildThreadId === "string" && createdChildThreadId.length > 0) {
+              taskEvent?.event.type === "subagent.updated" && taskEvent.event.payload.childThreadId
+                ? taskEvent.event.payload.childThreadId
+                : null;
+            const childRunEvent = createdChildThreadId
+              ? delegated.storedEvents.find(
+                  (stored) =>
+                    stored.event.type === "run.created" &&
+                    stored.event.threadId === createdChildThreadId,
+                )
+              : undefined;
+            if (
+              createdChildThreadId !== null &&
+              childRunEvent?.event.type === "run.created" &&
+              childRunEvent.event.payload.workspacePreparation !== undefined
+            ) {
+              yield* threadLaunch.prepareRun({
+                commandId,
+                threadId: createdChildThreadId,
+                runId: childRunEvent.event.payload.id,
+              });
+            }
+            if (createdChildThreadId !== null) {
               externalDelegationTaskThreadMap.set(
-                String(createdTaskId),
-                createdChildThreadId as ThreadId,
+                createdTaskId,
+                createdChildThreadId,
+              );
+              externalDelegationTaskThreadMap.set(
+                String(createdChildThreadId),
+                createdChildThreadId,
               );
             }
             return {
-              taskId: String(createdTaskId),
-              threadId: String(createdChildThreadId),
+              taskId: createdTaskId,
+              threadId: String(createdChildThreadId ?? createdTaskId),
               status: "running",
               note: "Subagent delegated as a first-class child thread (visible inline and in Previous agents). Continue working or check status with t3_delegate_status.",
             };
@@ -3847,7 +3899,7 @@ const make = Effect.gen(function* () {
             projectId: resolvedProjectId as ProjectId,
             title,
             modelSelection,
-            runtimeMode: "approval-required",
+            runtimeMode: "full-access",
             interactionMode: "default",
             branch: null,
             worktreePath: null,
@@ -3968,15 +4020,17 @@ const make = Effect.gen(function* () {
           );
         }
         const records = yield* threadManagement
-          .getThreadRecords(tid, [])
+          .getThreadRecords(tid, ["runs"])
           .pipe(Effect.mapError(threadManagementFailure));
-        const latestRun = records.runs.at(-1);
+        const latestRun = records.runs?.at(-1);
         const status = latestRun ? runOutcome(latestRun) : "idle";
         const page = yield* threadManagement
           .getTimelinePage(tid, { limit: 10, view: "messages" })
           .pipe(Effect.catch(() => Effect.succeed({ items: [] } as any)));
         const assistantItems = ((page as any)?.items ?? []).filter(
-          (it: any) => it?.kind === "message" && it?.role === "assistant",
+          (it: any) =>
+            it?.type === "assistant_message" ||
+            (it?.kind === "message" && it?.role === "assistant"),
         );
         const lastAssistant = assistantItems.at(-1);
         const output =

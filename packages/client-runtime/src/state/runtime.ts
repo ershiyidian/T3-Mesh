@@ -1050,7 +1050,15 @@ export function createEnvironmentRpcQueryAtomFamily<
       input: EnvironmentRpcInput<TTag>,
       emit: (value: EnvironmentRpcSuccess<TTag>) => Effect.Effect<void>,
       previous: Option.Option<EnvironmentRpcSuccess<TTag>>,
-    ) => options.execute?.(input, emit, previous) ?? request(options.tag, input),
+    ) =>
+      Effect.flatMap(AtomRegistry.AtomRegistry, (registry) =>
+        (options.execute?.(input, emit, previous) ?? request(options.tag, input)).pipe(
+          Effect.provideService(RpcPermissionGuard, {
+            authorize: (id, method, payload) =>
+              createCommandPermissions(runtime, method).authorize(registry, id, payload),
+          }),
+        ),
+      ),
   });
 }
 
