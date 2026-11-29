@@ -3710,25 +3710,42 @@ const make = Effect.gen(function* () {
         if (!parentThreadId) {
           // Fallback to projection store: locate the active running gemini-web parent thread
           // so delegation still attaches as a first-class child even if in-memory maps missed it.
-          const [liveShells, allThreads] = yield* Effect.all([
-            threadManagement
-              .listActiveShellIndex()
-              .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<{ readonly id: ThreadId; readonly mayBeLive: boolean }>)),
-            threadManagement
-              .listProjectThreads({ projectId: undefined, includeSubagents: false })
-              .pipe(Effect.orElseSucceed(() => [])),
-          ]);
-          const liveIds = new Set(liveShells.filter((s) => s.mayBeLive).map((s) => s.id));
-          const geminiCandidates = allThreads
-            .filter((t) => liveIds.has(t.id) && t.providerInstanceId === "gemini-web")
-            .toSorted((a, b) => (b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
-          const matched =
-            (resolvedProjectId
-              ? geminiCandidates.find((t) => t.projectId === resolvedProjectId)
-              : undefined) ?? geminiCandidates[0];
-          if (matched) {
-            parentThreadId = matched.id;
-            resolvedProjectId = resolvedProjectId ?? matched.projectId;
+          const liveShells = yield* threadManagement
+            .listActiveShellIndex()
+            .pipe(
+              Effect.orElseSucceed(
+                () => [] as ReadonlyArray<{ readonly id: ThreadId; readonly mayBeLive: boolean }>,
+              ),
+            );
+          const liveIds = liveShells.filter((s) => s.mayBeLive).map((s) => s.id);
+          if (liveIds.length > 0) {
+            const snapshot = yield* threadManagement
+              .getShellSnapshot({ location: "active", threadIds: liveIds })
+              .pipe(
+                Effect.orElseSucceed(() => ({
+                  threads: [] as ReadonlyArray<OrchestrationV2ThreadShell>,
+                })),
+              );
+            const geminiCandidates = snapshot.threads
+              .filter(
+                (t) =>
+                  t.deletedAt === null &&
+                  t.lineage.parentThreadId === null &&
+                  t.modelSelection.instanceId === "gemini-web" &&
+                  LIVE_LISTED_THREAD_STATUSES.has(listedThreadStatus(t)),
+              )
+              .toSorted(
+                (a, b) =>
+                  DateTime.toEpochMillis(b.updatedAt) - DateTime.toEpochMillis(a.updatedAt),
+              );
+            const matched =
+              (resolvedProjectId
+                ? geminiCandidates.find((t) => t.projectId === resolvedProjectId)
+                : undefined) ?? geminiCandidates[0];
+            if (matched) {
+              parentThreadId = matched.id;
+              resolvedProjectId = resolvedProjectId ?? matched.projectId;
+            }
           }
         }
         const normalizedServiceTier =
@@ -3865,20 +3882,24 @@ const make = Effect.gen(function* () {
         let fallbackTaskText = input.task;
         if (parentThreadId) {
           const parentTimeline = yield* threadManagement
-            .getTimelinePage(parentThreadId as ThreadId, { limit: 24, view: "messages" })
+            .getTimelinePage(parentThreadId as ThreadId, {
+              beforePosition: Number.POSITIVE_INFINITY,
+              limit: 24,
+              view: "messages",
+            })
             .pipe(Effect.orElseSucceed(() => null));
           if (parentTimeline) {
             const excerpts = parentTimeline.items
+              .map((row: any) => row?.item ?? row)
               .filter(
-                (item) =>
-                  item.status === "completed" &&
-                  ((item.type === "user_message" &&
-                    item.createdBy === "user" &&
-                    item.text.trim().length > 0) ||
-                    (item.type === "assistant_message" && item.text.trim().length > 0)),
+                (item: any) =>
+                  item?.status === "completed" &&
+                  typeof item?.text === "string" &&
+                  item.text.trim().length > 0 &&
+                  (item.type === "user_message" || item.type === "assistant_message"),
               )
               .slice(-5)
-              .map((item) => {
+              .map((item: any) => {
                 const label = item.type === "user_message" ? "User" : "Assistant";
                 const body =
                   item.text.length > 3000 ? `${item.text.slice(0, 3000)}...` : item.text;
@@ -3983,11 +4004,21 @@ const make = Effect.gen(function* () {
                     ? "failed"
                     : "completed";
               const page = yield* threadManagement
-                .getTimelinePage(childThreadId, { limit: 10, view: "messages" })
+                .getTimelinePage(childThreadId, {
+                  beforePosition: Number.POSITIVE_INFINITY,
+                  limit: 10,
+                  view: "messages",
+                })
                 .pipe(Effect.catch(() => Effect.succeed({ items: [] } as any)));
-              const assistantItems = ((page as any)?.items ?? []).filter(
-                (it: any) => it?.kind === "message" && it?.role === "assistant",
-              );
+              const assistantItems = ((page as any)?.items ?? [])
+                .map((row: any) => row?.item ?? row)
+                .filter(
+                  (it: any) =>
+                    (it?.type === "assistant_message" ||
+                      (it?.kind === "message" && it?.role === "assistant")) &&
+                    typeof it?.text === "string" &&
+                    it.text.trim().length > 0,
+                );
               const lastAssistant = assistantItems.at(-1);
               const output =
                 (typeof lastAssistant?.text === "string" && lastAssistant.text.trim()) ||
@@ -4025,13 +4056,21 @@ const make = Effect.gen(function* () {
         const latestRun = records.runs?.at(-1);
         const status = latestRun ? runOutcome(latestRun) : "idle";
         const page = yield* threadManagement
-          .getTimelinePage(tid, { limit: 10, view: "messages" })
+          .getTimelinePage(tid, {
+            beforePosition: Number.POSITIVE_INFINITY,
+            limit: 10,
+            view: "messages",
+          })
           .pipe(Effect.catch(() => Effect.succeed({ items: [] } as any)));
-        const assistantItems = ((page as any)?.items ?? []).filter(
-          (it: any) =>
-            it?.type === "assistant_message" ||
-            (it?.kind === "message" && it?.role === "assistant"),
-        );
+        const assistantItems = ((page as any)?.items ?? [])
+          .map((row: any) => row?.item ?? row)
+          .filter(
+            (it: any) =>
+              (it?.type === "assistant_message" ||
+                (it?.kind === "message" && it?.role === "assistant")) &&
+              typeof it?.text === "string" &&
+              it.text.trim().length > 0,
+          );
         const lastAssistant = assistantItems.at(-1);
         const output =
           (typeof lastAssistant?.text === "string" && lastAssistant.text.trim()) ||
