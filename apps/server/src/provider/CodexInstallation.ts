@@ -344,6 +344,12 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   const checkForUpdate = updateCheckGate
     .withPermitsIfAvailable(1)(
       Effect.gen(function* () {
+        if (
+          environment.T3_MESH_BUNDLE_LOCK === "1" &&
+          environment.T3_ALLOW_UNPINNED_CODEX_UPDATES !== "1"
+        ) {
+          return;
+        }
         const now = yield* Clock.currentTimeMillis;
         if (upstreamCheckedAt === null || now - upstreamCheckedAt >= UPDATE_CHECK_INTERVAL_MS) {
           // A failed lookup counts too, and keeps whatever release was offered before.

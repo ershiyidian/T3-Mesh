@@ -8,7 +8,11 @@ import {
   type CustomModelSetting,
   type ServerProvider,
   type ServerProviderModel,
+  ServerProviderUsageLimits,
 } from "@t3tools/contracts";
+import * as nodeFs from "node:fs/promises";
+import * as nodeOs from "node:os";
+import * as nodePath from "node:path";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
@@ -839,10 +843,18 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
               onNone: () => Effect.void,
               onSome: ({ provider, generation }) =>
                 liveSnapshotSemaphore.withPermit(
-                  Ref.get(enrichmentCache).pipe(
-                    Effect.flatMap((current) =>
-                      current.generation === generation
-                        ? withLiveRuntimeState(provider).pipe(Effect.flatMap(publishSnapshot))
+                  Effect.all([Ref.get(enrichmentCache), getSnapshot]).pipe(
+                    Effect.flatMap(([cache, existing]) =>
+                      cache.generation === generation
+                        ? withLiveRuntimeState(provider).pipe(
+                            Effect.flatMap((next) =>
+                              publishSnapshot(
+                                next.usageLimits === undefined && existing.usageLimits !== undefined
+                                  ? { ...next, usageLimits: existing.usageLimits }
+                                  : next,
+                              ),
+                            ),
+                          )
                         : Effect.void,
                     ),
                   ),
@@ -904,8 +916,53 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
               ),
             ),
         );
+        const readExternalUsageLimits = (
+          targetInstanceId: string,
+        ): Effect.Effect<ServerProviderUsageLimits | undefined> =>
+          Effect.tryPromise(async () => {
+            const dir =
+              process.env.T3_USAGE_LIMITS_DIR?.trim() ||
+              nodePath.join(nodeOs.homedir(), ".t3-mesh", "provider-usage");
+            const file = nodePath.join(dir, `${targetInstanceId}.json`);
+            const raw = await nodeFs.readFile(file, "utf8");
+            const parsed = JSON.parse(raw);
+            return Schema.decodeUnknownSync(ServerProviderUsageLimits)(parsed);
+          }).pipe(Effect.catch(() => Effect.succeed(undefined)));
+        const publishExternalUsageLimits = Effect.gen(function* () {
+          let lastSerialized = "";
+          const syncOnce = Effect.gen(function* () {
+            const limits = yield* readExternalUsageLimits(instanceId);
+            if (!limits) return;
+            const serialized = JSON.stringify(limits);
+            yield* liveSnapshotSemaphore.withPermit(
+              getSnapshot.pipe(
+                Effect.flatMap((current) => {
+                  if (serialized === lastSerialized && current.usageLimits !== undefined) {
+                    return Effect.void;
+                  }
+                  lastSerialized = serialized;
+                  return publishSnapshot({
+                    ...current,
+                    usageLimits: limits,
+                  });
+                }),
+              ),
+            );
+          });
+          yield* syncOnce;
+          while (true) {
+            yield* Effect.sleep("30 seconds");
+            yield* syncOnce;
+          }
+        });
         return Effect.all(
-          [publishEnrichment, publishLiveCommands, publishLiveConfiguration, publishUrlAuthAction],
+          [
+            publishEnrichment,
+            publishLiveCommands,
+            publishLiveConfiguration,
+            publishUrlAuthAction,
+            publishExternalUsageLimits,
+          ],
           {
             concurrency: "unbounded",
             discard: true,

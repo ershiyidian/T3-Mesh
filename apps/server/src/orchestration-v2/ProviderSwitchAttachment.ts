@@ -45,6 +45,19 @@ const readConversationText = Effect.fn("readConversationText")(function* (
     }
     if (item.type === "proposed_plan")
       return [{ id: item.id, heading: "Assistant plan", text: item.markdown, images: [] }];
+    if (item.type === "command_execution") {
+      const cmd = "command" in item && typeof item.command === "string" ? item.command : (item.title ?? "");
+      const out = "output" in item && typeof item.output === "string" ? item.output : ("detail" in item && typeof item.detail === "string" ? item.detail : "");
+      const body = [cmd ? `$ ${cmd}` : "", out].filter(Boolean).join("\n");
+      return body ? [{ id: item.id, heading: `Command (${item.status})`, text: body, images: [] }] : [];
+    }
+    if (item.type === "dynamic_tool" || item.type === "subagent" || item.type === "file_change") {
+      const title = "title" in item && typeof item.title === "string" ? item.title : item.type;
+      const detail = "detail" in item && typeof item.detail === "string" ? item.detail : "";
+      const out = "output" in item && typeof item.output === "string" ? item.output : "";
+      const body = [title, detail, out].filter(Boolean).join("\n");
+      return body ? [{ id: item.id, heading: `${item.type} (${item.status})`, text: body, images: [] }] : [];
+    }
     return [];
   });
 });
@@ -72,14 +85,36 @@ export const readProviderSwitchAttachment = Effect.fn("readProviderSwitchAttachm
     "# Conversation while this model source was away",
     ...items.map((item) => `## ${item.heading}\n\n${item.text}`),
   ].join("\n\n");
-  if (Buffer.byteLength(text) > PROVIDER_SEND_TURN_MAX_FILE_BYTES) {
+  const MAX_FULL_CONTEXT_ATTACHMENT_BYTES = Math.max(PROVIDER_SEND_TURN_MAX_FILE_BYTES, 38 * 1024 * 1024);
+  if (Buffer.byteLength(text) > MAX_FULL_CONTEXT_ATTACHMENT_BYTES) {
     return yield* new ProviderSwitchAttachmentError({
       message: "The conversation attachment exceeds the file size limit.",
     });
   }
+  // Build inline recent summary for the last 2 runs (user + assistant messages)
+  const recentRaw = yield* readConversationText(
+    projectionStore,
+    projection,
+    runs.slice(-2).map(({ id }) => id),
+  );
+  const recentParts: Array<string> = [];
+  let recentChars = 0;
+  for (const item of recentRaw) {
+    if (item.heading !== "User" && item.heading !== "Assistant") continue;
+    const chunk = `**${item.heading}**: ${item.text.trim()}`;
+    if (recentChars + chunk.length > 6000) {
+      const remain = Math.max(0, 6000 - recentChars);
+      if (remain > 200) recentParts.push(chunk.slice(0, remain) + "...");
+      break;
+    }
+    recentParts.push(chunk);
+    recentChars += chunk.length;
+  }
+  const recentSummary = recentParts.length > 0 ? recentParts.join("\n\n") : "";
   return {
     name: `conversation-${runs[0]!.ordinal}-${runs.at(-1)!.ordinal}.txt`,
     text,
+    recentSummary,
     itemIds: items.map(({ id }) => id),
     images: items.flatMap(({ images }) => images),
   };

@@ -2309,11 +2309,8 @@ it.effect(
           o = yield* open("o.s", "Other");
         expect(yield* g1.listed).toEqual([
           "exec_command",
-          "t3_environment_links",
           "t3_invoke",
-          "t3_project_list",
           "tool_search",
-          "update_plan",
         ]);
         expect(yield* o.listed).toEqual([
           "exec_command",
@@ -2354,20 +2351,13 @@ it.effect(
         ).toMatchObject({ isError: true });
         expect(yield* g1.listed).toEqual([
           "exec_command",
-          "t3_environment_links",
           "t3_invoke",
-          "t3_project_list",
-          "t3_thread_read",
           "tool_search",
-          "update_plan",
         ]);
         expect(yield* g2.listed).toEqual([
           "exec_command",
-          "t3_environment_links",
           "t3_invoke",
-          "t3_project_list",
           "tool_search",
-          "update_plan",
         ]);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),

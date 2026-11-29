@@ -45,6 +45,7 @@ import { ITEM_ROW_CLASSNAME, ITEM_ROW_INNER_CLASSNAME } from "./itemRows";
 import { LinkAccessPicker } from "./LinkAccessPicker";
 import { LinkAddressWarning, LinkMachineSelect } from "./LinkMachineSelect";
 import { LinkSeveralEnvironmentsAction } from "./LinkSeveralEnvironments";
+import { EnvironmentRenameDialog } from "./EnvironmentRenameDialog";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
 import { useLiveRefresh } from "../../hooks/useLiveRefresh";
 import { m as resolveMessage } from "../../i18n/messages";
@@ -117,6 +118,7 @@ export function LinkedEnvironmentsSettings({
             key={link.environmentId}
             environmentId={environmentId}
             link={link}
+            onRenamed={() => links.refresh()}
           />
         ))
       )}
@@ -146,9 +148,11 @@ export function LinkedEnvironmentsSettings({
 function LinkedEnvironmentRow({
   environmentId,
   link,
+  onRenamed,
 }: {
   readonly environmentId: EnvironmentId;
   readonly link: PeerLinkSummary;
+  readonly onRenamed: () => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -211,18 +215,23 @@ function LinkedEnvironmentRow({
           </p>
           <p className="truncate text-xs text-muted-foreground/80">{link.urls.join(", ")}</p>
         </div>
-        {canUnlink ? (
-          <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
+                <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:justify-end">
+          <EnvironmentRenameDialog
+            environmentId={link.environmentId}
+            currentLabel={link.label}
+            onRenamed={onRenamed}
+          />
+          {canUnlink ? (
             <Button
               size="xs"
               variant="destructive-outline"
               disabled={busy}
               onClick={() => void forget()}
             >
-              {busy ? gt("Forgetting…") : gt("Forget")}
+              {busy ? gt("Forgetting?") : gt("Forget")}
             </Button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
     </div>
   );

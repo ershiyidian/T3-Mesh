@@ -1,3 +1,4 @@
+import * as NodeFs from "node:fs";
 import {
   EnvironmentId,
   ORCHESTRATION_PROTOCOL_VERSION,
@@ -306,12 +307,24 @@ export const make = Effect.gen(function* () {
     },
   };
 
+  const readDynamicDisplayName = (): string | null => {
+    try {
+      const raw = NodeFs.readFileSync(serverConfig.settingsPath, "utf8");
+      const parsed = JSON.parse(raw) as { environmentDisplayName?: unknown };
+      const custom = typeof parsed.environmentDisplayName === "string" ? parsed.environmentDisplayName.trim() : "";
+      return custom.length > 0 ? custom : null;
+    } catch {
+      return null;
+    }
+  };
+
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
-    // Publishing opt-in and relay links change at runtime; read the capability per request.
+    // Publishing opt-in, relay links, and custom environmentDisplayName change at runtime.
     getDescriptor: readAgentActivityPublishingActive(secrets).pipe(
       Effect.map((agentActivityPublishing) => ({
         ...descriptor,
+        label: readDynamicDisplayName() ?? descriptor.label,
         capabilities: { ...descriptor.capabilities, agentActivityPublishing },
       })),
     ),

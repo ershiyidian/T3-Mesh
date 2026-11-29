@@ -170,17 +170,25 @@ const failStorage = (cause: unknown) =>
   );
 
 const isOnEasyTier = (hostname: string, interfaceName: string | undefined): boolean => {
-  if (!interfaceName || !NodeNet.isIPv4(hostname) || !isPrivateNetworkHost(hostname)) {
+  if (!NodeNet.isIPv4(hostname) || !isPrivateNetworkHost(hostname)) {
     return false;
   }
-  return (NodeOS.networkInterfaces()[interfaceName] ?? []).some((entry) => {
-    if (entry.family !== "IPv4" || entry.cidr === null || entry.address === hostname) {
-      return false;
-    }
-    const subnet = new NodeNet.BlockList();
-    subnet.addSubnet(entry.address, Number(entry.cidr.split("/")[1]));
-    return subnet.check(hostname);
-  });
+  const allIfaces = NodeOS.networkInterfaces();
+  const candidates = interfaceName
+    ? [allIfaces[interfaceName] ?? []]
+    : Object.entries(allIfaces)
+        .filter(([name]) => /^(?:et_|easytier|tun)/i.test(name))
+        .map(([, entries]) => entries ?? []);
+  return candidates.some((entries) =>
+    entries.some((entry) => {
+      if (entry.family !== "IPv4" || entry.cidr === null || entry.address === hostname) {
+        return false;
+      }
+      const subnet = new NodeNet.BlockList();
+      subnet.addSubnet(entry.address, Number(entry.cidr.split("/")[1]));
+      return subnet.check(hostname);
+    }),
+  );
 };
 
 /** Pairing credentials may travel over HTTPS, loopback or an encrypted VPN. */
@@ -319,7 +327,7 @@ const make = Effect.gen(function* () {
   const toLink = Effect.fn("PeerLinks.toLink")(function* (row: PeerLinkRow) {
     return {
       environmentId: EnvironmentId.make(row.environment_id),
-      label: row.label,
+      label: (typeof row.local_alias === "string" && row.local_alias.trim() ? row.local_alias.trim() : row.label),
       urls: yield* decodeUrls(row.urls_json),
       access: yield* decodeAccess(row.access),
       linkedAt: DateTime.makeUnsafe(row.linked_at),
@@ -635,10 +643,18 @@ const make = Effect.gen(function* () {
   const withLabel = (link: PeerLink, label: string) =>
     label === link.label
       ? Effect.succeed(link)
-      : sql`
-          UPDATE peer_environment_links SET label = ${label}
-          WHERE environment_id = ${link.environmentId}
-        `.pipe(Effect.ignoreCause({ log: true }), Effect.as({ ...link, label }));
+      : Effect.gen(function* () {
+          const rows = yield* sql<{ readonly local_alias: string | null }>`
+            SELECT local_alias FROM peer_environment_links WHERE environment_id = ${link.environmentId}
+          `.pipe(Effect.orElseSucceed(() => []));
+          const alias = rows?.[0]?.local_alias?.trim();
+          if (alias) return { ...link, label: alias };
+          yield* sql`
+            UPDATE peer_environment_links SET label = ${label}
+            WHERE environment_id = ${link.environmentId}
+          `.pipe(Effect.ignoreCause({ log: true }));
+          return { ...link, label };
+        });
 
   const statusOf = Effect.fn("PeerLinks.statusOf")(function* (
     link: PeerLink,

@@ -38,9 +38,59 @@ export interface CodexRuntimeInfo {
 }
 
 /** Keep this outside collaboration mode; model-catalog mode text overrides client developer_instructions. */
+
+export interface LayeredSystemPromptInput {
+  readonly globalSystemPrompt?: string | null | undefined;
+  readonly providerSystemPrompt?: string | null | undefined;
+  readonly projectSystemPrompt?: string | null | undefined;
+}
+
+/**
+ * Composes layered user system prompts (`global + project`) consistently for
+ * Codex (`additionalContext`) as well as ACP / Gemini Web providers.
+ */
+export function composeUserSystemPrompt(input: LayeredSystemPromptInput): string {
+  const sections: Array<string> = [];
+  const globalText = input.globalSystemPrompt?.trim();
+  const providerText = input.providerSystemPrompt?.trim();
+  const projectText = input.projectSystemPrompt?.trim();
+  if (globalText) {
+    sections.push(`# Global System Instructions\n${globalText}`);
+  }
+  if (providerText) {
+    sections.push(`# Provider System Instructions\n${providerText}`);
+  }
+  if (projectText) {
+    sections.push(`# Project System Instructions\n${projectText}`);
+  }
+  return sections.join("\n\n");
+}
+
+function splitUtf8Chunks(text: string, maxBytes: number): ReadonlyArray<string> {
+  if (!text) return [];
+  const encoder = new TextEncoder();
+  const chunks: Array<string> = [];
+  let current = "";
+  let currentBytes = 0;
+  for (const ch of text) {
+    const b = encoder.encode(ch).length;
+    if (currentBytes + b > maxBytes && current.length > 0) {
+      chunks.push(current);
+      current = ch;
+      currentBytes = b;
+    } else {
+      current += ch;
+      currentBytes += b;
+    }
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
 export function buildCodexAdditionalContext(
   runtime: CodexRuntimeInfo,
   toolsAvailable: boolean | T3CodeToolAvailability = true,
+  userPrompts?: LayeredSystemPromptInput,
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
   const tools = toolInstructions(toolsAvailable);
   // Split values to fit per-entry caps; number keys because Codex emits them in key order.
@@ -56,5 +106,14 @@ export function buildCodexAdditionalContext(
       value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),
     },
     ...(tools ? { t3_code_tools: { kind: "application", value: tools } } : {}),
+    ...Object.fromEntries(
+      splitUtf8Chunks(
+        userPrompts ? composeUserSystemPrompt(userPrompts) : "",
+        CODEX_ADDITIONAL_CONTEXT_VALUE_MAX_BYTES,
+      ).map((chunk, index) => [
+        `t3_user_system_prompt_${String(index + 1).padStart(2, "0")}`,
+        { kind: "application" as const, value: chunk },
+      ]),
+    ),
   };
 }

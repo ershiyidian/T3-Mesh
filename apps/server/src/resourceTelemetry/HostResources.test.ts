@@ -6,6 +6,8 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
@@ -51,7 +53,10 @@ const unlimitedCgroup = {
 };
 
 // Each path serves its values in order and repeats the last one.
-const linuxHost = (files: Record<string, ReadonlyArray<string>>) => {
+const linuxHost = (
+  files: Record<string, ReadonlyArray<string>>,
+  spawner?: ChildProcessSpawner.ChildProcessSpawner["Service"],
+) => {
   const reads = new Map<string, number>();
   return HostResources.layer.pipe(
     Layer.provide(
@@ -77,7 +82,7 @@ const linuxHost = (files: Record<string, ReadonlyArray<string>>) => {
         Layer.succeed(HostProcess.Platform, "linux"),
         Layer.succeed(
           ChildProcessSpawner.ChildProcessSpawner,
-          ChildProcessSpawner.make(() => Effect.die("HostResources spawned on linux")),
+          spawner ?? ChildProcessSpawner.make(() => Effect.die("HostResources spawned on linux")),
         ),
       ),
     ),
@@ -87,6 +92,13 @@ const linuxHost = (files: Record<string, ReadonlyArray<string>>) => {
 const read = Effect.gen(function* () {
   const host = yield* HostResources.HostResources;
   const fiber = yield* Effect.forkChild(host.read);
+  yield* TestClock.adjust("200 millis");
+  return yield* Fiber.join(fiber);
+});
+
+const readWithGpu = Effect.gen(function* () {
+  const host = yield* HostResources.HostResources;
+  const fiber = yield* Effect.forkChild(host.readWithGpu);
   yield* TestClock.adjust("200 millis");
   return yield* Fiber.join(fiber);
 });
@@ -221,6 +233,46 @@ describe("HostResources.layer", () => {
           [`${cgroup}/cpu.max`]: ["200000 100000\n"],
           [`${cgroup}/cpu.stat`]: [""],
         }),
+      ),
+    ),
+  );
+
+  it.effect("reports GPU utilization and VRAM usage from nvidia-smi", () =>
+    Effect.gen(function* () {
+      setup();
+      const snapshot = yield* readWithGpu;
+
+      assert.deepStrictEqual(snapshot.gpuUtilization, [0, 42, null]);
+      assert.deepStrictEqual(snapshot.gpuMemory, [
+        { usedBytes: 46749 * MiB, totalBytes: 49140 * MiB },
+        { usedBytes: 43647 * MiB, totalBytes: 49140 * MiB },
+        { usedBytes: 1024 * MiB, totalBytes: 24576 * MiB },
+      ]);
+    }).pipe(
+      Effect.provide(
+        linuxHost(
+          unlimitedCgroup,
+          ChildProcessSpawner.make(() => {
+            const stdout = Stream.encodeText(
+              Stream.make("0, 46749, 49140\n42, 43647, 49140\n[N/A], 1024, 24576\n"),
+            );
+            return Effect.succeed(
+              ChildProcessSpawner.makeHandle({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                unref: Effect.succeed(Effect.void),
+                stdin: Sink.drain,
+                stdout,
+                stderr: Stream.empty,
+                all: stdout,
+                getInputFd: () => Sink.drain,
+                getOutputFd: () => Stream.empty,
+              }),
+            );
+          }),
+        ),
       ),
     ),
   );

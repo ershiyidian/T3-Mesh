@@ -286,6 +286,7 @@ export const mcpClientScopes = (access: AuthMcpClientAccess): ReadonlyArray<Auth
           AuthOrchestrationOperateScope,
           AuthSettingsWriteScope,
           AuthSourceControlWriteScope,
+          AuthAccessReadScope,
         ]
       : [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
 

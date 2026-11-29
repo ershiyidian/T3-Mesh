@@ -28,6 +28,7 @@ import { readCaller, unavailable } from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
+import { computeEndToEndRequestId } from "../mesh/MeshForwardingHeaders.ts";
 
 // Match local waits: return before MCP client timeouts and T3 Connect's ~100 s idle drop.
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
@@ -170,7 +171,14 @@ const make = Effect.gen(function* () {
       });
     }
     if (typeof args.clientRequestId === "string") {
-      args.clientRequestId = yield* scopedRequestId(scope.requestNamespace, args.clientRequestId);
+      // Preserve origin identity so retrying via a relay tunnel produces the exact same idempotency key.
+      args.clientRequestId = args.clientRequestId.startsWith("e2e:")
+        ? args.clientRequestId
+        : computeEndToEndRequestId({
+            originEnvironmentId: scope.environmentId,
+            originRequestNamespace: scope.requestNamespace,
+            clientRequestId: args.clientRequestId,
+          });
     }
     // So a message sent there names the thread that sent it, even to a client that cannot reach here.
     const sender =

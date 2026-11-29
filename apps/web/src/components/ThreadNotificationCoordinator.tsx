@@ -42,6 +42,7 @@ import {
   type ThreadNotificationObservation,
 } from "./ThreadNotificationCoordinator.logic";
 import { toastManager } from "./ui/toast";
+import { useComposerDraftStore } from "../composerDraftStore";
 
 interface NotificationState extends ThreadNotificationObservation {
   readonly raw: OrchestrationV2ThreadShell;
@@ -283,7 +284,8 @@ export function startThreadNotifications(
           ? `${status}:${requestId}`
           : `${thread.latestRun?.runId ?? ""}:${status}`;
       const completed = status === "ready" && thread.latestRun?.status === "completed";
-      const settled = completed && !monitorHoldsWakeCompletion(rawThread);
+      const hasPendingBackgroundWork = (rawThread.pendingBackgroundTasks?.length ?? 0) > 0;
+      const settled = completed && !monitorHoldsWakeCompletion(rawThread) && !hasPendingBackgroundWork;
       const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
       const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
       const state = {
@@ -440,7 +442,61 @@ export function startThreadNotifications(
   const unsubscribeRoute = router.subscribe("onResolved", closeOpenedThreadToasts);
   onSettings();
 
+  let piggybackInFlight = false;
+  const piggybackTimer = window.setInterval(() => {
+    if (piggybackInFlight) return;
+    const { environmentId, threadId } = activeThread();
+    if (environmentId === undefined || threadId === undefined) return;
+    piggybackInFlight = true;
+    void fetch(`/api/gemini-piggyback?threadId=${encodeURIComponent(threadId)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            returnedSteers?: Array<{ text?: string }>;
+            progressNotes?: Array<{ message?: string }>;
+          } | null,
+        ) => {
+          if (!data) return;
+          if (Array.isArray(data.returnedSteers) && data.returnedSteers.length > 0) {
+            const restored = data.returnedSteers
+              .map((s) => (typeof s.text === "string" ? s.text.trim() : ""))
+              .filter(Boolean)
+              .join("\n");
+            if (restored) {
+              const store = useComposerDraftStore.getState();
+              const ref = { environmentId, threadId };
+              const existing = store.getDraft(ref)?.prompt?.trim() ?? "";
+              const merged = existing ? `${restored}\n${existing}` : restored;
+              store.setPrompt(ref, merged);
+              toastManager.add({
+                type: "info",
+                title: "插话未在本轮送达，已放回输入框",
+                description: restored.slice(0, 120),
+              });
+            }
+          }
+          if (Array.isArray(data.progressNotes) && data.progressNotes.length > 0) {
+            for (const note of data.progressNotes) {
+              if (typeof note.message === "string" && note.message.trim()) {
+                toastManager.add({
+                  type: "info",
+                  title: "Gemini 进度同步",
+                  description: note.message.trim().slice(0, 240),
+                });
+              }
+            }
+          }
+        },
+      )
+      .catch(() => {})
+      .finally(() => {
+        piggybackInFlight = false;
+      });
+  }, 2500);
+
   return () => {
+    window.clearInterval(piggybackTimer);
     unsubscribeSettings();
     unsubscribeEnvironmentIds();
     for (const unsubscribe of unsubscribeHidden) unsubscribe();

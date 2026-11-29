@@ -31,6 +31,8 @@ export type MeshContinuationManifest = typeof MeshContinuationManifest.Type;
 export const MeshContinuationExportInput = Schema.Struct({
   threadId: ThreadId,
   directory: TrimmedNonEmptyString,
+  /** Defaults to false for lightweight session-only failover (no Git workspace.bundle). */
+  includeWorkspace: Schema.optional(Schema.Boolean),
 });
 export type MeshContinuationExportInput = typeof MeshContinuationExportInput.Type;
 

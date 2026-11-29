@@ -51,6 +51,7 @@ import { ConnectDeviceApprovalSettings } from "./ConnectDeviceApprovalSettings";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
 import { LinkedEnvironmentsSettings } from "./LinkedEnvironmentsSettings";
+import { EnvironmentRenameDialog } from "./EnvironmentRenameDialog";
 import { CheckpointRecoverySettings } from "./CheckpointRecoverySettings";
 import { usePeerLinkHosts } from "~/state/peerLinks";
 import { LoadBalancingSettings } from "./LoadBalancingSettings";
@@ -1839,7 +1840,16 @@ function ConnectionsSettingsContent({
         }
       >
         {primaryEnvironment ? (
-          <SettingsRow title={primaryEnvironment.label} description={gt("Current connection")} />
+          <SettingsRow
+            title={primaryEnvironment.label}
+            description={`${gt("Current connection")} · 无主从 P2P Mesh 节点`}
+            control={
+              <EnvironmentRenameDialog
+                environmentId={primaryEnvironment.environmentId}
+                currentLabel={primaryEnvironment.label}
+              />
+            }
+          />
         ) : null}
         {listedEnvironments.map((environment) => (
           <SavedBackendListRow

@@ -105,6 +105,7 @@ import { ProviderInstanceCard } from "./ProviderInstanceCard";
 import { useSecretSources } from "./SecretSourceInput";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
 import { UsageProviderSettings } from "./UsageProviderSettings";
+import { ProviderSystemPromptSettings, SystemPromptSettings } from "./SystemPromptSettings";
 import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 import { CodexSetupSection, CodexManagedRuntimeFields } from "./CodexSetupSection";
 import { CodexApiSettings } from "./CodexApiSettings";
@@ -879,6 +880,7 @@ export function EnvironmentProviderSettings({
 
   return (
     <>
+      <SystemPromptSettings />
       <SettingsSection
         {...searchableSetting("providers")}
         variant="plain"
@@ -954,7 +956,12 @@ export function EnvironmentProviderSettings({
             {selectedRow ? (
               <ScrollArea scrollFade chainVerticalScroll className="@min-[48rem]/providers:h-full">
                 {/* Flat sections run dividers edge to edge and inset text like the list beside them. */}
-                <div className="space-y-6 py-4">
+                <div className="space-y-6 py-4 pb-10">
+                  <ProviderSystemPromptSettings
+                    instanceId={selectedRow.instanceId}
+                    displayName={selectedRow.instance.displayName ?? String(selectedRow.instanceId)}
+                    readOnly={readOnly}
+                  />
                   {renderProviderInstance(selectedRow, "editor")}
                 </div>
               </ScrollArea>

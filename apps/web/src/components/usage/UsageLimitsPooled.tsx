@@ -636,7 +636,11 @@ function PoolWindowCard({
 
 function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: number }) {
   const color = barColor(pool.driver);
-  const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
+  const singleDisplayName =
+    pool.driver === "acpRegistry" && pool.accounts.length === 1
+      ? pool.accounts[0]?.displayName?.trim()
+      : undefined;
+  const label = singleDisplayName || providerClients.get(pool.driver)?.label || String(pool.driver);
   const windows = displayLimitWindows(pool);
   const m = useMessages();
   return (

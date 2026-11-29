@@ -175,7 +175,7 @@ const make = Effect.gen(function* () {
 
       const { cwd } = scope;
       let workspace: MeshContinuationManifest["git"] = null;
-      if (checkpoint.status === "ready") {
+      if (input.includeWorkspace === true && checkpoint.status === "ready") {
         const [commit, base] = yield* Effect.all([
           runGit(cwd, ["rev-parse", "--verify", `${checkpoint.ref}^{commit}`]),
           runGit(cwd, ["rev-parse", "--verify", `${checkpoint.ref}^1`]),

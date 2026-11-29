@@ -20,20 +20,106 @@ import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popov
 import { SidebarMenuButton, SidebarMenuItem } from "../ui/sidebar";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
-function fmtG(b: number) { const g = b / 1073741824; return g >= 100 ? `${Math.round(g)}` : g.toFixed(1); }
-function tone(p: number) { return p >= 90 ? "text-destructive" : p >= 75 ? "text-amber-400" : "text-muted-foreground"; }
-function ResourceValues({ data }: { readonly data: HostResourcesSnapshot | null | undefined }) {
-  if (!data || data.cpuUtilization === null || data.totalMemoryBytes <= 0) return <div className="pl-3.5 text-[11px] leading-tight text-muted-foreground/50 tabular-nums">—</div>;
-  const cpu = Math.round(data.cpuUtilization * 100);
-  const used = Math.max(0, data.totalMemoryBytes - data.availableMemoryBytes);
-  const mem = Math.round((used / data.totalMemoryBytes) * 100);
-  const gpu = data.gpuUtilization?.flatMap((v) => (v === null ? [] : [v])) ?? [];
-  const maxG = gpu.length ? Math.max(...gpu) : 0;
+function fmtG(b: number) {
+  const g = b / 1073741824;
+  return g >= 100 ? `${Math.round(g)}` : g.toFixed(1);
+}
+function ResourceMeter({
+  label,
+  value,
+  barValue,
+  detail,
+  title,
+}: {
+  readonly label: string;
+  readonly value: number | null;
+  readonly barValue?: number | undefined;
+  readonly detail?: string | undefined;
+  readonly title?: string | undefined;
+}) {
+  const displayPercent = value === null ? null : Math.max(0, Math.min(100, Math.round(value)));
+  const rawBar = barValue ?? value ?? 0;
+  const barPercent = Math.max(0, Math.min(100, Math.round(rawBar)));
   return (
-    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 pl-3.5 text-[11px] leading-tight tabular-nums">
-      <span className={tone(cpu)}>CPU {cpu}%{data.cpuCount > 0 ? ` (${data.cpuCount}C)` : ""}</span>
-      <span className={tone(mem)}>MEM {mem}% ({fmtG(used)}/{fmtG(data.totalMemoryBytes)}G)</span>
-      {gpu.length ? <span className={tone(maxG)}>GPU {gpu.map((v) => `${v}%`).join("/")}</span> : null}
+    <div className="min-w-0 flex-1" title={title}>
+      <div className="flex items-baseline justify-between gap-1 text-3xs leading-tight tabular-nums text-muted-foreground">
+        <span>{label}</span>
+        <span className="truncate">
+          {displayPercent === null ? "—" : `${displayPercent}%`}
+          {detail ? ` ${detail}` : ""}
+        </span>
+      </div>
+      <div
+        className="mt-1 h-1 overflow-hidden rounded-full bg-muted"
+        role="progressbar"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={barPercent}
+      >
+        <div
+          className={cn(
+            "h-full rounded-full",
+            barPercent >= 90 ? "bg-destructive" : barPercent >= 75 ? "bg-warning" : "bg-success",
+          )}
+          style={{ width: `${barPercent}%` }}
+        />
+      </div>
+    </div>
+  );
+}
+function ResourceValues({ data }: { readonly data: HostResourcesSnapshot | null | undefined }) {
+  if (!data)
+    return (
+      <div className="pl-3.5 text-2xs leading-tight text-muted-foreground/50 tabular-nums">-</div>
+    );
+  const used = Math.max(0, data.totalMemoryBytes - data.availableMemoryBytes);
+  const gpu = data.gpuUtilization ?? [];
+  const gpuMemory = data.gpuMemory ?? [];
+  const gpuCount = Math.max(gpu.length, gpuMemory.length);
+  const hasGpu = Array.from(
+    { length: gpuCount },
+    (_, index) => (gpu[index] ?? null) !== null || (gpuMemory[index] ?? null) !== null,
+  ).some(Boolean);
+  if (data.cpuUtilization === null && data.totalMemoryBytes <= 0 && !hasGpu)
+    return <div className="pl-3.5 text-2xs leading-tight text-muted-foreground/50">-</div>;
+  return (
+    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 pb-1 pl-3.5 pt-1">
+      {data.cpuUtilization !== null ? (
+        <ResourceMeter
+          label="CPU"
+          value={data.cpuUtilization * 100}
+          detail={data.cpuCount > 0 ? `(${data.cpuCount}C)` : undefined}
+        />
+      ) : null}
+      {data.totalMemoryBytes > 0 ? (
+        <ResourceMeter
+          label="MEM"
+          value={(used / data.totalMemoryBytes) * 100}
+          detail={`(${fmtG(used)}/${fmtG(data.totalMemoryBytes)}G)`}
+        />
+      ) : null}
+      {Array.from({ length: gpuCount }, (_, index) => {
+        const util = gpu[index] ?? null;
+        const mem = gpuMemory[index] ?? null;
+        if (util === null && mem === null) return null;
+        const label = gpuCount > 1 ? `GPU ${index + 1}` : "GPU";
+        const memPercent = mem ? (mem.usedBytes / mem.totalBytes) * 100 : undefined;
+        const detail = mem ? `(${fmtG(mem.usedBytes)}/${fmtG(mem.totalBytes)}G)` : undefined;
+        const title = mem
+          ? `${label}: Util ${util === null ? "N/A" : `${Math.round(util)}%`}, VRAM ${fmtG(mem.usedBytes)}/${fmtG(mem.totalBytes)}G (${Math.round(memPercent ?? 0)}%)`
+          : undefined;
+        return (
+          <ResourceMeter
+            key={label}
+            label={label}
+            value={util}
+            barValue={memPercent}
+            detail={detail}
+            title={title}
+          />
+        );
+      })}
     </div>
   );
 }
@@ -64,6 +150,7 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
     reachable: gt("Reachable"),
     offline: gt("Offline"),
     expired: gt("Expired"),
+    checking: "检测中…",
   };
   type NodeStatus = keyof typeof statusLabel;
   const nodes = new Map<
@@ -80,7 +167,12 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
       {
         label: environment.label,
         direct: environment.connection.phase === "connected",
-        status: environment.connection.phase === "connected" ? "reachable" : "offline",
+        status:
+          environment.connection.phase === "connected"
+            ? "reachable"
+            : !links.data && !knownLinks.data && (links.isPending || knownLinks.isPending)
+              ? "checking"
+              : "offline",
       },
     ]),
   );
@@ -100,19 +192,33 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
       ...(link.resources === undefined ? {} : { resources: link.resources }),
     });
   }
-  const ordered = [...nodes.entries()].toSorted(([, a], [, b]) => (a.status !== b.status ? (a.status === "reachable" ? -1 : 1) : a.label.localeCompare(b.label)));
+  const ordered = [...nodes.entries()].toSorted(([, a], [, b]) =>
+    a.status !== b.status ? (a.status === "reachable" ? -1 : 1) : a.label.localeCompare(b.label),
+  );
   const online = ordered.filter(([, n]) => n.status === "reachable").length;
   return (
     <div className="min-w-0">
       <div className="flex items-center justify-between gap-2 border-b border-border/60 px-2 pb-1.5">
         <div className="flex items-center gap-2 min-w-0">
-          <PopoverTitle className="text-xs font-semibold">{gt("Node status")}</PopoverTitle>
-          <span className="inline-flex items-center gap-1 rounded-full bg-muted/70 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground tabular-nums">
-            <span className={cn("size-1.5 rounded-full", online === ordered.length && ordered.length > 0 ? "bg-success" : "bg-amber-500")} />
+          <PopoverTitle>{gt("Node status")}</PopoverTitle>
+          <span className="inline-flex items-center gap-1 rounded-full bg-muted/70 px-1.5 py-0.5 text-3xs font-medium text-muted-foreground tabular-nums">
+            <span
+              className={cn(
+                "size-1.5 rounded-full",
+                online === ordered.length && ordered.length > 0 ? "bg-success" : "bg-warning",
+              )}
+            />
             {online}/{ordered.length}
           </span>
         </div>
-        <Button type="button" size="icon-xs" variant="ghost" aria-label={gt("Refresh")} disabled={!canReadLinks || links.isPending} onClick={() => links.refresh()}>
+        <Button
+          type="button"
+          size="icon-xs"
+          variant="ghost"
+          aria-label={gt("Refresh")}
+          disabled={!canReadLinks || links.isPending}
+          onClick={() => links.refresh()}
+        >
           <RefreshCwIcon className={cn("size-3.5", links.isPending && "animate-spin")} />
         </Button>
       </div>
@@ -121,20 +227,55 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
           <li key={environmentId} className="flex flex-col gap-0.5 px-2 py-1.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5">
-                <ConnectionStatusDot dotClassName={node.status === "reachable" ? "bg-success" : node.status === "expired" ? "bg-amber-500" : "bg-muted-foreground/40"} />
+                <ConnectionStatusDot
+                  dotClassName={
+                    node.status === "reachable"
+                      ? "bg-success"
+                      : node.status === "expired"
+                        ? "bg-warning"
+                        : "bg-muted-foreground/40"
+                  }
+                />
                 <span className="truncate text-xs font-medium text-foreground">{node.label}</span>
               </div>
-              <span className={cn("shrink-0 text-[11px]", node.status === "reachable" ? "text-success" : node.status === "expired" ? "text-amber-500" : "text-muted-foreground")}>{statusLabel[node.status]}</span>
+              <span
+                className={cn(
+                  "shrink-0 text-2xs",
+                  node.status === "reachable"
+                    ? "text-success"
+                    : node.status === "expired"
+                      ? "text-warning"
+                      : "text-muted-foreground",
+                )}
+              >
+                {statusLabel[node.status]}
+              </span>
             </div>
-            {node.resources ? <ResourceValues data={node.resources} /> : node.direct ? <DirectNodeResources environmentId={environmentId} /> : node.status === "reachable" ? <ResourceValues data={null} /> : null}
+            {node.resources ? (
+              <ResourceValues data={node.resources} />
+            ) : node.direct ? (
+              <DirectNodeResources environmentId={environmentId} />
+            ) : node.status === "reachable" ? (
+              <ResourceValues data={null} />
+            ) : null}
           </li>
         ))}
       </ul>
-      {links.isPending && !links.data && !knownLinks.data ? <p role="status" className="sr-only">{gt("Loading linked environments…")}</p> : null}
+      {links.isPending && !links.data && !knownLinks.data ? (
+        <p role="status" className="sr-only">
+          {gt("Loading linked environments…")}
+        </p>
+      ) : null}
       {links.error ? <p className="px-2 py-1 text-xs text-destructive">{links.error}</p> : null}
       <div className="mt-1 flex items-center justify-between border-t border-border/60 px-2 pt-1.5">
-        <span className="text-[11px] text-muted-foreground tabular-nums">{online}/{ordered.length}</span>
-        <Link to="/settings/connections" className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground hover:text-foreground" onClick={close}>
+        <span className="text-2xs text-muted-foreground tabular-nums">
+          {online}/{ordered.length}
+        </span>
+        <Link
+          to="/settings/connections"
+          className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-xs text-muted-foreground hover:text-foreground"
+          onClick={close}
+        >
           <span>{gt("Connections")}</span>
           <ArrowRightIcon className="size-3" />
         </Link>

@@ -6,6 +6,12 @@ import { DesktopUpdateChannelSchema, DesktopUpdateStateSchema } from "./ipc.ts";
 
 export const RESOURCE_MONITOR_PROTOCOL_VERSION = 3 as const;
 
+export const HostGpuMemorySnapshot = Schema.Struct({
+  usedBytes: NonNegativeInt,
+  totalBytes: PositiveInt,
+});
+export type HostGpuMemorySnapshot = typeof HostGpuMemorySnapshot.Type;
+
 export const HostResourcesSnapshot = Schema.Struct({
   sampledAt: NonNegativeInt,
   cpuUtilization: Schema.NullOr(Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 1 }))),
@@ -15,6 +21,7 @@ export const HostResourcesSnapshot = Schema.Struct({
   gpuUtilization: Schema.optionalKey(
     Schema.Array(Schema.NullOr(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 })))),
   ),
+  gpuMemory: Schema.optionalKey(Schema.Array(Schema.NullOr(HostGpuMemorySnapshot))),
 });
 export type HostResourcesSnapshot = typeof HostResourcesSnapshot.Type;
 

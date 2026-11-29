@@ -9,6 +9,9 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "delegate_task",
   "task_status",
   "t3_mesh_catalog",
+  "t3_notify_user",
+  "t3_delegate_async",
+  "t3_delegate_status",
   TOOL_SEARCH,
 ]);
 

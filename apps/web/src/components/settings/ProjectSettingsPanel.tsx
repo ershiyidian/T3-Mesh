@@ -54,6 +54,7 @@ import {
 } from "./ProjectFaviconPickerDialog";
 import { ProjectActionsSettings } from "./ProjectActionsSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
+import { SystemPromptSettings } from "./SystemPromptSettings";
 import {
   defaultProjectIcon,
   hasDefaultProjectIcon,
@@ -692,6 +693,7 @@ function ProjectDetail({
         </SettingsSection>
         <ProjectDefaultsSettings category="project" />
         <ProjectActionsSettings />
+        <SystemPromptSettings />
         {checkoutChoices}
         <SettingsSection title={gt("Danger")}>
           <SettingsRow

@@ -20,6 +20,7 @@ import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import { enqueueUserSteer } from "../mcp/GeminiPiggybackInbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -447,6 +448,28 @@ export const layer: Layer.Layer<
               providerTurnId: input.providerTurnId,
               cause: "The persisted steering message or target run is missing.",
             });
+          }
+          if (run.providerInstanceId === "gemini-web") {
+            const attachmentPaths = message.attachments
+              .map((att) => ("name" in att && typeof att.name === "string" ? att.name : att.id))
+              .filter(Boolean);
+            enqueueUserSteer(input.threadId, {
+              messageId: message.id,
+              text: message.text,
+              attachmentPaths,
+            });
+            return;
+          }
+          if (run.providerInstanceId === "gemini-web") {
+            const attachmentPaths = message.attachments
+              .map((att) => ("name" in att && typeof att.name === "string" ? att.name : att.id))
+              .filter(Boolean);
+            enqueueUserSteer(input.threadId, {
+              messageId: message.id,
+              text: message.text,
+              attachmentPaths,
+            });
+            return;
           }
           const appContext = yield* McpAppModelContext.forProvider(
             mcpAppModelContext,

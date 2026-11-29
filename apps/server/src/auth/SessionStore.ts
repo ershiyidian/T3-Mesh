@@ -1261,6 +1261,9 @@ const make = Effect.gen(function* () {
     sessionId: AuthSessionId,
     proofKeyThumbprint?: string,
   ) {
+    if (sessionId === "local-loopback-session") {
+      return yield* Effect.never;
+    }
     return yield* Effect.scoped(
       Effect.gen(function* () {
         // Subscribe before reading: revocation can race with the WebSocket upgrade.

@@ -1,5 +1,5 @@
 import * as NodeOS from "node:os";
-import type { HostResourcesSnapshot } from "@t3tools/contracts";
+import type { HostGpuMemorySnapshot, HostResourcesSnapshot } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
@@ -71,6 +71,32 @@ function darwinAvailableMemory(output: string): number | null {
 function cgroupNumber(text: string, pattern: RegExp): number | null {
   const value = pattern.exec(text)?.[1];
   return value === undefined ? null : Number(value);
+}
+
+const MIB_BYTES = 1024 * 1024;
+
+function parseGpuUtilization(raw: string | undefined): number | null {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed.length === 0) return null;
+  const usage = Number(trimmed);
+  return Number.isInteger(usage) && usage >= 0 && usage <= 100 ? usage : null;
+}
+
+function parseGpuMemory(
+  usedRaw: string | undefined,
+  totalRaw: string | undefined,
+): HostGpuMemorySnapshot | null {
+  const usedText = usedRaw?.trim() ?? "";
+  const totalText = totalRaw?.trim() ?? "";
+  if (usedText.length === 0 || totalText.length === 0) return null;
+  const usedMiB = Number(usedText);
+  const totalMiB = Number(totalText);
+  if (!Number.isFinite(usedMiB) || !Number.isFinite(totalMiB) || usedMiB < 0 || totalMiB <= 0) {
+    return null;
+  }
+  const totalBytes = Math.round(totalMiB * MIB_BYTES);
+  const usedBytes = Math.min(totalBytes, Math.max(0, Math.round(usedMiB * MIB_BYTES)));
+  return totalBytes > 0 ? { usedBytes, totalBytes } : null;
 }
 
 const make = Effect.fn("makeHostResources")(function* () {
@@ -197,30 +223,44 @@ const make = Effect.fn("makeHostResources")(function* () {
         .string(
           ChildProcess.make(
             "nvidia-smi",
-            ["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            [
+              "--query-gpu=utilization.gpu,memory.used,memory.total",
+              "--format=csv,noheader,nounits",
+            ],
             { stdin: "ignore", stderr: "ignore" },
           ),
         )
         .pipe(
-          Effect.map((output) =>
-            output
+          Effect.map((output) => {
+            const lines = output
               .trim()
               .split(/\r?\n/u)
-              .filter(Boolean)
-              .map((line) => {
-                const usage = Number(line.trim());
-                return Number.isInteger(usage) && usage >= 0 && usage <= 100 ? usage : null;
-              }),
-          ),
+              .filter(Boolean);
+            const gpuUtilization: Array<number | null> = [];
+            const gpuMemory: Array<HostGpuMemorySnapshot | null> = [];
+            for (const line of lines) {
+              const [utilRaw, usedRaw, totalRaw] = line.split(",");
+              gpuUtilization.push(parseGpuUtilization(utilRaw));
+              gpuMemory.push(parseGpuMemory(usedRaw, totalRaw));
+            }
+            return { gpuUtilization, gpuMemory };
+          }),
           Effect.timeout("2 seconds"),
-          Effect.orElseSucceed(() => []),
+          Effect.orElseSucceed(() => ({
+            gpuUtilization: [] as Array<number | null>,
+            gpuMemory: [] as Array<HostGpuMemorySnapshot | null>,
+          })),
         ),
   });
   const read = Cache.get(cache, "host");
   return HostResources.of({
     read,
     readWithGpu: Effect.all([read, Cache.get(gpu, "gpu")], { concurrency: 2 }).pipe(
-      Effect.map(([host, gpuUtilization]) => ({ ...host, gpuUtilization })),
+      Effect.map(([host, { gpuUtilization, gpuMemory }]) => ({
+        ...host,
+        gpuUtilization,
+        ...(gpuMemory.length > 0 ? { gpuMemory } : {}),
+      })),
     ),
   });
 });

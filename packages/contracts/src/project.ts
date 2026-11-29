@@ -161,6 +161,8 @@ export const Project = Schema.Struct({
   projectIcon: Schema.optional(Schema.NullOr(ReceivedProjectIcon)),
   defaultModelSelection: Schema.NullOr(ModelSelection),
   defaultThreadEnvMode: Schema.optional(Schema.NullOr(ThreadEnvMode)),
+  /** Per-project system prompt layered after global ServerSettings.systemPrompt. */
+  systemPrompt: Schema.optional(Schema.NullOr(Schema.String)),
   // Opt-in because background sync performs network I/O and may move the checkout.
   autoPull: Schema.optional(Schema.Boolean),
   scripts: Schema.Array(ProjectScript),

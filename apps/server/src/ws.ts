@@ -2690,7 +2690,20 @@ export const layerWsRpc = (
                   Effect.provide(deviceHostContext),
                 )
               : undefined;
-            const nextPatch = { ...patch, ...(deviceHosts ? { deviceHosts } : {}) };
+            const { peerDisplayNames, ...cleanPatch } = patch;
+            if (peerDisplayNames && Object.keys(peerDisplayNames).length > 0) {
+              const sqlClient = yield* SqlClient.SqlClient;
+              for (const [targetEnvId, rawName] of Object.entries(peerDisplayNames)) {
+                const trimmed = rawName.trim();
+                if (!trimmed) continue;
+                yield* sqlClient`
+                  UPDATE peer_environment_links
+                  SET label = ${trimmed}, local_alias = ${trimmed}
+                  WHERE environment_id = ${targetEnvId}
+                `.pipe(Effect.ignoreCause({ log: true }));
+              }
+            }
+            const nextPatch = { ...cleanPatch, ...(deviceHosts ? { deviceHosts } : {}) };
             const settings = yield* providerInstanceMutation === undefined
               ? serverSettings.updateSettings(nextPatch)
               : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);

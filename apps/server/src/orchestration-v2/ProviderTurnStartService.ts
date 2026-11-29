@@ -61,6 +61,7 @@ import {
   latestNativeContextUsage,
 } from "@t3tools/provider-core/server/handoffBudget";
 import { deliverContextHandoffs, withInlineContext } from "./ContextHandoffDelivery.ts";
+import { registerActiveGeminiThread } from "../mcp/GeminiPiggybackInbox.ts";
 import {
   readProviderSwitchAttachment,
   saveProviderContextAttachment,
@@ -562,7 +563,9 @@ export const layer: Layer.Layer<
           .map((transfer) => transfer.id),
       );
       const isMeshSwitchHandoff = (handoff: OrchestrationV2ContextHandoff) =>
-        handoff.transferId != null && meshSwitchTransferIds.has(handoff.transferId);
+        run.providerInstanceId === MESH_GEMINI_WEB.instanceId ||
+        handoff.toProviderInstanceId === MESH_GEMINI_WEB.instanceId ||
+        (handoff.transferId != null && meshSwitchTransferIds.has(handoff.transferId));
       const isPendingForRun = (
         handoff: OrchestrationV2ContextHandoff,
         anyProviderThread = false,
@@ -2002,7 +2005,10 @@ export const layer: Layer.Layer<
             !compact && !goalCommand && !turnInput.resume && delegationText
               ? { name: "delegation-context.txt", text: delegationText }
               : undefined;
-          const switchHandoffs = effectiveHandoffs.filter(isMeshSwitchHandoff);
+          const switchHandoffs = [
+            ...effectiveHandoffs.filter(isMeshSwitchHandoff),
+            ...retryHandoff.handoffs.filter(isMeshSwitchHandoff),
+          ];
           const nativeThreadId = runningProviderThread.nativeThreadRef?.nativeId ?? undefined;
           const pendingAttachments =
             compact || goalCommand || delegationAttachment !== undefined
@@ -2016,7 +2022,7 @@ export const layer: Layer.Layer<
           const delivery = yield* deliverContextHandoffs({
             handoffs: [
               ...effectiveHandoffs.filter((handoff) => !isMeshSwitchHandoff(handoff)),
-              ...retryHandoff.handoffs,
+              ...retryHandoff.handoffs.filter((handoff) => !isMeshSwitchHandoff(handoff)),
             ],
             deferInline: compact || goalCommand,
             providerThread: runningProviderThread,
@@ -2064,7 +2070,15 @@ export const layer: Layer.Layer<
               ? ""
               : delegationAttachment !== undefined
                 ? `Read the attached ${contextAttachment.name} for background on the delegated task below.`
-                : `Read the attached ${contextAttachment.name} for messages exchanged while this model source was away. Continue from the latest user message below.`;
+                : [
+                    `Read the attached ${contextAttachment.name} for the full uncompressed history exchanged while this model source was away.`,
+                    "recentSummary" in contextAttachment && contextAttachment.recentSummary
+                      ? `\nRecent context (last 2 turns):\n${contextAttachment.recentSummary}`
+                      : "",
+                    "Continue from the latest user message below.",
+                  ]
+                    .filter(Boolean)
+                    .join("\n");
           const context = [delivery.context, sideChatContext, restartNote, attachmentNote]
             .filter((part) => part !== "")
             .join("\n\n");
@@ -2103,6 +2117,9 @@ export const layer: Layer.Layer<
           const requestText =
             turnInput.resume && prompted && userText === "" ? RESUME_PROMPT : userText;
           const text = goalCommand ? userText : withInlineContext(context, requestText);
+          if (run.providerInstanceId === MESH_GEMINI_WEB.instanceId) {
+            registerActiveGeminiThread(projection.thread.id, projection.thread.projectId);
+          }
           const operation =
             turnInput.resume && !prompted && session.resumeTurn !== undefined
               ? session.resumeTurn({ ...resumeInput, messageId: resumeMessage.messageId })

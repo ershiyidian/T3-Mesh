@@ -309,7 +309,7 @@ const make = Effect.gen(function* () {
     const stage = yield* makeScratch(".send-");
     const directory = path.join(stage, "checkpoint");
     const manifest = yield* continuation.exportCheckpoint(
-      { threadId: target.thread_id, directory },
+      { threadId: target.thread_id, directory, includeWorkspace: false },
       run.id,
     );
     const form = new FormData();
