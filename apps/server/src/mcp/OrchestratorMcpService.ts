@@ -3943,21 +3943,37 @@ const make = Effect.gen(function* () {
               `Parent thread belongs to environment ${turnBinding.ownerEnvironmentId} and is not local to this gateway.`,
             );
           }
-          const parentRun = parentRecords
-            ? ThreadManagementService.latestActiveRun(parentRecords)
-            : undefined;
           const expectedParentRunId = turnBinding?.parentRunId ?? (input.parentRunId?.trim() || undefined);
+          const latestRunningRun = parentRecords
+            ? parentRecords.runs
+                .filter((r) => r.status === "running")
+                .toSorted((left, right) => right.ordinal - left.ordinal)[0]
+            : undefined;
+          let parentRun = parentRecords
+            ? (latestRunningRun ?? ThreadManagementService.latestActiveRun(parentRecords))
+            : undefined;
           if (expectedParentRunId && parentRecords) {
             const expectedRun = parentRecords.runs.find((r) => r.id === expectedParentRunId);
-            const supersededByNewerRun =
-              (parentRun !== undefined && parentRun.id !== expectedParentRunId) ||
-              (expectedRun !== undefined &&
-                parentRecords.runs.some((r) => r.ordinal > expectedRun.ordinal));
-            if (supersededByNewerRun) {
-              return yield* failure(
-                "parent_not_active",
-                "Turn binding references a superseded run; start delegation from the active turn.",
-              );
+            if (
+              expectedRun !== undefined &&
+              (expectedRun.status === "running" || expectedRun.status === "queued")
+            ) {
+              // Expected run is still active (even if a newer follow-up run is queued behind it).
+              parentRun = expectedRun;
+            } else {
+              const supersededByNewerRun =
+                (latestRunningRun !== undefined && latestRunningRun.id !== expectedParentRunId) ||
+                (expectedRun !== undefined &&
+                  parentRecords.runs.some(
+                    (r) => r.ordinal > expectedRun.ordinal && r.status !== "queued",
+                  ));
+              if (supersededByNewerRun) {
+                return yield* failure(
+                  "parent_not_active",
+                  "Turn binding references a superseded run; start delegation from the active turn.",
+                );
+              }
+              parentRun = undefined;
             }
           }
           const isCrossProjectTarget = Boolean(
