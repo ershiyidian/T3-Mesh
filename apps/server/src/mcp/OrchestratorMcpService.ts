@@ -3937,24 +3937,28 @@ const make = Effect.gen(function* () {
               .pipe(Effect.orElseSucceed(() => null))
           : null;
         if (parentThreadId) {
-          const parentRun = parentRecords
-            ? ThreadManagementService.latestActiveRun(parentRecords)
-            : undefined;
-          const expectedParentRunId = turnBinding?.parentRunId ?? (input.parentRunId?.trim() || undefined);
-          if (
-            expectedParentRunId &&
-            (!parentRun || parentRun.id !== expectedParentRunId)
-          ) {
-            return yield* failure(
-              "parent_not_active",
-              "Turn binding references a superseded run; start delegation from the active turn.",
-            );
-          }
           if (turnBinding?.ownerEnvironmentId && !parentRecords) {
             return yield* failure(
               "invalid_request",
               `Parent thread belongs to environment ${turnBinding.ownerEnvironmentId} and is not local to this gateway.`,
             );
+          }
+          const parentRun = parentRecords
+            ? ThreadManagementService.latestActiveRun(parentRecords)
+            : undefined;
+          const expectedParentRunId = turnBinding?.parentRunId ?? (input.parentRunId?.trim() || undefined);
+          if (expectedParentRunId && parentRecords) {
+            const expectedRun = parentRecords.runs.find((r) => r.id === expectedParentRunId);
+            const supersededByNewerRun =
+              (parentRun !== undefined && parentRun.id !== expectedParentRunId) ||
+              (expectedRun !== undefined &&
+                parentRecords.runs.some((r) => r.ordinal > expectedRun.ordinal));
+            if (supersededByNewerRun) {
+              return yield* failure(
+                "parent_not_active",
+                "Turn binding references a superseded run; start delegation from the active turn.",
+              );
+            }
           }
           const isCrossProjectTarget = Boolean(
             input.projectId && parentRecords && input.projectId !== parentRecords.thread.projectId,
