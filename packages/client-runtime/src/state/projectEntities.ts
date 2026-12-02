@@ -19,6 +19,7 @@ const EMPTY_PROJECT_INDEX: ReadonlyMap<ProjectId, OrchestrationProjectShell> = n
 
 export function createEnvironmentProjectAtoms(input: {
   readonly catalogValueAtom: Atom.Atom<EnvironmentCatalogState>;
+  readonly additionalEnvironmentIdsAtom?: Atom.Atom<ReadonlyArray<EnvironmentId>>;
   readonly snapshotAtom: (
     environmentId: EnvironmentId,
   ) => Atom.Atom<OrchestrationV2ShellSnapshot | null>;
@@ -26,6 +27,15 @@ export function createEnvironmentProjectAtoms(input: {
     environmentId: EnvironmentId,
   ) => Atom.Atom<Pick<ServerConfig, "scratchWorkspaceRoot"> | null>;
 }) {
+  const allEnvironmentIdsAtom = Atom.make((get): ReadonlyArray<EnvironmentId> => {
+    const ids = new Set<EnvironmentId>(enabledEnvironmentIds(get(input.catalogValueAtom)));
+    if (input.additionalEnvironmentIdsAtom) {
+      for (const environmentId of get(input.additionalEnvironmentIdsAtom)) {
+        ids.add(environmentId);
+      }
+    }
+    return [...ids];
+  }).pipe(Atom.withLabel("environment-project-all-environment-ids"));
   const environmentProjectsAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make(
       (get): ReadonlyArray<OrchestrationProjectShell> =>
@@ -92,7 +102,7 @@ export function createEnvironmentProjectAtoms(input: {
   let previousProjectRefs: ReadonlyArray<ScopedProjectRef> = [];
   const projectRefsAtom = Atom.make((get) => {
     const refs: ScopedProjectRef[] = [];
-    for (const environmentId of enabledEnvironmentIds(get(input.catalogValueAtom))) {
+    for (const environmentId of get(allEnvironmentIdsAtom)) {
       refs.push(...get(environmentProjectRefsAtom(environmentId)));
     }
     if (projectRefsEqual(previousProjectRefs, refs)) {

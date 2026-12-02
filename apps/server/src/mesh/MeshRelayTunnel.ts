@@ -1,3 +1,4 @@
+// @effect-diagnostics globalDate:off
 // @effect-diagnostics nodeBuiltinImport:off -- Opaque authenticated byte-stream relay tunnel (maxRelayHops = 1).
 import * as NodeNet from "node:net";
 import type { ClusterRevocationList, EnvironmentId, RelayTicket } from "@t3tools/contracts";
@@ -14,8 +15,10 @@ export interface RelayTunnelServerOptions {
 export class MeshRelayTunnelServer {
   private readonly server: NodeNet.Server;
   private readonly usedNonces = new Set<string>();
+  private readonly options: RelayTunnelServerOptions;
 
-  constructor(private readonly options: RelayTunnelServerOptions) {
+  constructor(options: RelayTunnelServerOptions) {
+    this.options = options;
     this.server = NodeNet.createServer((clientSocket) => this.handleConnection(clientSocket));
   }
 

@@ -6,6 +6,8 @@ import { BackHandler, Keyboard } from "react-native";
 import { AppBar } from "../../../components/ui/AppBar";
 import { useWorkspaceConnectionState } from "../../../state/workspace";
 import { useHardwareKeyboardCommand } from "../../keyboard/hardwareKeyboardCommands";
+import { MeshNodeStatusModal } from "../../mesh-status/MeshNodeStatusModal";
+import { useAdaptiveWorkspaceLayout } from "../adaptive-workspace-context";
 import { WorkspaceBrandTitle } from "./WorkspaceBrandTitle";
 import { useWorkspaceTabs } from "./WorkspaceTabsContext";
 import {
@@ -17,6 +19,7 @@ export function WorkspaceListHeader(props: WorkspaceListHeaderProps) {
   const gt = useGT();
   const navigation = useNavigation();
   const workspace = useWorkspaceTabs();
+  const { layout } = useAdaptiveWorkspaceLayout();
   const isTabActive = workspace?.isTabActive;
   const homeFocused = useNavigationState((state) => state.routes[state.index]?.name === "Home");
   const listFocused =
@@ -25,6 +28,7 @@ export function WorkspaceListHeader(props: WorkspaceListHeaderProps) {
   const { search, sidebar } = props;
   const onSearchQueryChange = search.onChangeText;
   const [searchOpen, setSearchOpen] = useState(false);
+  const [meshStatusOpen, setMeshStatusOpen] = useState(false);
   const searching = searchOpen || search.value.length > 0;
   const openSearch = () => {
     sidebar?.onRequestVisibility();
@@ -59,34 +63,53 @@ export function WorkspaceListHeader(props: WorkspaceListHeaderProps) {
   }, [closeSearch, searching, listFocused, navigation, isTabActive]);
 
   return (
-    <AppBar
-      title="T3 Code"
-      titleContent={
-        <WorkspaceBrandTitle
-          accessibilityLabel={props.accessibilityLabel}
+    <>
+      <AppBar
+        title="T3 Code"
+        titleContent={
+          <WorkspaceBrandTitle
+            accessibilityLabel={props.accessibilityLabel}
+            onOpenEnvironments={props.onOpenEnvironments}
+          />
+        }
+        actions={
+          layout.usesSplitView
+            ? undefined
+            : [
+                {
+                  accessibilityLabel: "节点状态",
+                  icon: "point.3.connected.trianglepath.dotted",
+                  onPress: () => setMeshStatusOpen(true),
+                },
+              ]
+        }
+        search={{
+          value: search.value,
+          onChangeText: onSearchQueryChange,
+          placeholder: search.placeholder,
+          accessibilityLabel: search.accessibilityLabel,
+          active: searching,
+          onOpen: openSearch,
+          onClose: closeSearch,
+        }}
+        menus={
+          connectionState.hasConnections
+            ? [
+                {
+                  title: gt("Filter threads"),
+                  icon: workspaceListFilterIcon(props.filter.customized),
+                  items: props.filter.items,
+                },
+              ]
+            : undefined
+        }
+      />
+      {meshStatusOpen ? (
+        <MeshNodeStatusModal
+          onClose={() => setMeshStatusOpen(false)}
           onOpenEnvironments={props.onOpenEnvironments}
         />
-      }
-      search={{
-        value: search.value,
-        onChangeText: onSearchQueryChange,
-        placeholder: search.placeholder,
-        accessibilityLabel: search.accessibilityLabel,
-        active: searching,
-        onOpen: openSearch,
-        onClose: closeSearch,
-      }}
-      menus={
-        connectionState.hasConnections
-          ? [
-              {
-                title: gt("Filter threads"),
-                icon: workspaceListFilterIcon(props.filter.customized),
-                items: props.filter.items,
-              },
-            ]
-          : undefined
-      }
-    />
+      ) : null}
+    </>
   );
 }

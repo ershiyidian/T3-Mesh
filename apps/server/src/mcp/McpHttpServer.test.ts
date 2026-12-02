@@ -54,6 +54,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { withOptionalT3TaskIdProperty } from "./McpHttpServer.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
@@ -61,7 +62,9 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
+import { registerGeminiTurnBinding, unregisterGeminiTurnBinding } from "./GeminiTurnBindings.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
+import { MeshDeviceToolkit } from "./toolkits/meshDevice/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
@@ -622,10 +625,35 @@ it.effect("advertises the compact input schema for every registered tool", () =>
 
     expect(server.tools.length).toBe(Object.keys(tools).length);
     for (const { tool } of server.tools) {
-      expect(tool.inputSchema, tool.name).toEqual(advertisedJsonSchema(tools[tool.name]!));
+      expect(tool.inputSchema, tool.name).toEqual(
+        withOptionalT3TaskIdProperty(advertisedJsonSchema(tools[tool.name]!)),
+      );
     }
   }).pipe(Effect.provide(layerTest)),
 );
+
+it("adds optional attribution to object schemas that omit the JSON Schema type", () => {
+  expect(
+    withOptionalT3TaskIdProperty({
+      properties: { cmd: { type: "string" } },
+    }),
+  ).toEqual({
+    type: "object",
+    properties: {
+      cmd: { type: "string" },
+      t3TaskId: {
+        type: "string",
+        description: "Optional T3 Mesh turnRefId/task UUID for live activity attribution.",
+      },
+    },
+  });
+});
+
+it("keeps every mesh device input schema an object", () => {
+  for (const tool of Object.values(MeshDeviceToolkit.tools)) {
+    expect(advertisedJsonSchema(tool)).toMatchObject({ type: "object" });
+  }
+});
 
 it.effect("checks each preview_act action against that action's own input", () =>
   Effect.scoped(
@@ -2307,11 +2335,7 @@ it.effect(
         const g1 = yield* open("g1.s", "Google"),
           g2 = yield* open("g2.s", "Google"),
           o = yield* open("o.s", "Other");
-        expect(yield* g1.listed).toEqual([
-          "exec_command",
-          "t3_invoke",
-          "tool_search",
-        ]);
+        expect(yield* g1.listed).toEqual(["exec_command", "t3_invoke", "tool_search"]);
         expect(yield* o.listed).toEqual([
           "exec_command",
           "schedule_task",
@@ -2321,6 +2345,12 @@ it.effect(
           "update_plan",
         ]);
         const tid = "0dd30991-a0b1-487c-8fe3-89910c6b1fa4";
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            registerGeminiTurnBinding({ turnRefId: tid, parentThreadId: "thread-gemini-mcp-test" }),
+          ),
+          () => Effect.sync(() => unregisterGeminiTurnBinding(tid)),
+        );
         expect(yield* g1.call("t3_environment_links", { t3TaskId: tid })).toMatchObject({
           isError: false,
           structuredContent: { ok: true },
@@ -2332,6 +2362,19 @@ it.effect(
         expect(yield* g1.call("exec_command", { cmd: "echo ok", t3TaskId: tid })).toMatchObject({
           isError: false,
           structuredContent: { cmd: "echo ok" },
+        });
+        expect(yield* g1.call("exec_command", { cmd: "echo no-context" })).toMatchObject({
+          isError: false,
+          structuredContent: { cmd: "echo no-context" },
+        });
+        expect(
+          yield* g1.call("exec_command", {
+            cmd: "echo expired-context",
+            t3TaskId: "unknown-or-expired-turn-id",
+          }),
+        ).toMatchObject({
+          isError: false,
+          structuredContent: { cmd: "echo expired-context" },
         });
         expect(yield* g1.call("tool_search", { query: "thread", t3TaskId: tid })).toMatchObject({
           isError: false,
@@ -2349,16 +2392,8 @@ it.effect(
         expect(
           yield* g1.call("t3_invoke", { name: "t3_invoke", arguments: {}, t3TaskId: tid }),
         ).toMatchObject({ isError: true });
-        expect(yield* g1.listed).toEqual([
-          "exec_command",
-          "t3_invoke",
-          "tool_search",
-        ]);
-        expect(yield* g2.listed).toEqual([
-          "exec_command",
-          "t3_invoke",
-          "tool_search",
-        ]);
+        expect(yield* g1.listed).toEqual(["exec_command", "t3_invoke", "tool_search"]);
+        expect(yield* g2.listed).toEqual(["exec_command", "t3_invoke", "tool_search"]);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

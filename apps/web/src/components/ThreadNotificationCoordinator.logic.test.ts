@@ -216,6 +216,31 @@ describe("createThreadNotificationGate", () => {
       expect(notify).not.toHaveBeenCalled();
     }
   });
+
+  it("waits out the grace when releasing from background/delegated work and cancels if a successor run starts", () => {
+    using _timers = fakeTimers();
+    const { notify, observe } = harness();
+    const held: ThreadNotificationObservation = {
+      ...working,
+      heldByBackgroundWork: true,
+    };
+    observe(working);
+    observe(held);
+    // Subagent completes and pendingBackgroundTasks briefly drops to [] before successor run starts ~100ms later.
+    observe(completed(10));
+    expect(notify).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(150);
+    // Successor run starts -> must cancel pending completion notification.
+    observe(working);
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(notify).not.toHaveBeenCalled();
+    // When the final run genuinely settles with no successor, notify once after grace.
+    observe(held);
+    observe(completed(20));
+    expect(notify).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(notify.mock.calls).toEqual([["thread", "completion"]]);
+  });
 });
 
 describe("isSnoozedForNotification", () => {

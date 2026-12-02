@@ -1,8 +1,9 @@
+// @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { EnvironmentId } from "@t3tools/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vite-plus/test";
 import { assembleMeshBundle } from "../../../../scripts/lib/mesh-bundle.ts";
 import {
   buildSupervisorLaunchSpecs,

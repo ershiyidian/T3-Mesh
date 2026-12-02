@@ -45,3 +45,17 @@ it.each([
   ]);
   expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
 });
+
+it("decouples upstream EAS/OTA identifiers when T3_MESH_SELF_HOSTED=1", async () => {
+  vi.resetModules();
+  vi.stubEnv("APP_VARIANT", "production");
+  vi.stubEnv("T3_MESH_SELF_HOSTED", "1");
+  const config = (await import("./app.config.ts")).default;
+  expect(config.name).toBe("T3 Mesh");
+  expect(config.android?.package).toBe("com.t3mesh.mobile");
+  expect(config.updates?.enabled).toBe(false);
+  expect(config.updates?.url).toBeUndefined();
+  expect(config.owner).toBeUndefined();
+  expect((config.extra as Record<string, unknown>)?.eas).toBeUndefined();
+  expect((config.extra as Record<string, unknown>)?.selfHostedMesh).toBe(true);
+});

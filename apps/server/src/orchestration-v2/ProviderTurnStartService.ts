@@ -35,6 +35,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -62,6 +63,7 @@ import {
 } from "@t3tools/provider-core/server/handoffBudget";
 import { deliverContextHandoffs, withInlineContext } from "./ContextHandoffDelivery.ts";
 import { registerActiveGeminiThread } from "../mcp/GeminiPiggybackInbox.ts";
+import { usesExternalMcpTurnChannel } from "../mcp/GeminiTurnBindings.ts";
 import {
   readProviderSwitchAttachment,
   saveProviderContextAttachment,
@@ -564,7 +566,6 @@ export const layer: Layer.Layer<
       );
       const isMeshSwitchHandoff = (handoff: OrchestrationV2ContextHandoff) =>
         run.providerInstanceId === MESH_GEMINI_WEB.instanceId ||
-        handoff.toProviderInstanceId === MESH_GEMINI_WEB.instanceId ||
         (handoff.transferId != null && meshSwitchTransferIds.has(handoff.transferId));
       const isPendingForRun = (
         handoff: OrchestrationV2ContextHandoff,
@@ -2082,8 +2083,21 @@ export const layer: Layer.Layer<
           const context = [delivery.context, sideChatContext, restartNote, attachmentNote]
             .filter((part) => part !== "")
             .join("\n\n");
-          const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
-          const startInput = noteContinuation ? promptedInput : turnInput;
+          const maybeEnvIdentity = yield* Effect.serviceOption(
+            ServerEnvironment.ServerEnvironmentIdentity,
+          );
+          const maybeServerEnv = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+          const resolvedOwnerEnvId = Option.isSome(maybeEnvIdentity)
+            ? yield* maybeEnvIdentity.value.getEnvironmentId
+            : Option.isSome(maybeServerEnv)
+              ? yield* maybeServerEnv.value.getEnvironmentId
+              : undefined;
+          const enrichedTurnInput =
+            resolvedOwnerEnvId === undefined || turnInput.ownerEnvironmentId !== undefined
+              ? turnInput
+              : { ...turnInput, ownerEnvironmentId: resolvedOwnerEnvId };
+          const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = enrichedTurnInput;
+          const startInput = noteContinuation ? promptedInput : enrichedTurnInput;
           const { resume: _resume, ...contextInput } = startInput;
           const { message: resumeMessage, resume: _resumeIntent, ...resumeInput } = startInput;
           const missedAttachments =
@@ -2117,7 +2131,7 @@ export const layer: Layer.Layer<
           const requestText =
             turnInput.resume && prompted && userText === "" ? RESUME_PROMPT : userText;
           const text = goalCommand ? userText : withInlineContext(context, requestText);
-          if (run.providerInstanceId === MESH_GEMINI_WEB.instanceId) {
+          if (usesExternalMcpTurnChannel(run.providerInstanceId)) {
             registerActiveGeminiThread(projection.thread.id, projection.thread.projectId);
           }
           const operation =

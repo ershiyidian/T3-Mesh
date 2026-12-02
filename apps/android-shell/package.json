@@ -1,0 +1,10 @@
+﻿{
+  "name": "@t3tools/android-shell",
+  "version": "0.1.10",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "sync-web": "node sync-web-dist.mjs",
+    "build:apk": "node sync-web-dist.mjs && ./gradlew :app:assembleRelease"
+  }
+}

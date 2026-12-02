@@ -34,6 +34,15 @@ import {
   ChatGptHandoffState,
 } from "./providerSetup.ts";
 import { MeshCodexApiEnvelope, MeshCodexApiRecipient, MeshCodexApiUpdate } from "./meshCodexApi.ts";
+import {
+  MeshControlPlaneError,
+  MeshNodesListInput,
+  MeshNodesListResult,
+  MeshProviderCatalogInput,
+  MeshProviderRouteCatalog,
+  MeshViewSnapshot,
+  MeshViewSnapshotInput,
+} from "./meshNode.ts";
 import { OrchestratorMcpFailure } from "./orchestratorMcp.ts";
 import * as Schema from "effect/Schema";
 import * as Rpc from "effect/rpc/Rpc";
@@ -559,6 +568,9 @@ export const WS_METHODS = {
   peerLinksLink: "peerLinks.link",
   peerLinksUnlink: "peerLinks.unlink",
   peerLinksAnswerRequest: "peerLinks.answerRequest",
+  meshNodesList: "mesh.nodes.list",
+  meshViewSnapshot: "mesh.view.snapshot",
+  meshProviderCatalogList: "mesh.providerCatalog.list",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -968,6 +980,24 @@ const WsPeerLinksUnlinkRpc = Rpc.make(WS_METHODS.peerLinksUnlink, {
 const WsPeerLinksAnswerRequestRpc = Rpc.make(WS_METHODS.peerLinksAnswerRequest, {
   payload: PeerLinkRequestAnswerInput,
   error: Schema.Union([PeerLinkRequestError, EnvironmentAuthorizationError]),
+});
+
+const WsMeshNodesListRpc = Rpc.make(WS_METHODS.meshNodesList, {
+  payload: MeshNodesListInput,
+  success: MeshNodesListResult,
+  error: Schema.Union([MeshControlPlaneError, EnvironmentAuthorizationError]),
+});
+
+const WsMeshViewSnapshotRpc = Rpc.make(WS_METHODS.meshViewSnapshot, {
+  payload: MeshViewSnapshotInput,
+  success: MeshViewSnapshot,
+  error: Schema.Union([MeshControlPlaneError, EnvironmentAuthorizationError]),
+});
+
+const WsMeshProviderCatalogListRpc = Rpc.make(WS_METHODS.meshProviderCatalogList, {
+  payload: MeshProviderCatalogInput,
+  success: MeshProviderRouteCatalog,
+  error: Schema.Union([MeshControlPlaneError, EnvironmentAuthorizationError]),
 });
 
 // No in-tree caller; installed Swift TestFlight builds still request it.
@@ -2376,6 +2406,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksLinkRpc,
   WsPeerLinksUnlinkRpc,
   WsPeerLinksAnswerRequestRpc,
+  WsMeshNodesListRpc,
+  WsMeshViewSnapshotRpc,
+  WsMeshProviderCatalogListRpc,
   WsServerDiscoverSourceControlRpc,
   WsServerCheckSecretSourceRpc,
   WsServerSearchAcpRegistryRpc,

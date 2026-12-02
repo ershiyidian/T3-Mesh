@@ -1,3 +1,4 @@
+// @effect-diagnostics globalDate:off
 // @effect-diagnostics nodeBuiltinImport:off -- End-to-end idempotency key hashing and deadline propagation.
 import * as NodeCrypto from "node:crypto";
 import type { EnvironmentId } from "@t3tools/contracts";

@@ -15,6 +15,7 @@ import { threadSearchMatchKey } from "@t3tools/client-runtime/state/thread-searc
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import { THREAD_LIST_ROW_LAYOUT } from "./threadListAnimations";
 import { useAtomValue } from "@effect/atom-react";
+import { AsyncResult } from "effect/reactivity";
 import { useMemo, useRef, useState } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 import { GestureDetector, useNativeGesture } from "react-native-gesture-handler";
@@ -26,6 +27,8 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useProjects } from "../../state/entities";
+import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { steadyNavigationThreadShellsAtom } from "../../state/threads";
 import { useThreadSearch } from "../../state/queries";
 import { useThreadListV2ShelfPreferences } from "./use-thread-list-v2-shelf-preferences";
@@ -79,11 +82,18 @@ import {
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
   type ThreadListV2ListItem,
 } from "./threadListV2";
+import {
+  buildBoringSidebarItems,
+  isBoringSidebarFolderThreadItem,
+  isBoringSidebarProjectHeaderItem,
+  type BoringSidebarListItem,
+} from "./boringSidebar";
+import { BoringProjectFolderHeader } from "./BoringSidebarRows";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 
 type SidebarListItem =
-  | ThreadListV2ListItem
+  | BoringSidebarListItem
   | {
       readonly type: "v2-show-more";
       readonly key: string;
@@ -130,6 +140,30 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   const insets = useSafeAreaInsets();
   const { fabClearance, fabSize } = useAndroidControlSizing();
   const projects = useProjects();
+  const preferencesResult = useAtomValue(mobilePreferencesAtom);
+  const savePreferences = useAtomCommand(saveMobilePreferences);
+  const boringSidebarEnabled =
+    !AsyncResult.isSuccess(preferencesResult) ||
+    preferencesResult.value.boringSidebarEnabled !== false;
+  const boringSidebarMultilineRows =
+    AsyncResult.isSuccess(preferencesResult) &&
+    preferencesResult.value.boringSidebarMultilineRows === true;
+  const collapsedProjectGroupsList = AsyncResult.isSuccess(preferencesResult)
+    ? (preferencesResult.value.collapsedProjectGroups ?? [])
+    : [];
+  const collapsedProjectGroups = useMemo(
+    () => new Set(collapsedProjectGroupsList),
+    [collapsedProjectGroupsList],
+  );
+  const toggleProjectFolder = (scopeKey: string) => {
+    const next = new Set(collapsedProjectGroups);
+    if (next.has(scopeKey)) {
+      next.delete(scopeKey);
+    } else {
+      next.add(scopeKey);
+    }
+    void savePreferences({ collapsedProjectGroups: [...next] });
+  };
   const threads = useAtomValue(steadyNavigationThreadShellsAtom);
   const selectedThreadKey = useSidebarRowThreadKey(props.selectedThreadKey);
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
@@ -298,10 +332,24 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     settledShelfExpanded,
     selectedThreadKey,
   });
+  const useBoringFolders =
+    boringSidebarEnabled &&
+    props.searchQuery.trim().length === 0 &&
+    selectedProjectScope === null;
+  const baseListItems: readonly BoringSidebarListItem[] = useBoringFolders
+    ? buildBoringSidebarItems({
+        items: threadListV2Items,
+        projectScopes,
+        projectByKey,
+        collapsedProjectGroups,
+        multilineRows: boringSidebarMultilineRows,
+        noProjectLabel: gt("No project"),
+      })
+    : threadListV2Items;
   const listItems: readonly SidebarListItem[] =
     settledShelfExpanded && threadListV2Layout.hiddenSettledCount > 0
       ? [
-          ...threadListV2Items,
+          ...baseListItems,
           {
             type: "v2-show-more",
             key: "v2-show-more",
@@ -313,7 +361,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                 : {}),
           },
         ]
-      : threadListV2Items;
+      : baseListItems;
 
   const handleSwipeableWillOpen = (methods: SwipeableMethods) => {
     if (openSwipeableRef.current !== methods) {
@@ -366,11 +414,30 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     listEnvironments,
     threadSearchMatchByKey,
     workingShelfEnabled,
+    boringSidebarEnabled,
+    boringSidebarMultilineRows,
+    collapsedProjectGroups,
   };
-  useThreadJumpShortcuts(listItems, handleSelectThread);
+  useThreadJumpShortcuts(threadListV2Items, handleSelectThread);
   const sidebarItemsAreEqual = (previous: SidebarListItem, item: SidebarListItem): boolean => {
     if (isThreadListV2ListItem(previous) && isThreadListV2ListItem(item)) {
       return threadListV2ListItemsAreEqual(previous, item);
+    }
+    if (isBoringSidebarProjectHeaderItem(previous) && isBoringSidebarProjectHeaderItem(item)) {
+      return (
+        previous.scopeKey === item.scopeKey &&
+        previous.title === item.title &&
+        previous.count === item.count &&
+        previous.collapsed === item.collapsed &&
+        previous.project === item.project &&
+        previous.isScratch === item.isScratch
+      );
+    }
+    if (isBoringSidebarFolderThreadItem(previous) && isBoringSidebarFolderThreadItem(item)) {
+      return (
+        previous.multiline === item.multiline &&
+        threadListV2ListItemsAreEqual(previous.threadItem, item.threadItem)
+      );
     }
     if (previous.type === "v2-show-more" && item.type === "v2-show-more") {
       return previous.hiddenCount === item.hiddenCount && previous.state === item.state;
@@ -379,6 +446,82 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
   };
   const renderListItem = ({ item }: { readonly item: SidebarListItem }) => {
     switch (item.type) {
+      case "v2-project-header":
+        return (
+          <BoringProjectFolderHeader
+            title={item.title}
+            count={item.count}
+            collapsed={item.collapsed}
+            project={item.project}
+            isScratch={item.isScratch}
+            onToggle={() => toggleProjectFolder(item.scopeKey)}
+          />
+        );
+      case "v2-folder-thread": {
+        const threadItem = item.threadItem;
+        const thread = threadItem.item.thread;
+        const scopeKey = scopedProjectKey(thread.environmentId, thread.projectId);
+        return (
+          <ThreadListV2Row
+            onNewThreadOnBranch={props.onNewThreadOnBranch}
+            thread={thread}
+            variant={threadItem.item.variant}
+            boring={{ threadItem, multiline: item.multiline }}
+            hasQueuedMessages={threadItem.hasQueuedMessages}
+            snoozed={threadItem.item.snoozed}
+            pinned={threadItem.item.pinned}
+            wokeAt={threadItem.item.wokeAt}
+            snoozePresetMinute={threadItem.snoozePresetMinute ?? ""}
+            snoozeWakeLabelText={threadItem.snoozeWakeLabelText}
+            timeLabel={threadItem.timeLabel}
+            project={projectByKey.get(scopeKey) ?? null}
+            providerInstance={resolveProviderInstance(thread)}
+            providers={providersByEnvironmentId.get(thread.environmentId)}
+            environmentLabel={
+              Object.keys(savedConnectionsById).length > 1
+                ? (savedConnectionsById[thread.environmentId]?.environmentLabel ?? null)
+                : null
+            }
+            environmentMachine={machineByEnvironmentId.get(thread.environmentId)}
+            pane="sidebar"
+            selected={
+              !activeNewTask &&
+              scopedThreadKey(thread.environmentId, thread.id) === selectedThreadKey
+            }
+            fullSwipeWidth={props.width - 20}
+            onSelectThread={handleSelectThread}
+            onOpenThreadPullRequests={handleOpenThreadPullRequests}
+            onDeleteThread={confirmDeleteThread}
+            onArchiveThread={archiveThread}
+            onRenameThread={renameThread}
+            onRegenerateThreadTitle={regenerateThreadTitle}
+            onSettleThread={settleThread}
+            onSnoozeThread={snoozeThread}
+            onUnsnoozeThread={unsnoozeThread}
+            onUnsettleThread={unsettleThread}
+            onPinThread={pinThread}
+            onUnpinThread={unpinThread}
+            onSetThreadAutoSettle={setThreadAutoSettle}
+            settlementSupported={settlementEnvironmentIds.has(thread.environmentId)}
+            snoozeSupported={snoozeEnvironmentIds.has(thread.environmentId)}
+            snoozePresets={snoozePresetsByEnvironmentId.get(thread.environmentId)}
+            pinningSupported={pinningEnvironmentIds.has(thread.environmentId)}
+            autoSettleOptOutSupported={autoSettleOptOutEnvironmentIds.has(thread.environmentId)}
+            titleRegenerationSupported={titleRegenerationEnvironmentIds.has(thread.environmentId)}
+            reorderSupported={
+              threadItem.item.pinned
+                ? pinReorderEnvironmentIds.has(thread.environmentId)
+                : !workingShelfEnabled && activeReorderEnvironmentIds.has(thread.environmentId)
+            }
+            canMoveUp={threadItem.canMoveUp}
+            canMoveDown={threadItem.canMoveDown}
+            onMoveThread={moveThread}
+            onSwipeableClose={handleSwipeableClose}
+            onSwipeableWillOpen={handleSwipeableWillOpen}
+            simultaneousSwipeGesture={sidebarScrollGesture}
+          />
+        );
+      }
       case "v2-pending": {
         const pendingScopeKey = scopedProjectKey(
           item.pendingTask.environmentId,

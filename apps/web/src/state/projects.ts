@@ -5,15 +5,26 @@ import { WS_METHODS } from "@t3tools/contracts";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
+import { meshViewEnvironmentIdsAtom, meshViewSnapshotForEnvironmentAtom } from "./mesh";
 import { environmentShell, environmentSnapshotAtom, expectsPrimaryEnvironment } from "./shell";
 import { parseScopedProjectKey } from "@t3tools/client-runtime/environment";
 import { AVAILABLE_CONNECTION_STATE } from "@t3tools/client-runtime/connection";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { serverEnvironment } from "./server";
 
+const unifiedProjectSnapshotAtom = Atom.family(
+  (environmentId: Parameters<typeof environmentSnapshotAtom>[0]) =>
+    Atom.make(
+      (get) =>
+        get(environmentSnapshotAtom(environmentId)) ??
+        get(meshViewSnapshotForEnvironmentAtom(environmentId)),
+    ).pipe(Atom.withLabel(`web-unified-project-snapshot:${environmentId}`)),
+);
+
 export const environmentProjects = createEnvironmentProjectAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
-  snapshotAtom: environmentSnapshotAtom,
+  additionalEnvironmentIdsAtom: meshViewEnvironmentIdsAtom,
+  snapshotAtom: unifiedProjectSnapshotAtom,
   serverConfigValueAtom: serverEnvironment.configValueAtom,
 });
 export const projectEnvironment = createProjectEnvironmentAtoms(connectionAtomRuntime, {

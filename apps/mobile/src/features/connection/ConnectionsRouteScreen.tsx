@@ -13,6 +13,7 @@ import { LocalEnvironmentList } from "./LocalEnvironmentList";
 import { PullRequestRoutingSettings } from "./PullRequestRoutingSettings";
 import { LinkedEnvironmentsSection } from "./LinkedEnvironmentsSection";
 import { LinkSeveralEnvironmentsAction } from "./LinkSeveralEnvironments";
+import { MeshEdgeSection } from "../mesh-edge/MeshEdgeSection";
 
 export function ConnectionsRouteScreen() {
   const gt = useGT();
@@ -78,6 +79,7 @@ export function ConnectionsRouteScreen() {
             </Fragment>
           ))}
         <PullRequestRoutingSettings />
+        <MeshEdgeSection />
       </ScrollView>
     </View>
   );

@@ -1,6 +1,9 @@
 import {
+  EnvironmentId,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpMeshShellSnapshot,
+  OrchestratorMcpMeshProviderCatalog,
   OrchestrationV2StopWorkflowInput,
   OrchestratorMcpEnvironmentLinkInput,
   OrchestratorMcpEnvironmentLinkResult,
@@ -249,6 +252,39 @@ const ThreadListTool = Tool.make("t3_thread_list", {
   .annotate(Tool.Destructive, false)
   .annotate(Tool.Idempotent, true);
 
+const MeshShellSnapshotTool = Tool.make("t3_mesh_shell_snapshot", {
+  description: "Read this environment's authoritative project and thread shell snapshot for trusted mesh aggregation.",
+  parameters: Schema.Struct({
+    includeArchived: Schema.optionalKey(Schema.Boolean),
+    visitedEnvironmentIds: Schema.optionalKey(Schema.Array(EnvironmentId)),
+    remainingHops: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  }),
+  success: OrchestratorMcpMeshShellSnapshot,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Read mesh shell snapshot")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
+const MeshProviderCatalogTool = Tool.make("t3_mesh_provider_catalog", {
+  description: "List this environment's providers and execution capabilities for trusted mesh routing.",
+  parameters: Schema.Struct({
+    visitedEnvironmentIds: Schema.optionalKey(Schema.Array(EnvironmentId)),
+    remainingHops: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  }),
+  success: OrchestratorMcpMeshProviderCatalog,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Read mesh provider catalog")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true);
+
 const ThreadReadTool = Tool.make("t3_thread_read", {
   description:
     "Read any thread by id. View `messages` (default) or `activity` (all items). Newest first; older: `beforePosition=earlierPosition`; from the start: `afterPosition=-1`, then `nextPosition`. Cut-off text: `itemId`, `textOffset=nextTextOffset`. Reading a child's final result marks it delivered. In your reply, name it as its `link` verbatim.",
@@ -367,8 +403,12 @@ const NotifyUserTool = Tool.make("t3_notify_user", {
     "Send a live Markdown progress update or steer reply directly to the user in T3-Mesh mid-turn without ending your turn.",
   parameters: Schema.Struct({
     message: Schema.String.annotate({ description: "Markdown message shown to the user." }),
+    turnRefId: Schema.optionalKey(Schema.String).annotate({
+      description:
+        "T3 Mesh task/turn reference UUID from your current turn prompt. Required for external Gemini Web turns.",
+    }),
     threadId: Schema.optionalKey(Schema.String).annotate({
-      description: "Optional T3 threadId when running multiple parallel Gemini threads.",
+      description: "Optional explicit T3 threadId when turnRefId is not used.",
     }),
   }),
   success: Schema.Struct({
@@ -378,7 +418,7 @@ const NotifyUserTool = Tool.make("t3_notify_user", {
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies,
+  dependencies: linkDependencies,
 })
   .annotate(Tool.Title, "Notify user mid-turn")
   .annotate(Tool.Readonly, true)
@@ -397,10 +437,14 @@ const DelegateAsyncTool = Tool.make("t3_delegate_async", {
     reasoningEffort: Schema.optionalKey(Schema.String),
     serviceTier: Schema.optionalKey(Schema.String),
     turnRefId: Schema.optionalKey(Schema.String).annotate({
-      description: "Optional T3 Mesh task/turn reference ID to attach this subagent to the active parent thread.",
+      description:
+        "T3 Mesh task/turn reference UUID from your current turn prompt. Required for external Gemini Web turns so subagents attach to the exact parent thread.",
     }),
     parentThreadId: Schema.optionalKey(Schema.String).annotate({
       description: "Optional parent T3 threadId for routing results when running parallel Gemini threads.",
+    }),
+    parentRunId: Schema.optionalKey(Schema.String).annotate({
+      description: "Optional expected active runId on the parent thread (preserved across peer forwarding).",
     }),
   }),
   success: Schema.Struct({
@@ -451,6 +495,8 @@ export const OrchestratorToolkit = Toolkit.make(
   RequestSecretTool,
   CreateThreadsTool,
   ThreadListTool,
+  MeshShellSnapshotTool,
+  MeshProviderCatalogTool,
   ThreadReadTool,
   ThreadUpdateTool,
   ThreadSendTool,

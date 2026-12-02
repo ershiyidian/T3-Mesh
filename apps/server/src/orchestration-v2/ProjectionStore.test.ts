@@ -12042,4 +12042,124 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
     }),
   );
+
+  it.effect(
+    "projects delegatedContinuationPending consistently across SQL and in-memory shells",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const now = DateTime.makeUnsafe("2026-11-30T13:46:48.703Z");
+        const later = DateTime.makeUnsafe("2026-11-30T13:47:03.000Z");
+        const projectId = ProjectId.make("project:delegated-continuation");
+        const threadId = ThreadId.make("thread:delegated-continuation");
+        const runId = RunId.make("run:delegated-continuation:1");
+        const rootNodeId = NodeId.make("node:delegated-continuation:root");
+        const taskId = NodeId.make("node:delegated-continuation:subagent");
+        const messageId = MessageId.make("message:delegated-continuation:1");
+        const providerThreadId = ProviderThreadId.make("provider-thread:delegated-continuation:1");
+
+        yield* store.apply({
+          id: EventId.make("event:delegated-continuation:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: now,
+          payload: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId,
+            title: "Delegated continuation test",
+            providerInstanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: threadId,
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        });
+
+        const baseRun = {
+          id: runId,
+          threadId,
+          ordinal: 1,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId,
+          userMessageId: MessageId.make("message:delegated-continuation:user:1"),
+          rootNodeId,
+          activeAttemptId: null,
+          status: "completed" as const,
+          queuePosition: null,
+          requestedAt: now,
+          startedAt: now,
+          completedAt: now,
+          checkpointId: null,
+          contextHandoffId: null,
+        };
+
+        yield* store.apply({
+          id: EventId.make("event:delegated-continuation:run-pending"),
+          type: "run.created",
+          threadId,
+          runId,
+          occurredAt: now,
+          payload: {
+            ...baseRun,
+            delegatedCompletion: {
+              disposition: "open",
+              nextGeneration: 2,
+              delivery: {
+                generation: 1,
+                messageId,
+                taskIds: [taskId],
+              },
+            },
+          },
+        });
+
+        const pendingShell = yield* store.getThreadShell(threadId);
+        const pendingSnapshotShell = (yield* store.getShellSnapshot()).threads.find(
+          (row) => row.id === threadId,
+        );
+        assert.equal(pendingShell?.delegatedContinuationPending, true);
+        assert.equal(pendingSnapshotShell?.delegatedContinuationPending, true);
+
+        yield* store.apply({
+          id: EventId.make("event:delegated-continuation:run-cleared"),
+          type: "run.updated",
+          threadId,
+          runId,
+          occurredAt: later,
+          payload: {
+            ...baseRun,
+            delegatedCompletion: {
+              disposition: "open",
+              nextGeneration: 2,
+              delivery: null,
+            },
+          },
+        });
+
+        const clearedShell = yield* store.getThreadShell(threadId);
+        const clearedSnapshotShell = (yield* store.getShellSnapshot()).threads.find(
+          (row) => row.id === threadId,
+        );
+        assert.equal(clearedShell?.delegatedContinuationPending, false);
+        assert.equal(clearedSnapshotShell?.delegatedContinuationPending, false);
+      }),
+  );
 });

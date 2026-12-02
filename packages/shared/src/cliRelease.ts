@@ -133,7 +133,8 @@ export function acceptsTrackSwitchRelease(
 
 /** Page until the channel matches; nightlies can push preview/stable releases past the first page. */
 export function cliReleaseIndexPageUrl(page: number): string {
-  return `https://api.github.com/repos/${CLI_RELEASE_REPOSITORY}/releases?per_page=100&page=${page}`;
+  const repo = process.env.T3CODE_REPO?.trim() || CLI_RELEASE_REPOSITORY;
+  return `https://api.github.com/repos/${repo}/releases?per_page=100&page=${page}`;
 }
 
 /** Draft assets are not downloadable. */

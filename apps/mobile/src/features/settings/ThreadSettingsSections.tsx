@@ -45,6 +45,7 @@ export function SettingsLabsRouteScreen() {
         contentContainerClassName="gap-6 px-5 pt-4"
         contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 18) + 18 }}
       >
+        <BoringSidebarSettingsSection />
         <MachineBetaSection
           title={gt("Linked environments")}
           icon="link"
@@ -65,6 +66,45 @@ export function SettingsLabsRouteScreen() {
         />
       </ScrollView>
     </SettingsScreen>
+  );
+}
+
+function BoringSidebarSettingsSection() {
+  const gt = useGT();
+  const savePreferences = useAtomCommand(saveMobilePreferences);
+  const preferences = useAtomValue(mobilePreferencesAtom);
+  const boringSidebarEnabled =
+    !AsyncResult.isSuccess(preferences) || preferences.value.boringSidebarEnabled !== false;
+  const boringSidebarMultilineRows =
+    AsyncResult.isSuccess(preferences) && preferences.value.boringSidebarMultilineRows === true;
+
+  return (
+    <SettingsSection title={gt("Beta")}>
+      <SettingsSwitchRow
+        icon="folder"
+        label={gt("Boring sidebar (group by project)")}
+        subtitle={gt(
+          "Group sidebar threads into project folders. Pinned threads stay at the top, and snoozed or settled threads appear below folders.",
+        )}
+        value={boringSidebarEnabled}
+        onValueChange={(value) => {
+          void savePreferences({ boringSidebarEnabled: value });
+        }}
+      />
+      {boringSidebarEnabled ? (
+        <SettingsSwitchRow
+          icon="line.3.horizontal"
+          label={gt("Two-line folder list")}
+          subtitle={gt(
+            "Show folder threads in two lines: title on the first line, branch, pull request, and agent on the second.",
+          )}
+          value={boringSidebarMultilineRows}
+          onValueChange={(value) => {
+            void savePreferences({ boringSidebarMultilineRows: value });
+          }}
+        />
+      ) : null}
+    </SettingsSection>
   );
 }
 

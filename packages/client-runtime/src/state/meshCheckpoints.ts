@@ -73,9 +73,7 @@ export function createMeshCheckpointEnvironmentAtoms<R, E>(
               }),
             ),
         }).pipe(
-          Effect.flatMap((result) =>
-            Result.isSuccess(result) ? Effect.succeed(result.success) : Effect.fail(result.failure),
-          ),
+          Effect.flatMap(Effect.fromResult),
         ),
     }),
     discard: createEnvironmentCommand(runtime, {

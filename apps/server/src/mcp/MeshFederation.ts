@@ -2,6 +2,7 @@ import {
   CodexNativeTool,
   EnvironmentId,
   HostResourcesSnapshot,
+  MeshDeviceDescriptor,
   MESH_CODEX,
   OrchestratorMcpFailure,
   ProjectId,
@@ -22,6 +23,7 @@ import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import * as MeshDevicePlane from "../mesh/MeshDevicePlane.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
@@ -54,6 +56,7 @@ export const MeshCatalogResultSchema = Schema.Struct({
   gatewayEnvironmentId: EnvironmentId,
   nodes: Schema.Array(MeshCatalogNodeSchema),
   workspaces: Schema.Array(MeshCatalogWorkspaceSchema),
+  devices: Schema.optionalKey(Schema.Array(MeshDeviceDescriptor)),
 });
 export type MeshCatalogResult = typeof MeshCatalogResultSchema.Type;
 
@@ -337,6 +340,7 @@ export const layer = Layer.effect(
         gatewayEnvironmentId: descriptor.environmentId,
         nodes,
         workspaces: formatWorkspaceHandles(rawWorkspaces),
+        devices: MeshDevicePlane.listDevices(),
       };
       return result;
     });

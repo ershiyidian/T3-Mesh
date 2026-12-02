@@ -1,3 +1,4 @@
+// @effect-diagnostics globalDate:off
 import type { EnvironmentId, LamportClock } from "@t3tools/contracts";
 import type { ClusterRoster } from "./ClusterRoster.ts";
 

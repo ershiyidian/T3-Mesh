@@ -1,0 +1,7 @@
+﻿<resources>
+    <style name="Theme.T3MeshShell" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">#09090B</item>
+        <item name="android:statusBarColor">#09090B</item>
+        <item name="android:navigationBarColor">#09090B</item>
+    </style>
+</resources>

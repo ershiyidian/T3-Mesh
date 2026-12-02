@@ -26,6 +26,8 @@
     "build:marketing": "vp run --filter @t3tools/marketing build",
     "build:desktop": "vp run --filter @t3tools/desktop --filter t3 build",
     "build:desktop:bundle": "vp run --filter @t3tools/desktop build:bundle",
+    "build:android:shell": "pnpm --filter @t3tools/web build && node apps/android-shell/sync-web-dist.mjs && cd apps/android-shell && ./gradlew assembleRelease",
+    "sync:android:shell": "pnpm --filter @t3tools/web build && node apps/android-shell/sync-web-dist.mjs",
     "build:resource-monitor": "cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml",
     "typecheck": "vp run -r --cache --concurrency-limit 4 typecheck",
     "tc": "vp run -r --cache --concurrency-limit 4 typecheck",

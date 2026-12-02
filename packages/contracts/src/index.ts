@@ -80,3 +80,5 @@ export * from "./settingsSecretValue.ts";
 export * from "./clientRpcPermissions.ts";
 export * from "./meshBundle.ts";
 export * from "./meshControlPlane.ts";
+export * from "./meshDevice.ts";
+export * from "./meshNode.ts";

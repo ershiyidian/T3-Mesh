@@ -96,6 +96,8 @@ import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
+import * as MeshProviderRemoteClient from "./mesh/MeshProviderRemoteClient.ts";
+import * as MeshProviderRouter from "./mesh/MeshProviderRouter.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as DeviceService from "./device/DeviceService.ts";
@@ -878,6 +880,7 @@ const layerMakeRoutes = Layer.mergeAll(
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
+    ServerHttp.layerMeshProviderRemoteHost,
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,
     speechStreamRouteLayer,
@@ -922,7 +925,13 @@ const layerMakeRoutes = Layer.mergeAll(
   ),
   // Links to other environments, shared by Settings (WebSocket) and agents (/mcp).
   Layer.provide(
-    PeerForwarding.layer.pipe(
+    Layer.merge(
+      PeerForwarding.layer,
+      MeshProviderRouter.layer.pipe(
+        Layer.provide(MeshProviderRemoteClient.layer),
+        Layer.provide(RuntimeLayer.layerProjectService),
+      ),
+    ).pipe(
       Layer.provideMerge(PeerMcpClient.layer),
       Layer.provideMerge(PeerLinks.layer),
     ),

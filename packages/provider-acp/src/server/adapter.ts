@@ -9528,6 +9528,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             prompt: promptParts!.prompt,
                             _meta: {
                               t3ThreadId: turnInput.threadId,
+                              t3RunId: turnInput.runId,
+                              t3ProjectId: turnInput.appThread.projectId,
+                              ...(turnInput.ownerEnvironmentId === undefined
+                                ? {}
+                                : { t3EnvironmentId: turnInput.ownerEnvironmentId }),
                               t3AppRunOrdinal: turnInput.runOrdinal,
                               ...(rewindOrdinal === undefined ? {} : { t3RewindToOrdinal: rewindOrdinal }),
                             },

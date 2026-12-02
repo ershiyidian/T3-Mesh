@@ -119,10 +119,20 @@ function AppBarView(props: AppBarProps & { readonly searchState?: SearchState })
   if (inWorkspace) {
     const menu = props.menus?.[0];
     const icon = typeof menu?.icon === "string" ? menu.icon : menu?.icon.android;
+    const firstAction = actions?.[0];
     return (
       <WorkspaceAppBar
         title={props.title}
         titleContent={props.titleContent}
+        extraAction={
+          firstAction
+            ? {
+                accessibilityLabel: firstAction.accessibilityLabel,
+                icon: firstAction.icon,
+                onPress: firstAction.onPress,
+              }
+            : undefined
+        }
         search={
           search
             ? {

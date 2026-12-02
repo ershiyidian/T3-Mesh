@@ -1,3 +1,4 @@
+// @effect-diagnostics globalDate:off
 import type {
   ClusterRevocationList,
   EnvironmentId,
@@ -29,11 +30,16 @@ export function compareLamportClock(a: LamportClock, b: LamportClock): number {
 export class ClusterRoster {
   private readonly nodes = new Map<EnvironmentId, RosterNodeEntry>();
   private crl: ClusterRevocationList | null = null;
+  private readonly clusterId: string;
+  private readonly caPublicKeyPem: string;
 
   constructor(
-    private readonly clusterId: string,
-    private readonly caPublicKeyPem: string,
-  ) {}
+    clusterId: string,
+    caPublicKeyPem: string,
+  ) {
+    this.clusterId = clusterId;
+    this.caPublicKeyPem = caPublicKeyPem;
+  }
 
   get currentEpoch(): number {
     return this.crl?.payload.clusterEpoch ?? 1;

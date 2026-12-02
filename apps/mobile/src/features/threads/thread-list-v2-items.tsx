@@ -93,7 +93,9 @@ import {
   layoutThreadListV2RowMenuActions,
   threadListV2RowAccessibilityLabel,
   type ThreadListV2Status,
+  type ThreadListV2ThreadListItem,
 } from "./threadListV2";
+import { BoringFolderThreadRow } from "./BoringSidebarRows";
 import { QueuedMessageIcon } from "./queued-message-icon";
 import { shouldRecedeThreadRow } from "./thread-row-emphasis";
 import { ThreadSearchMatchExcerpt } from "./thread-search-match";
@@ -749,6 +751,10 @@ export const ThreadListV2PendingRow = memo(function ThreadListV2PendingRow(props
 export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   readonly thread: EnvironmentThreadShell;
   readonly variant: "card" | "slim";
+  readonly boring?: {
+    readonly threadItem: ThreadListV2ThreadListItem;
+    readonly multiline: boolean;
+  };
   readonly hasQueuedMessages?: boolean;
   readonly snoozed?: boolean;
   readonly pinned?: boolean;
@@ -1668,7 +1674,20 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   );
 
   const rowContent = (close: () => void) =>
-    variant === "card" ? (
+    props.boring ? (
+      <BoringFolderThreadRow
+        threadItem={props.boring.threadItem}
+        multiline={props.boring.multiline}
+        selected={selected}
+        providers={props.providers}
+        providerInstance={props.providerInstance}
+        environmentLabel={props.environmentLabel}
+        onSelectThread={() => {
+          close();
+          selectThread();
+        }}
+      />
+    ) : variant === "card" ? (
       <RowPressable
         key={`${thread.environmentId}:${thread.id}`}
         interactionClassName={rowAppearance.interactionClassName}

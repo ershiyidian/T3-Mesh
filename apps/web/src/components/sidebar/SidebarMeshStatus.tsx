@@ -9,7 +9,13 @@ import { ArrowRightIcon, NetworkIcon, RefreshCwIcon } from "lucide-react";
 import { cn } from "../../lib/utils";
 import { useState } from "react";
 
-import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
+import { useAtomValue } from "@effect/atom-react";
+import { useEnvironments } from "../../state/environments";
+import {
+  meshEntryEnvironmentIdAtom,
+  meshEnvironment,
+  meshViewUnavailableEnvironmentsAtom,
+} from "../../state/mesh";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
@@ -134,16 +140,22 @@ function DirectNodeResources({ environmentId }: { readonly environmentId: Enviro
 function MeshStatusContent({ close }: { readonly close: () => void }) {
   const gt = useGT();
   const { environments } = useEnvironments();
-  const primary = usePrimaryEnvironmentId();
-  const canReadLinks = useEnvironmentScope(primary, AuthAccessReadScope);
+  const meshEntryId = useAtomValue(meshEntryEnvironmentIdAtom);
+  const unavailableViewEnvironments = useAtomValue(meshViewUnavailableEnvironmentsAtom);
+  const canReadLinks = useEnvironmentScope(meshEntryId, AuthAccessReadScope);
+  const meshNodes = useEnvironmentQuery(
+    meshEntryId !== null && canReadLinks
+      ? meshEnvironment.list({ environmentId: meshEntryId, input: {} })
+      : null,
+  );
   const knownLinks = useEnvironmentQuery(
-    primary !== null && canReadLinks
-      ? peerLinkEnvironment.list({ environmentId: primary, input: {} })
+    meshEntryId !== null && canReadLinks
+      ? peerLinkEnvironment.list({ environmentId: meshEntryId, input: {} })
       : null,
   );
   const links = useEnvironmentQuery(
-    primary !== null && canReadLinks
-      ? peerLinkEnvironment.list({ environmentId: primary, input: { includeResources: true } })
+    meshEntryId !== null && canReadLinks
+      ? peerLinkEnvironment.list({ environmentId: meshEntryId, input: { includeResources: true } })
       : null,
   );
   const statusLabel = {
@@ -154,10 +166,13 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
   };
   type NodeStatus = keyof typeof statusLabel;
   const nodes = new Map<
-    EnvironmentId,
+    string,
     {
       label: string;
       direct: boolean;
+      environmentId?: EnvironmentId;
+      kind: "server" | "mobile-edge";
+      subtitle?: string;
       status: NodeStatus;
       resources?: HostResourcesSnapshot;
     }
@@ -167,10 +182,15 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
       {
         label: environment.label,
         direct: environment.connection.phase === "connected",
+        environmentId: environment.environmentId,
+        kind: "server" as const,
         status:
           environment.connection.phase === "connected"
             ? "reachable"
-            : !links.data && !knownLinks.data && (links.isPending || knownLinks.isPending)
+            : !meshNodes.data &&
+                !links.data &&
+                !knownLinks.data &&
+                (meshNodes.isPending || links.isPending || knownLinks.isPending)
               ? "checking"
               : "offline",
       },
@@ -182,6 +202,8 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
     nodes.set(link.environmentId, {
       label: link.label,
       direct: current?.direct ?? false,
+      environmentId: link.environmentId,
+      kind: "server",
       status: current?.direct
         ? "reachable"
         : link.status === "expired"
@@ -192,10 +214,41 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
       ...(link.resources === undefined ? {} : { resources: link.resources }),
     });
   }
+  for (const node of meshNodes.data?.nodes ?? []) {
+    const key = node.environmentId ?? node.nodeId;
+    const current = nodes.get(key);
+    const status: NodeStatus =
+      current?.direct || node.presence === "online"
+        ? "reachable"
+        : node.presence === "asleep-pushable"
+          ? "expired"
+          : "offline";
+    const subtitle =
+      node.kind === "mobile-edge"
+        ? [node.platform, node.model, node.osVersion ? `OS ${node.osVersion}` : undefined]
+            .filter(Boolean)
+            .join(" · ")
+        : undefined;
+    const resources = node.resources ?? current?.resources;
+    nodes.set(key, {
+      label: current?.label ?? node.label,
+      direct: current?.direct ?? false,
+      ...(node.environmentId ? { environmentId: node.environmentId } : {}),
+      kind: node.kind,
+      ...(subtitle ? { subtitle } : {}),
+      status,
+      ...(resources ? { resources } : {}),
+    });
+  }
   const ordered = [...nodes.entries()].toSorted(([, a], [, b]) =>
     a.status !== b.status ? (a.status === "reachable" ? -1 : 1) : a.label.localeCompare(b.label),
   );
   const online = ordered.filter(([, n]) => n.status === "reachable").length;
+  const isRefreshing = meshNodes.isPending || links.isPending;
+  const refreshAll = () => {
+    meshNodes.refresh();
+    links.refresh();
+  };
   return (
     <div className="min-w-0">
       <div className="flex items-center justify-between gap-2 border-b border-border/60 px-2 pb-1.5">
@@ -216,15 +269,15 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
           size="icon-xs"
           variant="ghost"
           aria-label={gt("Refresh")}
-          disabled={!canReadLinks || links.isPending}
-          onClick={() => links.refresh()}
+          disabled={!canReadLinks || isRefreshing}
+          onClick={refreshAll}
         >
-          <RefreshCwIcon className={cn("size-3.5", links.isPending && "animate-spin")} />
+          <RefreshCwIcon className={cn("size-3.5", isRefreshing && "animate-spin")} />
         </Button>
       </div>
       <ul className="max-h-[420px] divide-y divide-border/50 overflow-auto">
-        {ordered.map(([environmentId, node]) => (
-          <li key={environmentId} className="flex flex-col gap-0.5 px-2 py-1.5">
+        {ordered.map(([nodeKey, node]) => (
+          <li key={nodeKey} className="flex flex-col gap-0.5 px-2 py-1.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-1.5">
                 <ConnectionStatusDot
@@ -237,6 +290,11 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
                   }
                 />
                 <span className="truncate text-xs font-medium text-foreground">{node.label}</span>
+                {node.kind === "mobile-edge" ? (
+                  <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-3xs text-muted-foreground">
+                    mobile
+                  </span>
+                ) : null}
               </div>
               <span
                 className={cn(
@@ -251,10 +309,14 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
                 {statusLabel[node.status]}
               </span>
             </div>
-            {node.resources ? (
+            {node.subtitle ? (
+              <div className="pl-3.5 text-3xs leading-tight text-muted-foreground/80">
+                {node.subtitle}
+              </div>
+            ) : node.resources ? (
               <ResourceValues data={node.resources} />
-            ) : node.direct ? (
-              <DirectNodeResources environmentId={environmentId} />
+            ) : node.direct && node.environmentId ? (
+              <DirectNodeResources environmentId={node.environmentId} />
             ) : node.status === "reachable" ? (
               <ResourceValues data={null} />
             ) : null}
@@ -267,6 +329,11 @@ function MeshStatusContent({ close }: { readonly close: () => void }) {
         </p>
       ) : null}
       {links.error ? <p className="px-2 py-1 text-xs text-destructive">{links.error}</p> : null}
+      {unavailableViewEnvironments.length > 0 ? (
+        <p className="px-2 py-1 text-2xs text-warning tabular-nums">
+          {statusLabel.offline}: {unavailableViewEnvironments.length}
+        </p>
+      ) : null}
       <div className="mt-1 flex items-center justify-between border-t border-border/60 px-2 pt-1.5">
         <span className="text-2xs text-muted-foreground tabular-nums">
           {online}/{ordered.length}

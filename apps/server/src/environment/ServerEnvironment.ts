@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFs from "node:fs";
 import {
   EnvironmentId,

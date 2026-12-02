@@ -9,6 +9,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -488,17 +489,16 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
               yield* Effect.gen(function* () {
                 const records = yield* threadManagement.value.getThreadRecords(
                   activeTid as ThreadId,
-                  ["thread"],
+                  [],
                 );
                 if (
                   records.thread.primaryWorkspace === undefined &&
                   (records.thread.additionalWorkspaces?.length ?? 0) === 0
                 ) {
+                  const nowMs = yield* Clock.currentTimeMillis;
                   yield* threadManagement.value.dispatch({
                     type: "thread.metadata.update",
-                    createdBy: "agent",
-                    creationSource: "mcp",
-                    commandId: CommandId.make(`mcp:auto-workspace:${Date.now()}`),
+                    commandId: CommandId.make(`mcp:auto-workspace:${nowMs}`),
                     threadId: records.thread.id,
                     additionalWorkspaces: [
                       {

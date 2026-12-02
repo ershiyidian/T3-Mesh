@@ -1,8 +1,11 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off
+import * as crypto from "node:crypto";
 import * as Mime from "effect/http/Mime";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
+  MeshDeviceDescriptor,
 } from "@t3tools/contracts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import { injectMcpAppCookieBootstrap, injectMcpAppThemeBootstrap } from "@t3tools/shared/mcpApp";
@@ -14,6 +17,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Queue from "effect/Queue";
@@ -33,9 +37,25 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import { OtlpTracer, OtlpSerialization } from "effect/observability";
 
 import * as ServerConfig from "./config.ts";
-import { popProgressNotes, popReturnedSteers } from "./mcp/GeminiPiggybackInbox.ts";
-import { subscribeMcpActivity } from "./mcp/McpActivityBus.ts";
 import {
+  configureGeminiPiggybackPersistence,
+  popProgressNotes,
+  popReturnedSteers,
+} from "./mcp/GeminiPiggybackInbox.ts";
+import {
+  configureMcpActivityPersistence,
+  subscribeMcpActivityWithReplay,
+} from "./mcp/McpActivityIngress.ts";
+import {
+  configureNatsMeshPlane,
+  getNatsMeshStatus,
+  setMeshDeviceReplicationHandler,
+} from "./mesh/NatsMeshPlane.ts";
+import * as MeshDevicePlane from "./mesh/MeshDevicePlane.ts";
+import * as MeshProviderRemoteHost from "./mesh/MeshProviderRemoteHost.ts";
+import {
+  configureGeminiTurnBindingsPersistence,
+  GeminiTurnBindingConflictError,
   registerGeminiTurnBinding,
   unregisterGeminiTurnBinding,
 } from "./mcp/GeminiTurnBindings.ts";
@@ -290,6 +310,13 @@ export const layerHttpCompression = HttpRouter.middleware(HttpMiddleware.compres
 export const layerBrowserApiCors = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
+    const path = yield* Path.Path;
+    configureGeminiTurnBindingsPersistence(path.join(config.stateDir, "gemini-turn-bindings.json"));
+    configureMcpActivityPersistence(path.join(config.stateDir, "mcp-activity-log.ndjson"));
+    configureNatsMeshPlane(config.stateDir);
+    MeshDevicePlane.configureMeshDevicePlane(config.stateDir);
+    setMeshDeviceReplicationHandler(MeshDevicePlane.applyReplicatedMeshDevice);
+    configureGeminiPiggybackPersistence(path.join(config.stateDir, "gemini-piggyback-inbox.json"));
     const devOrigin = config.devUrl?.origin;
     // Credentialed dev requests need explicit Vite/Electron origins; packaged desktop uses the default wildcard.
     const cors = HttpMiddleware.cors({
@@ -371,6 +398,11 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
 
 class DecodeOtlpTraceRecordsError extends Schema.TaggedError<DecodeOtlpTraceRecordsError>()(
   "DecodeOtlpTraceRecordsError",
+  { cause: Schema.Defect() },
+) {}
+
+class GeminiTurnBindingRequestError extends Schema.TaggedError<GeminiTurnBindingRequestError>()(
+  "GeminiTurnBindingRequestError",
   { cause: Schema.Defect() },
 ) {}
 
@@ -647,7 +679,13 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
       return HttpServerResponse.text("Bad Request", { status: 400 });
     }
 
+    if (url.value.pathname.startsWith("/api/mesh/")) {
+      const response = yield* handleMeshDeviceRequest();
+      if (response !== null) return response;
+    }
+
     if (url.value.pathname === "/api/gemini-piggyback") {
+      yield* authenticateMcpGatewayBridgeRequest(AuthOrchestrationReadScope);
       const threadId = url.value.searchParams.get("threadId") ?? "";
       if (!threadId) {
         return HttpServerResponse.jsonUnsafe({ returnedSteers: [], progressNotes: [] });
@@ -659,23 +697,46 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
     }
 
     if (url.value.pathname === "/api/mcp/activity-stream") {
+      yield* authenticateMcpGatewayBridgeRequest(AuthOrchestrationReadScope);
       const filterClientLabel = url.value.searchParams.get("clientLabel")?.trim() || null;
       const filterTaskId = url.value.searchParams.get("taskId")?.trim() || null;
       const strictTaskId = url.value.searchParams.get("strictTaskId") === "1";
       const filterWorkspace = url.value.searchParams.get("workspace")?.trim() || null;
+      const lastEventIdHeader = request.headers["last-event-id"];
+      const rawCursor =
+        (typeof lastEventIdHeader === "string" ? lastEventIdHeader.trim() : "") ||
+        (url.value.searchParams.get("afterSeq")?.trim() ?? "");
+      const parsedCursor = /^\d+$/.test(rawCursor) ? Number(rawCursor) : Number.NaN;
+      // When a client connects with Last-Event-ID / afterSeq, replay persisted events after that seq.
+      // Even on a fresh task-scoped connection (filterTaskId set), replay from 0 so tools started
+      // slightly before SSE connected are never missed.
+      const afterSeq =
+        Number.isSafeInteger(parsedCursor) && parsedCursor >= 0
+          ? parsedCursor
+          : filterTaskId
+            ? 0
+            : null;
       const encoder = new TextEncoder();
       const sseStream = Stream.callback<Uint8Array>((queue) =>
         Effect.gen(function* () {
           Queue.offerUnsafe(queue, encoder.encode(": connected\n\n"));
-          const unsubscribe = subscribeMcpActivity((event) => {
-            if (filterClientLabel && event.clientLabel !== filterClientLabel) return;
-            if (filterTaskId) {
-              if (strictTaskId && event.taskId !== filterTaskId) return;
-              if (!strictTaskId && event.taskId && event.taskId !== filterTaskId) return;
-            }
-            if (filterWorkspace && event.workspace && event.workspace !== filterWorkspace) return;
-            Queue.offerUnsafe(queue, encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
-          });
+          const unsubscribe = subscribeMcpActivityWithReplay(
+            {
+              afterSeq,
+              filter: {
+                clientLabel: filterClientLabel,
+                taskId: filterTaskId,
+                strictTaskId,
+                workspace: filterWorkspace,
+              },
+            },
+            (event) => {
+              Queue.offerUnsafe(
+                queue,
+                encoder.encode(`id: ${event.seq}\ndata: ${JSON.stringify(event)}\n\n`),
+              );
+            },
+          );
           yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
           yield* Effect.forkScoped(
             Effect.forever(
@@ -697,85 +758,6 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
           Connection: "keep-alive",
         },
       });
-    }
-
-    if (url.value.pathname === "/api/mcp/turn-bindings") {
-      const remoteAddr = Option.getOrUndefined(request.remoteAddress) ?? "";
-      const isLocalSocket =
-        remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1";
-      if (!isLocalSocket) {
-        yield* authenticateRawRouteWithScope(AuthOrchestrationOperateScope);
-      }
-      if (request.method === "POST") {
-        const body = yield* request.json.pipe(Effect.orElseSucceed(() => null));
-        if (
-          body &&
-          typeof body === "object" &&
-          typeof (body as Record<string, unknown>).turnRefId === "string" &&
-          typeof (body as Record<string, unknown>).parentThreadId === "string"
-        ) {
-          const rec = body as Record<string, unknown>;
-          const binding = registerGeminiTurnBinding({
-            turnRefId: rec.turnRefId as string,
-            parentThreadId: rec.parentThreadId as string,
-            ownerEnvironmentId:
-              typeof rec.ownerEnvironmentId === "string" ? rec.ownerEnvironmentId : null,
-            parentRunId: typeof rec.parentRunId === "string" ? rec.parentRunId : null,
-            projectId: typeof rec.projectId === "string" ? rec.projectId : null,
-            providerInstanceId:
-              typeof rec.providerInstanceId === "string" ? rec.providerInstanceId : null,
-          });
-          return HttpServerResponse.jsonUnsafe({ ok: true, binding });
-        }
-        return HttpServerResponse.jsonUnsafe(
-          { ok: false, error: "turnRefId and parentThreadId are required" },
-          { status: 400 },
-        );
-      }
-      if (request.method === "DELETE") {
-        const turnRefId = url.value.searchParams.get("turnRefId")?.trim() || "";
-        if (turnRefId) unregisterGeminiTurnBinding(turnRefId);
-        return HttpServerResponse.jsonUnsafe({ ok: true });
-      }
-      return HttpServerResponse.text("Method Not Allowed", { status: 405 });
-    }
-
-    if (url.value.pathname === "/api/mesh/config-sync") {
-      const remoteAddr = Option.getOrUndefined(request.remoteAddress) ?? "";
-      const isLocalSocket =
-        remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1";
-      if (!isLocalSocket) {
-        yield* authenticateRawRouteWithScope(AuthOrchestrationOperateScope);
-      }
-      if (request.method === "GET") {
-        return HttpServerResponse.jsonUnsafe({
-          ok: true,
-          state: getHubClusterFieldSyncState(),
-        });
-      }
-      if (request.method === "POST") {
-        const body = yield* request.json.pipe(Effect.orElseSucceed(() => null));
-        if (
-          body &&
-          typeof body === "object" &&
-          (body as Record<string, unknown>).version === 2 &&
-          typeof (body as Record<string, unknown>).clusterId === "string" &&
-          typeof (body as Record<string, unknown>).fields === "object" &&
-          (body as Record<string, unknown>).fields !== null
-        ) {
-          const merged = applyIncomingClusterFieldSync(body as ClusterFieldSyncState);
-          return HttpServerResponse.jsonUnsafe({
-            ok: true,
-            changedFields: merged.changedFields,
-            state: merged.state,
-          });
-        }
-        return HttpServerResponse.jsonUnsafe(
-          { ok: false, error: "Invalid ClusterFieldSyncState payload" },
-          { status: 400 },
-        );
-      }
-      return HttpServerResponse.text("Method Not Allowed", { status: 405 });
     }
 
     const config = yield* ServerConfig.ServerConfig;
@@ -929,8 +911,443 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
   }),
 );
 
+const isDirectLoopbackRequest = (request: HttpServerRequest.HttpServerRequest): boolean => {
+  const remoteAddr = Option.getOrUndefined(request.remoteAddress) ?? "";
+  const isLoopbackIp =
+    remoteAddr === "127.0.0.1" || remoteAddr === "::1" || remoteAddr === "::ffff:127.0.0.1";
+  if (!isLoopbackIp) return false;
+  // Tailscale Funnel / reverse proxies terminate TLS locally and forward to 127.0.0.1 with
+  // forwarding headers; never treat proxied public requests as trusted loopback.
+  const proxyHeaders = [
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+    "tailscale-user-login",
+    "cf-connecting-ip",
+  ] as const;
+  return !proxyHeaders.some((header) => {
+    const value = request.headers[header];
+    return typeof value === "string" && value.trim().length > 0;
+  });
+};
+
+const handleMeshDeviceRequest = Effect.fn("http.handleMeshDeviceRequest")(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const url = HttpServerRequest.toURL(request);
+  if (Option.isNone(url)) return HttpServerResponse.text("Bad Request", { status: 400 });
+  const path = url.value.pathname;
+  const requestDeviceId = path.match(/^\/api\/mesh\/devices\/([^/]+)/)?.[1];
+  const deviceId = requestDeviceId ? decodeURIComponent(requestDeviceId) : "";
+  const rawToken = request.headers["x-t3-device-token"];
+  const authorization = request.headers.authorization;
+  const deviceToken =
+    typeof rawToken === "string"
+      ? rawToken.trim()
+      : typeof authorization === "string" && authorization.startsWith("Bearer ")
+        ? authorization.slice(7).trim()
+        : "";
+  const isDeviceAuthed = (id: string) => MeshDevicePlane.authenticateDevice(id, deviceToken);
+  const authenticateManager = Effect.fnUntraced(function* (
+    scope: typeof AuthOrchestrationReadScope | typeof AuthOrchestrationOperateScope,
+    allowDevice = false,
+  ) {
+    if (isDirectLoopbackRequest(request)) return;
+    if (allowDevice && MeshDevicePlane.authenticateAnyDevice(deviceToken)) return;
+    const serverAuth = yield* Effect.serviceOption(EnvironmentAuth.EnvironmentAuth);
+    if (Option.isNone(serverAuth)) return yield* failEnvironmentAuthInvalid("missing_credential");
+    const session = yield* serverAuth.value.authenticateHttpRequest(request).pipe(
+      Effect.catchIf(EnvironmentAuth.isServerAuthCredentialError, (error) =>
+        failEnvironmentAuthInvalid(
+          EnvironmentAuth.serverAuthCredentialReason(error),
+          EnvironmentAuth.serverAuthDpopFailureReason(error),
+        ),
+      ),
+      Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
+        failEnvironmentInternal("internal_error", error),
+      ),
+    );
+    if (!session.scopes.includes(scope)) return yield* failEnvironmentScopeRequired(scope);
+  });
+  const json = (payload: unknown, status = 200) =>
+    HttpServerResponse.jsonUnsafe(payload, { status });
+  class DeviceRouteFailure extends Schema.TaggedError<DeviceRouteFailure>()("DeviceRouteFailure", {
+    cause: Schema.Defect(),
+  }) {}
+  const run = <A>(effect: Promise<A>) =>
+    Effect.tryPromise({
+      try: () => effect,
+      catch: (cause) => new DeviceRouteFailure({ cause }),
+    }).pipe(
+      Effect.map((value) => json(value)),
+      Effect.orElseSucceed(() => json({ ok: false, error: "Device operation failed" }, 400)),
+    );
+  if (path === "/api/mesh/bootstrap" && request.method === "GET") {
+    yield* authenticateManager(AuthOrchestrationReadScope, true);
+    const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+    const descriptor = Option.isSome(environment)
+      ? yield* environment.value.getDescriptor
+      : { environmentId: "local", label: "local" };
+    const gateways = MeshDevicePlane.getBootstrapGateways(
+      descriptor.environmentId,
+      descriptor.label,
+      url.value.origin,
+      getNatsMeshStatus().connected
+        ? new Set(getNatsMeshStatus().onlineNodes.map((node) => node.nodeId))
+        : undefined,
+    );
+    return json({ ok: true, gatewayEnvironmentId: descriptor.environmentId, gateways });
+  }
+  if (path === "/api/mesh/devices/register" && request.method === "POST") {
+    const body = yield* request.json.pipe(Effect.orElseSucceed(() => null));
+    const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+    const authedOnlyByDeviceToken =
+      !isDirectLoopbackRequest(request) &&
+      typeof rec.deviceId === "string" &&
+      isDeviceAuthed(rec.deviceId);
+    if (
+      !isDirectLoopbackRequest(request) &&
+      !authedOnlyByDeviceToken
+    )
+      yield* authenticateManager(AuthOrchestrationOperateScope);
+    if (typeof rec.label !== "string" || (rec.platform !== "android" && rec.platform !== "ios")) {
+      return json({ ok: false, error: "label and a valid platform are required" }, 400);
+    }
+    const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+    const descriptor = Option.isSome(environment)
+      ? yield* environment.value.getDescriptor
+      : { environmentId: "local", label: "local" };
+    const registered = yield* Effect.tryPromise({
+      try: () =>
+        MeshDevicePlane.registerDevice({
+          label: rec.label as string,
+          platform: rec.platform as "android" | "ios",
+          ...(typeof rec.deviceId === "string" ? { deviceId: rec.deviceId } : {}),
+          ...(typeof rec.model === "string" ? { model: rec.model } : {}),
+          ...(typeof rec.osVersion === "string" ? { osVersion: rec.osVersion } : {}),
+          ...(typeof rec.appVersion === "string" ? { appVersion: rec.appVersion } : {}),
+          ...(Array.isArray(rec.capabilities)
+            ? { capabilities: rec.capabilities as MeshDeviceDescriptor["capabilities"] }
+            : {}),
+          ...(Array.isArray(rec.grantedScopes)
+            ? { grantedScopes: rec.grantedScopes as MeshDeviceDescriptor["grantedScopes"] }
+            : {}),
+          ...(rec.pushChannel && typeof rec.pushChannel === "object"
+            ? { pushChannel: rec.pushChannel as NonNullable<MeshDeviceDescriptor["pushChannel"]> }
+            : {}),
+        }, { allowScopeExpansion: !authedOnlyByDeviceToken }),
+      catch: (cause) => new DeviceRouteFailure({ cause }),
+    }).pipe(Effect.result);
+    if (Result.isFailure(registered))
+      return json({ ok: false, error: String(registered.failure) }, 400);
+    return json({
+      ok: true,
+      ...registered.success,
+      gateways: MeshDevicePlane.getBootstrapGateways(
+        descriptor.environmentId,
+        descriptor.label,
+        url.value.origin,
+        getNatsMeshStatus().connected
+          ? new Set(getNatsMeshStatus().onlineNodes.map((node) => node.nodeId))
+          : undefined,
+      ),
+    });
+  }
+  if (path === "/api/mesh/devices" && request.method === "GET") {
+    yield* authenticateManager(AuthOrchestrationReadScope);
+    return json({ ok: true, devices: MeshDevicePlane.listDevices() });
+  }
+  if (!deviceId) return null;
+  if (path === `/api/mesh/devices/${requestDeviceId}/revoke` && request.method === "POST") {
+    yield* authenticateManager(AuthOrchestrationOperateScope);
+    return yield* run(
+      MeshDevicePlane.revokeDevice(deviceId).then((revoked) => ({ ok: true, revoked })),
+    );
+  }
+  if (!isDeviceAuthed(deviceId)) return json({ ok: false, error: "Invalid device token" }, 401);
+  if (path === `/api/mesh/devices/${requestDeviceId}/heartbeat` && request.method === "POST") {
+    const body = yield* request.json.pipe(Effect.orElseSucceed(() => null));
+    const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+    return yield* run(
+      MeshDevicePlane.heartbeatDevice(deviceId, {
+        ...(typeof rec.label === "string" ? { label: rec.label } : {}),
+        ...(typeof rec.model === "string" ? { model: rec.model } : {}),
+        ...(typeof rec.osVersion === "string" ? { osVersion: rec.osVersion } : {}),
+        ...(typeof rec.appVersion === "string" ? { appVersion: rec.appVersion } : {}),
+        ...(Array.isArray(rec.capabilities)
+          ? { capabilities: rec.capabilities as MeshDeviceDescriptor["capabilities"] }
+          : {}),
+        ...(Array.isArray(rec.grantedScopes)
+          ? { grantedScopes: rec.grantedScopes as MeshDeviceDescriptor["grantedScopes"] }
+          : {}),
+        ...(rec.pushChannel && typeof rec.pushChannel === "object"
+          ? { pushChannel: rec.pushChannel as NonNullable<MeshDeviceDescriptor["pushChannel"]> }
+          : {}),
+      }).then(async (heartbeat) => {
+        const device =
+          rec.presence === "asleep-pushable" || rec.presence === "offline"
+            ? await MeshDevicePlane.setDeviceAsleep(deviceId)
+            : heartbeat;
+        return { ok: true, device, pendingCommands: MeshDevicePlane.pendingCommands(deviceId) };
+      }),
+    );
+  }
+  if (
+    path === `/api/mesh/devices/${requestDeviceId}/commands/pending` &&
+    request.method === "GET"
+  ) {
+    return json({ ok: true, commands: MeshDevicePlane.pendingCommands(deviceId) });
+  }
+  if (path === `/api/mesh/devices/${requestDeviceId}/stream` && request.method === "GET") {
+    const nowOnline = yield* Effect.tryPromise({
+      try: () => MeshDevicePlane.heartbeatDevice(deviceId, {}),
+      catch: (cause) => new DeviceRouteFailure({ cause }),
+    }).pipe(Effect.result);
+    if (Result.isFailure(nowOnline))
+      return json({ ok: false, error: String(nowOnline.failure) }, 401);
+    const encoder = new TextEncoder();
+    const stream = Stream.callback<Uint8Array>((queue) =>
+      Effect.gen(function* () {
+        Queue.offerUnsafe(queue, encoder.encode(": connected\n\n"));
+        const push = (event: string, value: unknown) =>
+          Queue.offerUnsafe(
+            queue,
+            encoder.encode(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`),
+          );
+        const unsubscribe = MeshDevicePlane.subscribeCommands(deviceId, (command) => {
+          push("command", command);
+          void MeshDevicePlane.markCommandDispatched(deviceId, command.commandId);
+        });
+        const unsubscribeRevocation = MeshDevicePlane.subscribeDeviceRevocation(deviceId, () => {
+          Queue.endUnsafe(queue);
+        });
+        const unsubscribeDisconnect = MeshDevicePlane.subscribeDeviceDisconnect(deviceId, () => {
+          Queue.endUnsafe(queue);
+        });
+        yield* Effect.addFinalizer(() =>
+          Effect.promise(() => {
+            unsubscribe();
+            unsubscribeRevocation();
+            unsubscribeDisconnect();
+            return MeshDevicePlane.setDeviceAsleep(deviceId);
+          }).pipe(Effect.ignore),
+        );
+        yield* Effect.forkScoped(
+          Effect.forever(
+            Effect.sleep("15 seconds").pipe(
+              Effect.andThen(
+                Effect.promise(() =>
+                  MeshDevicePlane.refreshConnectedDeviceLease(deviceId)
+                    .then(() => undefined)
+                    .catch(() => undefined),
+                ),
+              ),
+            ),
+          ),
+        );
+        yield* Effect.forkScoped(
+          Effect.forever(
+            Effect.sleep("20 seconds").pipe(
+              Effect.andThen(
+                Effect.sync(() => Queue.offerUnsafe(queue, encoder.encode(": ping\n\n"))),
+              ),
+            ),
+          ),
+        );
+      }),
+    );
+    return HttpServerResponse.stream(stream, {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+        Connection: "keep-alive",
+      },
+    });
+  }
+  const commandMatch = path.match(/^\/api\/mesh\/devices\/[^/]+\/commands\/([^/]+)\/(ack|result)$/);
+  if (commandMatch && request.method === "POST") {
+    const commandId = decodeURIComponent(commandMatch[1]!);
+    if (commandMatch[2] === "ack")
+      return yield* run(
+        MeshDevicePlane.ackCommand(deviceId, commandId).then((command) => ({ ok: true, command })),
+      );
+    const body = yield* request.json.pipe(Effect.orElseSucceed(() => null));
+    const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+    if (rec.status !== "completed" && rec.status !== "failed" && rec.status !== "denied")
+      return json({ ok: false, error: "Invalid result status" }, 400);
+    return yield* run(
+      MeshDevicePlane.completeCommand(deviceId, commandId, {
+        status: rec.status,
+        ...(rec.result === undefined ? {} : { result: rec.result }),
+        ...(typeof rec.error === "string" ? { error: rec.error } : {}),
+      }).then((command) => ({ ok: true, command })),
+    );
+  }
+  return null;
+});
+
+const authenticateMcpGatewayBridgeRequest = Effect.fn("http.authenticateMcpGatewayBridgeRequest")(
+  function* (scope: typeof AuthOrchestrationReadScope | typeof AuthOrchestrationOperateScope) {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const isLocalSocket = isDirectLoopbackRequest(request);
+    // @effect-diagnostics-next-line processEnvInEffect:off
+    const expectedBindingToken = process.env.T3_MCP_TURN_BINDING_TOKEN?.trim() || "";
+    const rawAuthHeader = request.headers["authorization"] ?? "";
+    const providedToken = rawAuthHeader.startsWith("Bearer ") ? rawAuthHeader.slice(7).trim() : "";
+    const providedBuf = Buffer.from(providedToken, "utf8");
+    const expectedBuf = Buffer.from(expectedBindingToken, "utf8");
+    const hasValidBindingToken =
+      expectedBuf.byteLength > 0 &&
+      providedBuf.byteLength === expectedBuf.byteLength &&
+      crypto.timingSafeEqual(providedBuf, expectedBuf);
+    if (!isLocalSocket && !hasValidBindingToken) {
+      yield* authenticateRawRouteWithScope(scope);
+    }
+  },
+);
+
+const handleMcpTurnBindingsRequest = Effect.fn("http.handleMcpTurnBindingsRequest")(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const url = HttpServerRequest.toURL(request);
+  if (Option.isNone(url)) {
+    return HttpServerResponse.text("Bad Request", { status: 400 });
+  }
+  yield* authenticateMcpGatewayBridgeRequest(AuthOrchestrationOperateScope);
+  if (request.method === "POST") {
+    const body = yield* request.json.pipe(Effect.orElseSucceed(() => null));
+    const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
+    const turnRefId = typeof rec?.turnRefId === "string" ? rec.turnRefId.trim() : "";
+    const parentThreadId = typeof rec?.parentThreadId === "string" ? rec.parentThreadId.trim() : "";
+    if (!turnRefId || !parentThreadId) {
+      return HttpServerResponse.jsonUnsafe(
+        { ok: false, error: "Non-empty turnRefId and parentThreadId are required" },
+        { status: 400 },
+      );
+    }
+    const result = yield* Effect.try({
+      try: () =>
+        registerGeminiTurnBinding({
+          turnRefId,
+          parentThreadId,
+          ownerEnvironmentId:
+            typeof rec?.ownerEnvironmentId === "string" ? rec.ownerEnvironmentId : null,
+          parentRunId: typeof rec?.parentRunId === "string" ? rec.parentRunId : null,
+          projectId: typeof rec?.projectId === "string" ? rec.projectId : null,
+          providerInstanceId:
+            typeof rec?.providerInstanceId === "string" ? rec.providerInstanceId : null,
+          ...(typeof rec?.ttlMs === "number" ? { ttlMs: rec.ttlMs } : {}),
+          ...(rec?.renewOnly === true ? { renewOnly: true } : {}),
+        }),
+      catch: (cause) => new GeminiTurnBindingRequestError({ cause }),
+    }).pipe(Effect.result);
+    if (Result.isFailure(result)) {
+      if (result.failure instanceof GeminiTurnBindingConflictError) {
+        return HttpServerResponse.jsonUnsafe(
+          { ok: false, error: result.failure.message },
+          { status: 409 },
+        );
+      }
+      return HttpServerResponse.jsonUnsafe(
+        { ok: false, error: String(result.failure) },
+        { status: 400 },
+      );
+    }
+    return HttpServerResponse.jsonUnsafe({ ok: true, binding: result.success });
+  }
+  if (request.method === "DELETE") {
+    const turnRefId = url.value.searchParams.get("turnRefId")?.trim() || "";
+    const parentThreadId = url.value.searchParams.get("parentThreadId")?.trim() || null;
+    const parentRunId = url.value.searchParams.get("parentRunId")?.trim() || null;
+    const ownerEnvironmentId = url.value.searchParams.get("ownerEnvironmentId")?.trim() || null;
+    if (!turnRefId) {
+      return HttpServerResponse.jsonUnsafe(
+        { ok: false, error: "turnRefId is required" },
+        { status: 400 },
+      );
+    }
+    const deleted = unregisterGeminiTurnBinding(turnRefId, {
+      parentThreadId,
+      parentRunId,
+      ownerEnvironmentId,
+    });
+    return HttpServerResponse.jsonUnsafe({ ok: true, deleted });
+  }
+  return HttpServerResponse.text("Method Not Allowed", { status: 405 });
+});
+
+const handleMeshConfigSyncRequest = Effect.fn("http.handleMeshConfigSyncRequest")(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  if (!isDirectLoopbackRequest(request)) {
+    yield* authenticateRawRouteWithScope(AuthOrchestrationOperateScope);
+  }
+  if (request.method === "GET") {
+    return HttpServerResponse.jsonUnsafe({
+      ok: true,
+      state: getHubClusterFieldSyncState(),
+    });
+  }
+  if (request.method === "POST") {
+    const body = yield* request.json.pipe(Effect.orElseSucceed(() => null));
+    const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
+    const fields =
+      rec && typeof rec.fields === "object" && rec.fields !== null && !Array.isArray(rec.fields)
+        ? (rec.fields as Record<string, unknown>)
+        : null;
+    const fieldsValid =
+      fields !== null &&
+      Object.values(fields).every((entry) => {
+        if (entry === undefined) return true;
+        if (!entry || typeof entry !== "object") return false;
+        const e = entry as Record<string, unknown>;
+        const clock =
+          e.clock && typeof e.clock === "object" ? (e.clock as Record<string, unknown>) : null;
+        return clock !== null && typeof clock.nodeId === "string" && typeof clock.rev === "number";
+      });
+    if (rec && rec.version === 2 && typeof rec.clusterId === "string" && fieldsValid) {
+      const merged = applyIncomingClusterFieldSync(body as unknown as ClusterFieldSyncState);
+      return HttpServerResponse.jsonUnsafe({
+        ok: true,
+        changedFields: merged.changedFields,
+        state: merged.state,
+      });
+    }
+    return HttpServerResponse.jsonUnsafe(
+      { ok: false, error: "Invalid ClusterFieldSyncState payload" },
+      { status: 400 },
+    );
+  }
+  return HttpServerResponse.text("Method Not Allowed", { status: 405 });
+});
+
+const handleMeshNatsStatusRequest = Effect.fn("http.handleMeshNatsStatusRequest")(function* () {
+  yield* authenticateMcpGatewayBridgeRequest(AuthOrchestrationReadScope);
+  return HttpServerResponse.jsonUnsafe({
+    ok: true,
+    nats: getNatsMeshStatus(),
+  });
+});
+
 export const layerStaticAndDevRoute = Layer.unwrap(
   loadImmutableBuildAssets.pipe(
-    Effect.map((assets) => HttpRouter.add("GET", "*", handleStaticAndDevRequest(assets))),
+    Effect.map((assets) =>
+      Layer.mergeAll(
+        HttpRouter.add("POST", "/api/mcp/turn-bindings", handleMcpTurnBindingsRequest()),
+        HttpRouter.add("DELETE", "/api/mcp/turn-bindings", handleMcpTurnBindingsRequest()),
+        HttpRouter.add("GET", "/api/mesh/config-sync", handleMeshConfigSyncRequest()),
+        HttpRouter.add("POST", "/api/mesh/config-sync", handleMeshConfigSyncRequest()),
+        HttpRouter.add("GET", "/api/mesh/nats-status", handleMeshNatsStatusRequest()),
+        HttpRouter.add("POST", "/api/mesh/*", handleMeshDevicePostRequest()),
+        HttpRouter.add("GET", "*", handleStaticAndDevRequest(assets)),
+      ),
+    ),
   ),
 );
+
+export const layerMeshProviderRemoteHost = MeshProviderRemoteHost.layer;
+
+function handleMeshDevicePostRequest() {
+  return handleMeshDeviceRequest().pipe(
+    Effect.map((response) => response ?? HttpServerResponse.text("Not Found", { status: 404 })),
+  );
+}

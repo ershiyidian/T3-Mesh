@@ -16,6 +16,8 @@ export interface ThreadNotificationObservation {
   readonly completedAt: number | null;
   /** The latest run answers a background-work progress wake, like a Monitor line. */
   readonly backgroundWake: boolean;
+  /** True while background tasks or delegated subagent continuations hold completion. */
+  readonly heldByBackgroundWork?: boolean;
 }
 
 /** Matches the push relay's completion confirmation: a final wake can start right after a progress wake. */
@@ -104,7 +106,7 @@ export function createThreadNotificationGate<Key>(
       }
       const at = next.completedAt;
       if (!next.settled || at === null || at <= (handled.get(key) ?? -Infinity)) return;
-      if (next.backgroundWake) {
+      if (next.backgroundWake || prior?.heldByBackgroundWork === true) {
         release(key, at);
         return;
       }

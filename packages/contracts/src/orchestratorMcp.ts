@@ -42,10 +42,26 @@ import {
   OrchestrationV2RunStatus,
   OrchestrationV2TurnItemStatus,
 } from "./orchestrationV2.ts";
+import { OrchestrationV2ShellSnapshot } from "./orchestrationV2.ts";
 import { ProviderOptionSelection, ProviderOptionSelectionValue } from "./model.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { MeshProviderRouteCatalog } from "./meshNode.ts";
 
 const OrchestratorMcpPrompt = TrimmedNonEmptyString.check(Schema.isMaxLength(120_000));
+
+export const OrchestratorMcpMeshPeerShellSnapshot = Schema.Struct({
+  environmentId: EnvironmentId,
+  snapshot: OrchestrationV2ShellSnapshot,
+});
+
+export const OrchestratorMcpMeshShellSnapshot = Schema.Struct({
+  environmentId: EnvironmentId,
+  snapshot: OrchestrationV2ShellSnapshot,
+  peerSnapshots: Schema.optionalKey(Schema.Array(OrchestratorMcpMeshPeerShellSnapshot)),
+  unavailableEnvironments: Schema.optionalKey(Schema.Array(EnvironmentId)),
+});
+export type OrchestratorMcpMeshShellSnapshot = typeof OrchestratorMcpMeshShellSnapshot.Type;
+export const OrchestratorMcpMeshProviderCatalog = MeshProviderRouteCatalog;
 const OrchestratorMcpTitle = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
 export const OrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(256))
   .check(

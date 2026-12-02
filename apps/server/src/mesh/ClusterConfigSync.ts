@@ -1,3 +1,5 @@
+// @effect-diagnostics globalDate:off
+// @effect-diagnostics globalFetch:off
 import type { EnvironmentId, LamportClock } from "@t3tools/contracts";
 import { compareLamportClock } from "./ClusterRoster.ts";
 
@@ -135,6 +137,18 @@ export function mergeClusterFieldSyncState(
 
 /** In-memory hub state for field-level cluster config sync with pending outbox tracking. */
 let hubFieldSyncState: ClusterFieldSyncState | null = null;
+let configReplicationHook: ((state: ClusterFieldSyncState) => void) | null = null;
+
+export function setClusterConfigReplicationHook(
+  hook: ((state: ClusterFieldSyncState) => void) | null,
+): void {
+  configReplicationHook = hook;
+}
+
+export function applyReplicatedClusterFieldSync(incoming: ClusterFieldSyncState): void {
+  const { next } = mergeClusterFieldSyncState(hubFieldSyncState, incoming);
+  hubFieldSyncState = next;
+}
 
 export function getHubClusterFieldSyncState(): ClusterFieldSyncState | null {
   return hubFieldSyncState;
@@ -146,6 +160,11 @@ export function applyIncomingClusterFieldSync(incoming: ClusterFieldSyncState): 
 } {
   const { next, changedFields } = mergeClusterFieldSyncState(hubFieldSyncState, incoming);
   hubFieldSyncState = next;
+  if (changedFields.length > 0 && configReplicationHook) {
+    try {
+      configReplicationHook(next);
+    } catch {}
+  }
   return { state: next, changedFields };
 }
 
@@ -159,10 +178,15 @@ export function buildLocalClusterFieldSyncState(input: {
   readonly peerDisplayNames?: Readonly<Record<string, string>>;
 }): ClusterFieldSyncState {
   const updatedAt = Date.now();
-  const nextClock = (): LamportClock => ({
-    counter: ++localConfigSyncSeq,
-    nodeId: input.environmentId,
-  });
+  const nextClock = (): LamportClock => {
+    // Monotonic hybrid clock (max(prev + 1, epochMs)) survives writer process restarts without
+    // regressing below an online hub's previously stored Lamport revision.
+    localConfigSyncSeq = Math.max(localConfigSyncSeq + 1, Date.now());
+    return {
+      rev: localConfigSyncSeq,
+      nodeId: input.environmentId,
+    };
+  };
   const fields: Partial<Record<SyncedConfigFieldKey, VersionedFieldEntry>> = {};
   if (input.globalSystemPrompt !== undefined) {
     fields.globalSystemPrompt = {

@@ -135,7 +135,9 @@ function managedProviders(
 
 function canManageProvider(provider: ServerProvider) {
   return Boolean(
-    provider.setup?.canAuthenticate || (provider.driver === "acpRegistry" && provider.installed),
+    provider.driver === "codex" ||
+      provider.setup?.canAuthenticate ||
+      (provider.driver === "acpRegistry" && provider.installed),
   );
 }
 
@@ -189,6 +191,36 @@ function ProviderAccount({
     !signedIn &&
     (provider.setup?.canAuthenticate === false ||
       (provider.driver === "acpRegistry" && state?.methods?.length === 0));
+
+  if (provider.driver === "codex" && !provider.setup?.canAuthenticate) {
+    const statusText =
+      signedIn && provider.status === "ready"
+        ? "已就绪"
+        : signedIn
+          ? "已认证"
+          : provider.installed
+            ? "未认证"
+            : "未安装";
+    const statusClass =
+      signedIn && provider.status === "ready"
+        ? "text-success"
+        : signedIn
+          ? "text-warning"
+          : "text-foreground-muted";
+    return (
+      <View className={`gap-1 px-4 py-3 ${divider ? "border-t border-border/60" : ""}`}>
+        <View className="flex-row items-center justify-between gap-2">
+          <Text className="text-base font-t3-medium text-foreground">{provider.displayName}</Text>
+          <Text className={`text-xs font-t3-medium ${statusClass}`}>{statusText}</Text>
+        </View>
+        <Text className="text-xs text-foreground-muted">
+          {provider.models.length > 0
+            ? `${provider.models.length} 个可用模型 · 当前节点已就绪（Mesh Codex API）`
+            : (provider.message ?? "需在目标节点配置 Codex 运行时与 Mesh Codex API 凭据")}
+        </Text>
+      </View>
+    );
+  }
   const url =
     interaction?.type === "browser" || interaction?.type === "deviceCode"
       ? interaction.url

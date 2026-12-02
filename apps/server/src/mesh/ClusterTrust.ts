@@ -1,3 +1,4 @@
+// @effect-diagnostics globalDate:off
 // @effect-diagnostics nodeBuiltinImport:off -- Ed25519 cluster CA, node certs, CRL epochs, and relay ticket signing.
 import * as NodeCrypto from "node:crypto";
 import type {
@@ -203,7 +204,7 @@ export function verifyRelayTicket(input: {
     caPublicKeyPem: input.caPublicKeyPem,
     clusterId: input.clusterId,
     cert: input.ticket.originCertificate,
-    crl: input.crl,
+    ...(input.crl === undefined ? {} : { crl: input.crl }),
     nowMs: now,
   });
   if (!certCheck.ok) {

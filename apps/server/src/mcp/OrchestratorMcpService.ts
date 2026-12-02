@@ -8,6 +8,8 @@ import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   TurnItemId,
   type OrchestrationV2Run,
+  type EnvironmentId,
+  type MeshProviderRouteCatalog,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
@@ -114,12 +116,21 @@ import {
   enqueueSubagentResult,
   getActiveGeminiThread,
   requeueSubagentResults,
-  resolveActiveGeminiThreadId,
   setIdleSubagentWakeHandler,
 } from "./GeminiPiggybackInbox.ts";
-import { resolveGeminiTurnBinding } from "./GeminiTurnBindings.ts";
+import {
+  type GeminiTurnBinding,
+  resolveGeminiTurnBindingStatus,
+  usesExternalMcpTurnChannel,
+} from "./GeminiTurnBindings.ts";
 
-const externalDelegationTaskThreadMap = new Map<string, ThreadId>();
+interface ExternalDelegationEntry {
+  readonly childThreadId: ThreadId;
+  readonly parentThreadId?: ThreadId;
+  readonly parentRunId?: RunId;
+  readonly taskNodeId?: NodeId;
+}
+const externalDelegationTaskThreadMap = new Map<string, ExternalDelegationEntry>();
 let nextExternalDelegateSeq = 1;
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
@@ -148,6 +159,16 @@ import {
 import { assertTargetWithinLimits, isLiveCallerShell, threadNotFound } from "./threadAccess.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import { buildProviderRoutes } from "../mesh/MeshNodeRegistry.ts";
+import { listDevices } from "../mesh/MeshDevicePlane.ts";
+import * as NatsMeshPlane from "../mesh/NatsMeshPlane.ts";
+import {
+  fetchMeshPeerProviderCatalogs,
+  resolveTransitiveMeshShellSnapshots,
+} from "../mesh/MeshPeerTransport.ts";
+import { normalizeMeshWorkspaceKey } from "../mesh/MeshProviderWorker.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 
 // Return recoverable handles before common MCP client timeouts expire.
@@ -228,6 +249,29 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadListInput,
   ) => Effect.Effect<OrchestratorMcpThreadListResult, OrchestratorMcpFailure>;
+  readonly meshShellSnapshot: (
+    scope: McpInvocationScope,
+    input: {
+      readonly includeArchived?: boolean;
+      readonly visitedEnvironmentIds?: ReadonlyArray<EnvironmentId>;
+      readonly remainingHops?: number;
+    },
+  ) => Effect.Effect<{
+    readonly environmentId: EnvironmentId;
+    readonly snapshot: import("@t3tools/contracts").OrchestrationV2ShellSnapshot;
+    readonly peerSnapshots?: ReadonlyArray<{
+      readonly environmentId: EnvironmentId;
+      readonly snapshot: import("@t3tools/contracts").OrchestrationV2ShellSnapshot;
+    }>;
+    readonly unavailableEnvironments?: ReadonlyArray<EnvironmentId>;
+  }, OrchestratorMcpFailure>;
+  readonly meshProviderCatalog: (
+    scope: McpInvocationScope,
+    input?: {
+      readonly visitedEnvironmentIds?: ReadonlyArray<EnvironmentId>;
+      readonly remainingHops?: number;
+    },
+  ) => Effect.Effect<MeshProviderRouteCatalog, OrchestratorMcpFailure>;
   readonly readThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadReadInput,
@@ -254,6 +298,7 @@ export interface OrchestratorMcpServiceShape {
     readonly serviceTier?: string;
     readonly turnRefId?: string;
     readonly parentThreadId?: string;
+    readonly parentRunId?: string;
   }) => Effect.Effect<
     { readonly taskId: string; readonly threadId: string; readonly status: string; readonly note: string },
     OrchestratorMcpFailure
@@ -3423,6 +3468,141 @@ const make = Effect.gen(function* () {
         return { threads: created };
       },
     ),
+    meshShellSnapshot: Effect.fn("OrchestratorMcpService.meshShellSnapshot")(function* (scope, input) {
+      if (scope.client?.linked !== true) {
+        return yield* failure(
+          "capability_denied",
+          "Mesh snapshots are available only to authenticated linked environments.",
+        );
+      }
+      const [active, archived, projectShells] = yield* Effect.all([
+        threadManagement.getShellSnapshot({ location: "active" }),
+        threadManagement.getShellSnapshot({ location: "archive" }),
+        projects.listShells(),
+      ]).pipe(
+        Effect.mapError((error) =>
+          failure("orchestration_error", `Unable to read mesh shell snapshot: ${errorMessage(error)}`),
+        ),
+      );
+      const natsStatus = NatsMeshPlane.getNatsMeshStatus();
+      const discoveredEnvironmentIds = natsStatus.onlineNodes
+        .map((node) => node.nodeId as EnvironmentId)
+        .filter((id) => id !== scope.environmentId);
+      const remainingHops = input.remainingHops ?? 0;
+      const { snapshots: peerSnapshots, unavailableEnvironments } =
+        yield* resolveTransitiveMeshShellSnapshots({
+          includeArchived: input.includeArchived !== false,
+          selfEnvironmentId: scope.environmentId,
+          discoveredEnvironmentIds,
+          ...(input.visitedEnvironmentIds === undefined
+            ? {}
+            : { visitedEnvironmentIds: input.visitedEnvironmentIds }),
+          remainingHops,
+        });
+      return {
+        environmentId: scope.environmentId,
+        snapshot: {
+          schemaVersion: active.schemaVersion,
+          snapshotSequence: Math.max(
+            active.snapshotSequence,
+            input.includeArchived === false ? 0 : archived.snapshotSequence,
+          ),
+          threads: active.threads,
+          archivedThreads: input.includeArchived === false ? [] : archived.threads,
+          projects: projectShells,
+        },
+        ...(peerSnapshots.length > 0 ? { peerSnapshots } : {}),
+        ...(unavailableEnvironments.length > 0 ? { unavailableEnvironments } : {}),
+      };
+    }),
+    meshProviderCatalog: Effect.fn("OrchestratorMcpService.meshProviderCatalog")(function* (
+      scope,
+      input,
+    ) {
+      if (scope.client?.linked !== true) {
+        return yield* failure(
+          "capability_denied",
+          "Mesh provider catalogs are available only to authenticated linked environments.",
+        );
+      }
+      const observedAt = yield* Clock.currentTimeMillis;
+      const [providers, projectShells] = yield* Effect.all([
+        providerRegistry.getProviders,
+        projects.listShells(),
+      ]).pipe(
+        Effect.mapError((error) =>
+          failure("orchestration_error", `Unable to read mesh provider catalog: ${errorMessage(error)}`),
+        ),
+      );
+      const executionNodeId = `server:${scope.environmentId}`;
+      const routes = buildProviderRoutes({ providers, executionNodeId, observedAt });
+      const reachableProjects = projectShells.map((project) => ({
+        environmentId: scope.environmentId,
+        projectId: project.id,
+      }));
+      const projectIdentities = projectShells.map((project) => ({
+        environmentId: scope.environmentId,
+        projectId: project.id,
+        name: project.title,
+        workspaceKey: normalizeMeshWorkspaceKey({
+          repositoryKey: project.repositoryIdentity?.canonicalKey ?? null,
+          workspaceRoot: project.workspaceRoot,
+          title: project.title,
+        }),
+      }));
+      const localRoutes = routes.map((route) => ({
+        ...route,
+        reachableProjects,
+        projectIdentities,
+      }));
+      const localDevices = listDevices();
+      const remainingHops = input?.remainingHops ?? 0;
+      let mergedRoutes: ReadonlyArray<import("@t3tools/contracts").MeshProviderRoute> = localRoutes;
+      let mergedDevices = localDevices;
+      let unavailableEnvironments: ReadonlyArray<EnvironmentId> = [];
+      if (remainingHops > 0) {
+        const peerLinksOpt = yield* Effect.serviceOption(PeerLinks.PeerLinks);
+        const peerMcpOpt = yield* Effect.serviceOption(PeerMcpClient.PeerMcpClient);
+        if (Option.isSome(peerLinksOpt) && Option.isSome(peerMcpOpt)) {
+          const links = yield* peerLinksOpt.value.list.pipe(Effect.orElseSucceed(() => []));
+          const transitive = yield* fetchMeshPeerProviderCatalogs({
+            links,
+            peer: peerMcpOpt.value,
+            selfEnvironmentId: scope.environmentId,
+            ...(input?.visitedEnvironmentIds === undefined
+              ? {}
+              : { visitedEnvironmentIds: input.visitedEnvironmentIds }),
+            remainingHops,
+          });
+          const routesByKey = new Map<string, import("@t3tools/contracts").MeshProviderRoute>(
+            localRoutes.map((route) => [
+              `${route.executionNodeId}\0${route.providerInstanceId}`,
+              route,
+            ] as const),
+          );
+          for (const route of transitive.routes) {
+            const key = `${route.executionNodeId}\0${route.providerInstanceId}`;
+            if (!routesByKey.has(key)) routesByKey.set(key, route);
+          }
+          mergedRoutes = [...routesByKey.values()];
+          const devicesById = new Map(localDevices.map((d) => [d.deviceId, d] as const));
+          for (const device of transitive.devices) {
+            const existing = devicesById.get(device.deviceId);
+            if (existing === undefined || device.lastSeenAt >= existing.lastSeenAt) {
+              devicesById.set(device.deviceId, device);
+            }
+          }
+          mergedDevices = [...devicesById.values()];
+          unavailableEnvironments = transitive.unavailableEnvironments;
+        }
+      }
+      return {
+        routes: mergedRoutes,
+        unavailableEnvironments,
+        devices: mergedDevices,
+        observedAt,
+      };
+    }),
     listThreads: Effect.fn("OrchestratorMcpService.listThreads")(function* (scope, input) {
       const { parent } = yield* loadCaller(scope, []);
       const projectId = input.allProjects
@@ -3701,53 +3881,41 @@ const make = Effect.gen(function* () {
     }),
     delegateAsyncExternal: Effect.fn("OrchestratorMcpService.delegateAsyncExternal")(
       function* (input) {
-        const turnBinding = resolveGeminiTurnBinding(input.turnRefId);
-        // Never let a caller-supplied parentThreadId override an explicit validated turn binding.
-        let parentThreadId =
-          turnBinding?.parentThreadId ?? input.parentThreadId ?? resolveActiveGeminiThreadId(input);
-        const activeParent = parentThreadId ? getActiveGeminiThread(parentThreadId) : undefined;
-        let resolvedProjectId = input.projectId ?? turnBinding?.projectId ?? activeParent?.projectId;
-        if (!parentThreadId) {
-          // Fallback to projection store: locate the active running gemini-web parent thread
-          // so delegation still attaches as a first-class child even if in-memory maps missed it.
-          const liveShells = yield* threadManagement
-            .listActiveShellIndex()
-            .pipe(
-              Effect.orElseSucceed(
-                () => [] as ReadonlyArray<{ readonly id: ThreadId; readonly mayBeLive: boolean }>,
-              ),
-            );
-          const liveIds = liveShells.filter((s) => s.mayBeLive).map((s) => s.id);
-          if (liveIds.length > 0) {
-            const snapshot = yield* threadManagement
-              .getShellSnapshot({ location: "active", threadIds: liveIds })
-              .pipe(
-                Effect.orElseSucceed(() => ({
-                  threads: [] as ReadonlyArray<OrchestrationV2ThreadShell>,
-                })),
-              );
-            const geminiCandidates = snapshot.threads
-              .filter(
-                (t) =>
-                  t.deletedAt === null &&
-                  t.lineage.parentThreadId === null &&
-                  t.modelSelection.instanceId === "gemini-web" &&
-                  LIVE_LISTED_THREAD_STATUSES.has(listedThreadStatus(t)),
-              )
-              .toSorted(
-                (a, b) =>
-                  DateTime.toEpochMillis(b.updatedAt) - DateTime.toEpochMillis(a.updatedAt),
-              );
-            const matched =
-              (resolvedProjectId
-                ? geminiCandidates.find((t) => t.projectId === resolvedProjectId)
-                : undefined) ?? geminiCandidates[0];
-            if (matched) {
-              parentThreadId = matched.id;
-              resolvedProjectId = resolvedProjectId ?? matched.projectId;
-            }
+        const rawTurnRefId = input.turnRefId?.trim() || undefined;
+        const rawParentThreadId = input.parentThreadId?.trim() || undefined;
+        let turnBinding: GeminiTurnBinding | undefined = undefined;
+        if (rawTurnRefId) {
+          const resolution = resolveGeminiTurnBindingStatus(rawTurnRefId);
+          if (resolution.status === "expired") {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: `TURN_CONTEXT_EXPIRED: turnRefId "${rawTurnRefId}" belongs to a finished or expired turn. Pass the current turn's UUID from 'T3 Mesh task reference "<uuid>"'.`,
+            });
+          }
+          if (resolution.status === "missing") {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: `TURN_CONTEXT_MISMATCH: turnRefId "${rawTurnRefId}" is not registered on this host. Pass the exact UUID from 'T3 Mesh task reference "<uuid>"' in your current turn prompt.`,
+            });
+          }
+          turnBinding = resolution.binding;
+          if (rawParentThreadId && rawParentThreadId !== turnBinding.parentThreadId) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: `TURN_CONTEXT_MISMATCH: parentThreadId "${rawParentThreadId}" does not match turnRefId "${rawTurnRefId}" owner thread "${turnBinding.parentThreadId}".`,
+            });
           }
         }
+        const parentThreadId = turnBinding?.parentThreadId ?? rawParentThreadId;
+        if (!parentThreadId) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message:
+              'TURN_CONTEXT_REQUIRED: t3_delegate_async requires turnRefId (the UUID from T3 Mesh task reference in your current turn prompt) or an explicit parentThreadId to prevent cross-thread subagent leaks.',
+          });
+        }
+        const activeParent = getActiveGeminiThread(parentThreadId);
+        let resolvedProjectId = input.projectId ?? turnBinding?.projectId ?? activeParent?.projectId;
         const normalizedServiceTier =
           input.serviceTier === "fast" ? "priority" : input.serviceTier;
         const modelOptions: Array<{ readonly id: string; readonly value: string }> = [
@@ -3763,16 +3931,19 @@ const make = Effect.gen(function* () {
 
         // First-class path: when an active local parent thread & run exist, dispatch a real
         // `delegated_task.request` so the child appears inline in chat AND in "Previous agents".
+        const parentRecords = parentThreadId
+          ? yield* threadManagement
+              .getThreadRecords(parentThreadId as ThreadId, ["runs"])
+              .pipe(Effect.orElseSucceed(() => null))
+          : null;
         if (parentThreadId) {
-          const parentRecords = yield* threadManagement
-            .getThreadRecords(parentThreadId as ThreadId, ["runs"])
-            .pipe(Effect.orElseSucceed(() => null));
           const parentRun = parentRecords
             ? ThreadManagementService.latestActiveRun(parentRecords)
             : undefined;
+          const expectedParentRunId = turnBinding?.parentRunId ?? (input.parentRunId?.trim() || undefined);
           if (
-            turnBinding?.parentRunId &&
-            (!parentRun || parentRun.id !== turnBinding.parentRunId)
+            expectedParentRunId &&
+            (!parentRun || parentRun.id !== expectedParentRunId)
           ) {
             return yield* failure(
               "parent_not_active",
@@ -3785,7 +3956,10 @@ const make = Effect.gen(function* () {
               `Parent thread belongs to environment ${turnBinding.ownerEnvironmentId} and is not local to this gateway.`,
             );
           }
-          if (parentRecords && parentRun && parentRun.rootNodeId !== null) {
+          const isCrossProjectTarget = Boolean(
+            input.projectId && parentRecords && input.projectId !== parentRecords.thread.projectId,
+          );
+          if (parentRecords && parentRun && parentRun.rootNodeId !== null && !isCrossProjectTarget) {
             const nowMs = yield* Clock.currentTimeMillis;
             const commandId = CommandId.make(
               `mcp:gemini-delegate:${nowMs}-${nextExternalDelegateSeq++}`,
@@ -3846,14 +4020,14 @@ const make = Effect.gen(function* () {
               });
             }
             if (createdChildThreadId !== null) {
-              externalDelegationTaskThreadMap.set(
-                createdTaskId,
-                createdChildThreadId,
-              );
-              externalDelegationTaskThreadMap.set(
-                String(createdChildThreadId),
-                createdChildThreadId,
-              );
+              const entry: ExternalDelegationEntry = {
+                childThreadId: createdChildThreadId,
+                parentThreadId: parentRecords.thread.id,
+                parentRunId: parentRun.id,
+                taskNodeId: NodeId.make(createdTaskId),
+              };
+              externalDelegationTaskThreadMap.set(createdTaskId, entry);
+              externalDelegationTaskThreadMap.set(String(createdChildThreadId), entry);
             }
             return {
               taskId: createdTaskId,
@@ -3865,7 +4039,7 @@ const make = Effect.gen(function* () {
         }
 
         if (!resolvedProjectId) {
-          const allProjects = yield* projects.list().pipe(
+          const allProjects = yield* projects.listShells().pipe(
             Effect.mapError((err) => failure("orchestration_error", errorMessage(err))),
           );
           resolvedProjectId = allProjects[0]?.id;
@@ -3876,7 +4050,7 @@ const make = Effect.gen(function* () {
         const fallbackNow = yield* Clock.currentTimeMillis;
         const fallbackSeq = nextExternalDelegateSeq++;
         const childThreadId = ThreadId.make(`thread:gemini-async:${fallbackNow}-${fallbackSeq}`);
-        externalDelegationTaskThreadMap.set(String(childThreadId), childThreadId);
+        externalDelegationTaskThreadMap.set(String(childThreadId), { childThreadId });
         const commandId = CommandId.make(`cmd:gemini-async:${fallbackNow}-${fallbackSeq}`);
         const messageId = MessageId.make(`msg:gemini-async:${fallbackNow}-${fallbackSeq}`);
         let fallbackTaskText = input.task;
@@ -3920,8 +4094,8 @@ const make = Effect.gen(function* () {
             projectId: resolvedProjectId as ProjectId,
             title,
             modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
+            runtimeMode: parentRecords?.thread.runtimeMode ?? "full-access",
+            interactionMode: parentRecords?.thread.interactionMode ?? "default",
             branch: null,
             worktreePath: null,
             initialMessage: {
@@ -3961,7 +4135,8 @@ const make = Effect.gen(function* () {
                 requeueSubagentResults(wakeThreadId, items);
                 return;
               }
-              const wakeNonce = `${Date.now()}-${items.map((item) => item.taskId).join(",")}`;
+              const wakeNow = yield* Clock.currentTimeMillis;
+              const wakeNonce = `${wakeNow}-${items.map((item) => item.taskId).join(",")}`;
               yield* threadManagement
                 .sendToThread({
                   projectId: records.thread.projectId,
@@ -4009,7 +4184,7 @@ const make = Effect.gen(function* () {
                   limit: 10,
                   view: "messages",
                 })
-                .pipe(Effect.catch(() => Effect.succeed({ items: [] } as any)));
+                .pipe(Effect.orElseSucceed(() => ({ items: [] }) as any));
               const assistantItems = ((page as any)?.items ?? [])
                 .map((row: any) => row?.item ?? row)
                 .filter(
@@ -4043,7 +4218,10 @@ const make = Effect.gen(function* () {
     ),
     delegateStatusExternal: Effect.fn("OrchestratorMcpService.delegateStatusExternal")(
       function* (input) {
-        const tid = externalDelegationTaskThreadMap.get(input.taskId);
+        const entry = externalDelegationTaskThreadMap.get(input.taskId);
+        const tid =
+          entry?.childThreadId ??
+          (input.taskId.startsWith("thread:") ? (input.taskId as ThreadId) : undefined);
         if (!tid) {
           return yield* failure(
             "invalid_request",
@@ -4055,19 +4233,26 @@ const make = Effect.gen(function* () {
           .pipe(Effect.mapError(threadManagementFailure));
         const latestRun = records.runs?.at(-1);
         const status = latestRun ? runOutcome(latestRun) : "idle";
+        let timelineReadSucceeded = true;
         const page = yield* threadManagement
           .getTimelinePage(tid, {
             beforePosition: Number.POSITIVE_INFINITY,
             limit: 10,
             view: "messages",
           })
-          .pipe(Effect.catch(() => Effect.succeed({ items: [] } as any)));
+          .pipe(
+            Effect.orElseSucceed(() => {
+              timelineReadSucceeded = false;
+              return { items: [] } as any;
+            }),
+          );
         const assistantItems = ((page as any)?.items ?? [])
           .map((row: any) => row?.item ?? row)
           .filter(
             (it: any) =>
               (it?.type === "assistant_message" ||
                 (it?.kind === "message" && it?.role === "assistant")) &&
+              (latestRun === undefined || it?.runId === latestRun.id) &&
               typeof it?.text === "string" &&
               it.text.trim().length > 0,
           );
@@ -4075,6 +4260,38 @@ const make = Effect.gen(function* () {
         const output =
           (typeof lastAssistant?.text === "string" && lastAssistant.text.trim()) ||
           `Current status: ${status}`;
+        // Acknowledge terminal completion delivery ONLY AFTER successfully reading the terminal
+        // timeline output, preventing both premature acks and redundant follow-up wake turns.
+        if (
+          timelineReadSucceeded &&
+          lastAssistant !== undefined &&
+          entry?.parentThreadId !== undefined &&
+          entry?.taskNodeId !== undefined &&
+          (status === "completed" ||
+            status === "failed" ||
+            status === "cancelled" ||
+            status === "interrupted")
+        ) {
+          const parentRuns = yield* threadManagement
+            .getThreadRecords(entry.parentThreadId, ["runs"])
+            .pipe(Effect.orElseSucceed(() => null));
+          const activeParentRun = parentRuns
+            ? ThreadManagementService.latestActiveRun(parentRuns)
+            : undefined;
+          const observedByRunId = activeParentRun?.id ?? entry.parentRunId ?? null;
+          const ackNow = yield* Clock.currentTimeMillis;
+          yield* threadManagement
+            .dispatch({
+              type: "delegated_task.completion-delivery.acknowledge",
+              commandId: CommandId.make(
+                `cmd:external-delegate-ack:${String(entry.taskNodeId)}:${String(observedByRunId ?? ackNow)}`,
+              ),
+              parentThreadId: entry.parentThreadId,
+              taskId: entry.taskNodeId,
+              observedByRunId,
+            })
+            .pipe(Effect.catchCause(() => Effect.void));
+        }
         return {
           taskId: input.taskId,
           status,

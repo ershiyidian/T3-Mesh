@@ -13,6 +13,7 @@ import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
+import * as Clock from "effect/Clock";
 import * as Base64 from "effect/encoding/Base64";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -22,6 +23,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
@@ -66,6 +68,8 @@ import {
   OrchestrationV2ThreadLaunchError,
   type OrchestrationProjectShell,
   type OrchestrationV2ShellSnapshot,
+  MeshControlPlaneError,
+  MeshProviderRouteCatalog,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadStreamItem,
   type ApplicationStoredEvent,
@@ -97,6 +101,7 @@ import {
   PersistChatAttachmentsError,
   RpcClientId,
   EnvironmentAuthorizationError,
+  EnvironmentId,
   ThreadId,
   type TerminalMetadataStreamEvent,
   type PullRequestRef,
@@ -176,6 +181,16 @@ import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import { buildMeshNodeRegistry, buildProviderRoutes } from "./mesh/MeshNodeRegistry.ts";
+import { mergeMeshShellSnapshots } from "./mesh/MeshShellAggregator.ts";
+import {
+  fetchMeshPeerProviderCatalogs,
+  fetchMeshPeerShellSnapshots,
+} from "./mesh/MeshPeerTransport.ts";
+import { listDevices } from "./mesh/MeshDevicePlane.ts";
+import { isProviderLocallyReady } from "./mesh/MeshProviderRouter.ts";
+import { normalizeMeshWorkspaceKey } from "./mesh/MeshProviderWorker.ts";
+import * as NatsMeshPlane from "./mesh/NatsMeshPlane.ts";
 import * as SecretCheck from "./secrets/SecretCheck.ts";
 import * as AcpRegistrySessions from "./provider/AcpRegistrySessions.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
@@ -2666,6 +2681,169 @@ export const layerWsRpc = (
             { concurrency: "unbounded" },
           );
           return { links: detailedLinks };
+        }),
+        [WS_METHODS.meshNodesList]: Effect.fn("Ws.meshNodesList")(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          const environment = yield* serverEnvironment.getDescriptor;
+          const providers = yield* providerRegistry.getProviders;
+          const natsStatus = NatsMeshPlane.getNatsMeshStatus();
+          const links = yield* peerLinks.list.pipe(
+            Effect.mapError((cause) =>
+              new MeshControlPlaneError({ reason: "unavailable", message: cause.message }),
+            ),
+          );
+          const linkedEnvironmentIds = new Set(links.map((link) => link.environmentId));
+          const peer = yield* PeerMcpClient.PeerMcpClient;
+          const localRoutes = buildProviderRoutes({
+            providers,
+            executionNodeId: `server:${environment.environmentId}`,
+            observedAt: now,
+          });
+          const remoteCatalog = yield* fetchMeshPeerProviderCatalogs({
+            links,
+            peer,
+            selfEnvironmentId: environment.environmentId,
+          });
+          const mergedDevicesById = new Map(
+            listDevices().map((device) => [device.deviceId, device] as const),
+          );
+          for (const device of remoteCatalog.devices) {
+            const existing = mergedDevicesById.get(device.deviceId);
+            if (existing === undefined || device.lastSeenAt >= existing.lastSeenAt) {
+              mergedDevicesById.set(device.deviceId, device);
+            }
+          }
+          const nodes = buildMeshNodeRegistry({
+            local: {
+              environmentId: environment.environmentId,
+              label: environment.label,
+              capabilities: providers
+                .filter((provider) => isProviderLocallyReady(providers, provider.instanceId))
+                .map((provider) => `provider.${provider.driver}`),
+              lastSeenAt: now,
+              leaseExpiresAt: now + 30_000,
+            },
+            peers: links,
+            providerRoutes: [...localRoutes, ...remoteCatalog.routes],
+            devices: [...mergedDevicesById.values()],
+            discoveredServers: natsStatus.onlineNodes
+              .filter((node) => !linkedEnvironmentIds.has(EnvironmentId.make(node.nodeId)))
+              .map((node) => ({
+              environmentId: EnvironmentId.make(node.nodeId),
+              label: node.label,
+              lastSeenAt: node.updatedAt,
+              leaseExpiresAt: node.updatedAt + 60_000,
+              capabilities: ["mesh.nats"],
+              })),
+            nowMs: now,
+          });
+          return { nodes, observedAt: now };
+        }),
+        [WS_METHODS.meshViewSnapshot]: Effect.fn("Ws.meshViewSnapshot")(function* ({
+          includeArchived,
+        }) {
+          const environment = yield* serverEnvironment.getDescriptor;
+          const [active, archived, projectShells] = yield* Effect.all([
+            threadManagement.getShellSnapshot({ location: "active" }),
+            threadManagement.getShellSnapshot({ location: "archive" }),
+            projectService.listShells(),
+          ]).pipe(
+            Effect.mapError((cause) =>
+              new MeshControlPlaneError({
+                reason: "unavailable",
+                message: `Could not read the local shell snapshot: ${String(cause)}`,
+                environmentId: environment.environmentId,
+              }),
+            ),
+          );
+          const localSnapshot: OrchestrationV2ShellSnapshot = {
+            ...active,
+            snapshotSequence: Math.max(active.snapshotSequence, archived.snapshotSequence),
+            projects: projectShells,
+            archivedThreads: includeArchived === false ? [] : archived.threads,
+          };
+          const links = yield* peerLinks.list.pipe(
+            Effect.mapError((cause) =>
+              new MeshControlPlaneError({ reason: "unavailable", message: cause.message }),
+            ),
+          );
+          const peer = yield* PeerMcpClient.PeerMcpClient;
+          const natsStatus = NatsMeshPlane.getNatsMeshStatus();
+          const remote = yield* fetchMeshPeerShellSnapshots({
+            links,
+            peer,
+            includeArchived: includeArchived !== false,
+            selfEnvironmentId: environment.environmentId,
+            discoveredEnvironmentIds: natsStatus.onlineNodes
+              .map((node) => EnvironmentId.make(node.nodeId))
+              .filter((id) => id !== environment.environmentId),
+          });
+          const sources = [
+            { environmentId: environment.environmentId, snapshot: localSnapshot },
+            ...remote.snapshots,
+          ];
+          const observedAt = yield* Clock.currentTimeMillis;
+          return mergeMeshShellSnapshots(sources, observedAt, remote.unavailableEnvironments);
+        }),
+        [WS_METHODS.meshProviderCatalogList]: Effect.fn("Ws.meshProviderCatalogList")(function* ({
+          project,
+        }) {
+          const now = yield* Clock.currentTimeMillis;
+          const environment = yield* serverEnvironment.getDescriptor;
+          const [providers, projects] = yield* Effect.all([
+            providerRegistry.getProviders,
+            projectService.listShells(),
+          ]).pipe(
+            Effect.mapError((cause) =>
+              new MeshControlPlaneError({ reason: "unavailable", message: String(cause) }),
+            ),
+          );
+          const localProjects = projects.map((item) => ({
+            environmentId: environment.environmentId,
+            projectId: item.id,
+          }));
+          const localProjectIdentities = projects.map((item) => ({
+            environmentId: environment.environmentId,
+            projectId: item.id,
+            name: item.title,
+            workspaceKey: normalizeMeshWorkspaceKey({
+              repositoryKey: item.repositoryIdentity?.canonicalKey ?? null,
+              workspaceRoot: item.workspaceRoot,
+              title: item.title,
+            }),
+          }));
+          const localRoutes = buildProviderRoutes({
+            providers,
+            executionNodeId: `server:${environment.environmentId}`,
+            observedAt: now,
+          }).map((route) => ({
+            ...route,
+            reachableProjects: localProjects,
+            projectIdentities: localProjectIdentities,
+          }));
+          const links = yield* peerLinks.list.pipe(
+            Effect.mapError((cause) =>
+              new MeshControlPlaneError({ reason: "unavailable", message: cause.message }),
+            ),
+          );
+          const peer = yield* PeerMcpClient.PeerMcpClient;
+          const remoteCatalog = yield* fetchMeshPeerProviderCatalogs({
+            links,
+            peer,
+            selfEnvironmentId: environment.environmentId,
+          });
+          const remoteRoutes = remoteCatalog.routes;
+          const unavailableEnvironments = remoteCatalog.unavailableEnvironments;
+          const routes = [...localRoutes, ...remoteRoutes].filter((route) =>
+            project === undefined
+              ? true
+              : route.reachableProjects.some(
+                  (candidate) =>
+                    candidate.environmentId === project.environmentId &&
+                    candidate.projectId === project.projectId,
+                ),
+          );
+          return { routes, unavailableEnvironments, observedAt: now };
         }),
         [WS_METHODS.peerProjectsBrowse]: PeerProjectOperations.browse,
         [WS_METHODS.peerProjectsRead]: PeerProjectOperations.read,

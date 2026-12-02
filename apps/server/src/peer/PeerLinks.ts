@@ -141,6 +141,7 @@ interface PeerLinkRow {
   readonly environment_id: string;
   readonly secret_name: string;
   readonly label: string;
+  readonly local_alias?: string | null;
   readonly urls_json: string;
   readonly access: string;
   readonly linked_at: string;

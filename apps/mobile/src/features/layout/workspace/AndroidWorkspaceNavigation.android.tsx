@@ -1,8 +1,10 @@
 import { selectedNavigationTab, visibleNavigationTabs } from "./navigation-tab-order";
 import { requireNativeView } from "expo";
 import { CommonActions, useNavigation } from "@react-navigation/native";
+import { useState } from "react";
 import {
   Keyboard,
+  Pressable,
   processColor,
   useWindowDimensions,
   View,
@@ -11,6 +13,8 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { SymbolView } from "../../../components/ui/AppSymbol";
+import { MeshNodeStatusModal } from "../../mesh-status/MeshNodeStatusModal";
 import { useAndroidControlSizing } from "../../../components/ui/useAndroidControlSizing";
 import { useToolbarLayout } from "../../../components/ui/useToolbarLayout";
 import { rootNavigationRef } from "../../../lib/rootNavigation";
@@ -84,6 +88,7 @@ export function AndroidWorkspaceNavigation(props: {
   const { layout } = useAdaptiveWorkspaceLayout();
   const { themeAppearance, themeVariables: colors } = useAppearancePreferences();
   const { scale, fabSize } = useAndroidControlSizing();
+  const [meshStatusOpen, setMeshStatusOpen] = useState(false);
   const window = useWindowDimensions();
   const rail = Boolean(props.rail);
   const floating = !rail && Boolean(props.floating);
@@ -103,6 +108,20 @@ export function AndroidWorkspaceNavigation(props: {
     (Math.max(insets.left, FLOATING_TABS.edge) - FLOATING_TABS.edge);
   const metrics = floatingTabsMetrics(tabs.length, scale, fabSize, barWidth, props.fillWidth);
   if (!rail && keyboardVisible) return null;
+
+  const openEnvironments = () => {
+    Keyboard.dismiss();
+    const rootState = rootNavigationRef.getRootState();
+    if (root && rootState) {
+      navigation.dispatch({
+        ...CommonActions.reset(
+          androidWorkspaceTabNavigationState(rootState, "settings", layout.usesSplitView),
+        ),
+        target: root.key,
+      });
+    }
+    props.onSelect?.();
+  };
 
   return (
     <View
@@ -125,7 +144,7 @@ export function AndroidWorkspaceNavigation(props: {
         textScale={scale}
         newEnabled={connectionState.hasConnections}
         safeAreaTop={toolbar.paddingTop}
-        safeAreaBottom={insets.bottom}
+        safeAreaBottom={rail ? insets.bottom + 56 : insets.bottom}
         headerHeight={toolbar.height}
         containerColor={nativeColor(containerColor)}
         selectedColor={nativeColor(selectedColor)}
@@ -167,6 +186,35 @@ export function AndroidWorkspaceNavigation(props: {
               : { height: 80 * Math.max(1, scale) }
         }
       />
+      {rail ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="节点状态"
+          onPress={() => setMeshStatusOpen(true)}
+          style={({ pressed }) => ({
+            position: "absolute",
+            left: 0,
+            width: ANDROID_WORKSPACE_RAIL_WIDTH,
+            bottom: insets.bottom + 12,
+            height: 48,
+            alignItems: "center",
+            justifyContent: "center",
+            opacity: pressed ? 0.6 : 1,
+          })}
+        >
+          <SymbolView
+            name="point.3.connected.trianglepath.dotted"
+            size={24}
+            tintColorClassName="accent-foreground-muted"
+          />
+        </Pressable>
+      ) : null}
+      {meshStatusOpen ? (
+        <MeshNodeStatusModal
+          onClose={() => setMeshStatusOpen(false)}
+          onOpenEnvironments={openEnvironments}
+        />
+      ) : null}
     </View>
   );
 }

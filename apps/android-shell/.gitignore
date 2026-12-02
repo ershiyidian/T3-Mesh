@@ -1,0 +1,8 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+app/src/main/assets/web/
+tablet-verify*.png
+tablet-verify*.jpg

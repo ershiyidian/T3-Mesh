@@ -1302,21 +1302,24 @@ const make = Effect.gen(function* () {
         const resolved = toEffective(materializedNext);
         materialized = { source: next, value: resolved };
         yield* emitChange(next);
-        try {
-          const syncState = buildLocalClusterFieldSyncState({
-            clusterId: process.env.T3_MESH_CLUSTER_ID?.trim() || "default",
-            environmentId: (process.env.T3_ENVIRONMENT_ID?.trim() || "local") as EnvironmentId,
-            ...(next.globalSystemPrompt !== undefined
-              ? { globalSystemPrompt: next.globalSystemPrompt }
-              : {}),
-            ...(next.providerSystemPrompts !== undefined
-              ? { providerSystemPrompts: next.providerSystemPrompts }
-              : {}),
-          });
-          publishLocalClusterConfigSync(syncState);
-        } catch {
-          // Config sync is best-effort and must never block local settings persistence.
-        }
+        yield* Effect.try({
+          try: () => {
+            // @effect-diagnostics-next-line processEnvInEffect:off
+            const clusterId = process.env.T3_MESH_CLUSTER_ID?.trim() || "default";
+            // @effect-diagnostics-next-line processEnvInEffect:off
+            const environmentId = (process.env.T3_ENVIRONMENT_ID?.trim() || "local") as EnvironmentId;
+            const syncState = buildLocalClusterFieldSyncState({
+              clusterId,
+              environmentId,
+              ...(next.systemPrompt !== undefined ? { globalSystemPrompt: next.systemPrompt } : {}),
+              ...(next.providerSystemPrompts !== undefined
+                ? { providerSystemPrompts: next.providerSystemPrompts }
+                : {}),
+            });
+            publishLocalClusterConfigSync(syncState);
+          },
+          catch: () => undefined,
+        }).pipe(Effect.ignore);
         return resolved;
       }),
     );

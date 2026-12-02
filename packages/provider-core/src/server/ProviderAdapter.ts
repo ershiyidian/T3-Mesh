@@ -26,6 +26,7 @@ import {
   ProviderUserInputAnswers,
   ProviderSessionId,
   ProviderThreadId,
+  EnvironmentId,
   ProviderTurnId,
   RuntimeMode,
   RuntimeRequestId,
@@ -543,6 +544,7 @@ export interface ProviderAdapterV2EnsureThreadInput {
 
 export interface ProviderAdapterV2TurnInput {
   readonly appThread: OrchestrationV2AppThread;
+  readonly ownerEnvironmentId?: EnvironmentId;
   readonly autoWorkspace?: boolean;
   readonly threadId: ThreadId;
   readonly runId: RunId;

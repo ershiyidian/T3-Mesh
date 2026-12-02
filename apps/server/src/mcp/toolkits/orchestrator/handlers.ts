@@ -1,7 +1,8 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure, type ThreadId } from "@t3tools/contracts";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
 
+import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
@@ -13,27 +14,99 @@ import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import {
   getActiveGeminiThread,
   recordUserProgressNote,
-  resolveActiveGeminiThreadId,
+  registerActiveGeminiThread,
 } from "../../GeminiPiggybackInbox.ts";
-import { resolveGeminiTurnBinding } from "../../GeminiTurnBindings.ts";
+import {
+  resolveGeminiTurnBindingStatus,
+} from "../../GeminiTurnBindings.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
 
 const handlers = {
+  t3_mesh_provider_catalog: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      return yield* service.meshProviderCatalog(scope, input);
+    }),
+  ),
+  t3_mesh_shell_snapshot: McpToolAccess.reads((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      return yield* service.meshShellSnapshot(scope, input);
+    }),
+  ),
   t3_notify_user: McpToolAccess.reads((input) =>
-    Effect.sync(() => {
-      const bound = resolveGeminiTurnBinding(undefined);
-      const candidateTid = input.threadId ?? bound?.parentThreadId ?? resolveActiveGeminiThreadId(input);
-      // Only accept threadIds that match a registered active Gemini thread or bound turn.
-      const tid =
-        candidateTid &&
-        (getActiveGeminiThread(candidateTid) !== undefined ||
-          bound?.parentThreadId === candidateTid)
-          ? candidateTid
-          : undefined;
-      if (tid) recordUserProgressNote(tid, input.message);
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const rawTurnRefId = input.turnRefId?.trim() || undefined;
+      const rawThreadId = input.threadId?.trim() || undefined;
+      let tid: string | undefined;
+      let ownerEnvId: string | undefined;
+      if (rawTurnRefId) {
+        const res = resolveGeminiTurnBindingStatus(rawTurnRefId);
+        if (res.status === "expired") {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `TURN_CONTEXT_EXPIRED: turnRefId "${rawTurnRefId}" belongs to a finished or expired turn.`,
+          });
+        }
+        if (res.status === "missing") {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `TURN_CONTEXT_MISMATCH: turnRefId "${rawTurnRefId}" is not registered on this host.`,
+          });
+        }
+        if (rawThreadId && rawThreadId !== res.binding.parentThreadId) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `TURN_CONTEXT_MISMATCH: threadId "${rawThreadId}" does not match turnRefId "${rawTurnRefId}".`,
+          });
+        }
+        tid = res.binding.parentThreadId;
+        ownerEnvId = res.binding.ownerEnvironmentId ?? undefined;
+      } else if (rawThreadId) {
+        if (getActiveGeminiThread(rawThreadId) !== undefined) {
+          tid = rawThreadId;
+        } else {
+          // Owner restart recovery: verify the thread has an active run in ThreadManagementService.
+          const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+          const records = yield* threadManagement
+            .getThreadRecords(rawThreadId as ThreadId, ["runs"])
+            .pipe(Effect.orElseSucceed(() => null));
+          const activeRun = records ? ThreadManagementService.latestActiveRun(records) : undefined;
+          if (records && activeRun) {
+            registerActiveGeminiThread(rawThreadId, records.thread.projectId);
+            tid = rawThreadId;
+          } else {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "TURN_CONTEXT_REQUIRED: t3_notify_user requires turnRefId (from your current T3 Mesh task reference) or an active threadId.",
+            });
+          }
+        }
+      } else {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message:
+            "TURN_CONTEXT_REQUIRED: t3_notify_user requires turnRefId (from your current T3 Mesh task reference) or an active threadId.",
+        });
+      }
+      const remoteOwner = PeerForwarding.remoteTarget(scope, ownerEnvId as any);
+      if (remoteOwner !== undefined) {
+        const forwarding = yield* PeerForwarding.PeerForwarding;
+        return yield* forwarding.call(
+          scope,
+          OrchestratorToolkit.tools.t3_notify_user,
+          remoteOwner,
+          { message: input.message, threadId: tid },
+        );
+      }
+      recordUserProgressNote(tid, input.message);
       return {
         delivered: true,
-        ...(tid ? { threadId: tid } : {}),
+        threadId: tid,
         note: "Progress message delivered to user.",
       };
     }),
@@ -41,18 +114,57 @@ const handlers = {
   t3_delegate_async: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
-      const bound = resolveGeminiTurnBinding(input.turnRefId);
+      const rawTurnRefId = input.turnRefId?.trim() || undefined;
+      const rawParentThreadId = input.parentThreadId?.trim() || undefined;
+      const boundStatus = rawTurnRefId ? resolveGeminiTurnBindingStatus(rawTurnRefId) : null;
+      if (boundStatus?.status === "expired") {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `TURN_CONTEXT_EXPIRED: turnRefId "${rawTurnRefId}" belongs to a finished or expired turn. Pass the current turn's UUID from 'T3 Mesh task reference "<uuid>"'.`,
+        });
+      }
+      const bound = boundStatus?.status === "matched" ? boundStatus.binding : undefined;
+      if (bound && rawParentThreadId && rawParentThreadId !== bound.parentThreadId) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `TURN_CONTEXT_MISMATCH: parentThreadId "${rawParentThreadId}" does not match turnRefId "${rawTurnRefId}" owner thread "${bound.parentThreadId}".`,
+        });
+      }
+      if (
+        bound &&
+        input.environmentId &&
+        bound.ownerEnvironmentId &&
+        input.environmentId !== bound.ownerEnvironmentId
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `TURN_CONTEXT_MISMATCH: environmentId "${input.environmentId}" does not match turnRefId "${rawTurnRefId}" owner environment "${bound.ownerEnvironmentId}".`,
+        });
+      }
       const targetEnv =
-        input.environmentId ?? (bound?.ownerEnvironmentId as typeof input.environmentId);
+        (bound?.ownerEnvironmentId as typeof input.environmentId) ?? input.environmentId;
       const remoteEnvId = PeerForwarding.remoteTarget(scope, targetEnv);
       if (remoteEnvId !== undefined) {
+        if (bound && !bound.parentRunId) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `TURN_CONTEXT_MISMATCH: cross-node turn binding "${rawTurnRefId}" is missing parentRunId; cannot verify active run on remote owner.`,
+          });
+        }
         const forwarding = yield* PeerForwarding.PeerForwarding;
-        const { environmentId: _env, ...rest } = input;
+        const { environmentId: _env, turnRefId: _localRef, ...rest } = input;
+        const forwardedInput = bound
+          ? {
+              ...rest,
+              parentThreadId: bound.parentThreadId,
+              parentRunId: bound.parentRunId!,
+            }
+          : { ...rest, ...(rawTurnRefId ? { turnRefId: rawTurnRefId } : {}) };
         return yield* forwarding.call(
           scope,
           OrchestratorToolkit.tools.t3_delegate_async,
           remoteEnvId,
-          rest,
+          forwardedInput,
         );
       }
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;

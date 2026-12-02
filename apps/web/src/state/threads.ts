@@ -18,6 +18,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
+import { meshViewEnvironmentIdsAtom, meshViewSnapshotForEnvironmentAtom } from "./mesh";
 import { serverEnvironment } from "./server";
 import { environmentShell } from "./shell";
 
@@ -37,9 +38,17 @@ const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRunti
 export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
   environmentThreads.stateAtom,
 );
+const unifiedThreadSnapshotAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make(
+    (get) =>
+      get(threadEnvironment.snapshotAtom(environmentId)) ??
+      get(meshViewSnapshotForEnvironmentAtom(environmentId)),
+  ).pipe(Atom.withLabel(`web-unified-thread-snapshot:${environmentId}`)),
+);
 export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
-  snapshotAtom: threadEnvironment.snapshotAtom,
+  additionalEnvironmentIdsAtom: meshViewEnvironmentIdsAtom,
+  snapshotAtom: unifiedThreadSnapshotAtom,
   hiddenThreadTagsAtom: serverEnvironment.hiddenThreadTagsAtom,
 });
 export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({

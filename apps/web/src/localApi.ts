@@ -11,6 +11,7 @@ import { requestConfirmDialog } from "./confirmDialog";
 import { dismissContextMenu, showContextMenuFallback } from "./contextMenuFallback";
 import { readBrowserClientSettings, writeBrowserClientSettings } from "./clientPersistenceStorage";
 import { m } from "./i18n/messages";
+import { getNativeHost } from "./platform/nativeHost";
 
 let cachedApi: LocalApi | undefined;
 
@@ -18,8 +19,11 @@ export function createLocalApi(): LocalApi {
   return {
     dialogs: {
       pickFolder: async (options) => {
-        if (!window.desktopBridge) return null;
-        return window.desktopBridge.pickFolder(options);
+        return getNativeHost().pickFolder(
+          typeof options?.initialPath === "string"
+            ? { initialPath: options.initialPath }
+            : undefined,
+        );
       },
       confirm: async (message, options?: ConfirmDialogOptions) => {
         return requestConfirmDialog(message, options) ?? false;
@@ -27,8 +31,9 @@ export function createLocalApi(): LocalApi {
     },
     shell: {
       openExternal: async (url) => {
-        if (window.desktopBridge) {
-          const opened = await window.desktopBridge.openExternal(url);
+        const host = getNativeHost();
+        if (host.info.hostKind !== "browser") {
+          const opened = await host.openExternal(url);
           if (!opened) {
             throw new Error(m(msg("Unable to open link.")));
           }

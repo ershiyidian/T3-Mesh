@@ -45,11 +45,13 @@ import { isGeminiClient, withGeminiReadOnlyToolHints } from "./GeminiToolHints.t
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import { drainPiggybackTextForMcpCall } from "./GeminiPiggybackInbox.ts";
+import { resolveGeminiTurnBinding } from "./GeminiTurnBindings.ts";
 import {
   extractMcpCallMetadata,
   extractMcpOutputPreview,
   publishMcpActivity,
 } from "./McpActivityBus.ts";
+import { recordUnassignedMcpAudit, type McpAttributionSource } from "./McpActivityIngress.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as MeshFederation from "./MeshFederation.ts";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@t3tools/provider-core/server/mcpSession";
@@ -89,6 +91,8 @@ import { PullRequestsToolkit } from "./toolkits/pullRequests/tools.ts";
 import * as IssuesHandlers from "./toolkits/issues/handlers.ts";
 import { IssuesToolkit } from "./toolkits/issues/tools.ts";
 import * as DeviceHandlers from "./toolkits/device/handlers.ts";
+import * as MeshDeviceHandlers from "./toolkits/meshDevice/handlers.ts";
+import { MeshDeviceToolkit } from "./toolkits/meshDevice/tools.ts";
 import {
   DeviceScreenshotTool,
   DeviceScreenshotToolkit,
@@ -669,6 +673,14 @@ const decodeAsAdvertised = <Tools extends Record<string, Tool.Any>>(
             decode: SchemaGetter.transform((input) => {
               if (!Predicate.isReadonlyObject(input)) return input;
               const { t3TaskId: _taskId, ...argumentsForTool } = input;
+              if (
+                Predicate.isReadonlyObject(argumentsForTool.arguments) &&
+                "t3TaskId" in argumentsForTool.arguments
+              ) {
+                const { t3TaskId: _nestedTaskId, ...cleanNested } =
+                  argumentsForTool.arguments as Record<string, unknown>;
+                return { ...argumentsForTool, arguments: cleanNested };
+              }
               return argumentsForTool;
             }),
             encode: SchemaGetter.passthrough(),
@@ -742,7 +754,7 @@ const registerPreviewSnapshot = Effect.fn("McpHttpServer.registerPreviewSnapshot
     tool: new McpSchema.Tool({
       name: tool.name,
       description: Tool.getDescription(tool),
-      inputSchema: advertisedJsonSchema(tool),
+      inputSchema: withOptionalT3TaskIdProperty(advertisedJsonSchema(tool)),
       annotations: {
         ...Context.getOption(tool.annotations, Tool.Title).pipe(
           Option.map((title) => ({ title })),
@@ -944,7 +956,7 @@ const registerImageTool = Effect.fn("McpHttpServer.registerImageTool")(function*
     tool: new McpSchema.Tool({
       name: tool.name,
       description: Tool.getDescription(tool),
-      inputSchema: advertisedJsonSchema(tool),
+      inputSchema: withOptionalT3TaskIdProperty(advertisedJsonSchema(tool)),
       annotations: {
         ...Context.getOption(tool.annotations, Tool.Title).pipe(
           Option.map((title) => ({ title })),
@@ -1084,11 +1096,105 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                 );
                 const clientLabel = Option.getOrUndefined(scopeOpt)?.client?.label ?? null;
                 const clientSessionId = Option.getOrUndefined(scopeOpt)?.client?.sessionId ?? null;
-                const shouldMirror = name !== T3_INVOKE_TOOL;
+                const shouldMirror = name !== T3_INVOKE_TOOL && !name.startsWith("t3_mesh_device_");
                 const startedAt = yield* Clock.currentTimeMillis;
                 const callId = `${name}-${startedAt}-${nextMcpActivityCallSeq++}`;
-                const meta = shouldMirror ? extractMcpCallMetadata(name, payload) : null;
-                if (shouldMirror && meta) {
+                const rawMeta = shouldMirror ? extractMcpCallMetadata(name, payload) : null;
+                let verifiedTaskId: string | null = null;
+                let verifiedThreadId: string | null = null;
+                let verifiedRunId: string | null = null;
+                let attributionSource: McpAttributionSource = "unattributed";
+                let dropReason: string | null = null;
+                let shouldPublishActivity = true;
+
+                if (rawMeta?.taskIdConflict) {
+                  dropReason = "task_id_conflict";
+                  const audit = recordUnassignedMcpAudit({
+                    clientLabel,
+                    clientSessionId,
+                    toolName: name,
+                    rawTaskId: rawMeta.taskId,
+                    reason: dropReason,
+                    workspace: rawMeta.workspace,
+                  });
+                  yield* Effect.annotateCurrentSpan({
+                    "t3.attribution_source": attributionSource,
+                    "t3.drop_reason": dropReason,
+                    "t3.audit_event_id": audit.eventId,
+                  });
+                  return {
+                    isError: true,
+                    content: [
+                      {
+                        type: "text" as const,
+                        text: `T3_CONTEXT_CONFLICT (requestId=${audit.eventId}): conflicting t3TaskId between top-level and nested arguments. Retry with a single matching t3TaskId.`,
+                      },
+                    ],
+                  };
+                }
+
+                // Discovery tools require no turn binding; delegation/notify tools enforce their own
+                // turnRefId validation inside their handlers.
+                const requiresExplicitTurnAttribution =
+                  name !== "t3_mesh_catalog" &&
+                  name !== "tool_search" &&
+                  name !== "t3_delegate_async" &&
+                  name !== "t3_delegate_status" &&
+                  name !== "t3_notify_user";
+                if (shouldMirror && rawMeta) {
+                  if (clientLabel !== "Google") {
+                    if (rawMeta.taskId) {
+                      verifiedTaskId = rawMeta.taskId;
+                      attributionSource = "explicit";
+                    }
+                  } else {
+                    const explicitBinding = rawMeta.taskId
+                      ? resolveGeminiTurnBinding(rawMeta.taskId)
+                      : undefined;
+                    if (explicitBinding) {
+                      verifiedTaskId = explicitBinding.turnRefId;
+                      verifiedThreadId = explicitBinding.parentThreadId;
+                      verifiedRunId = explicitBinding.parentRunId;
+                      attributionSource = "explicit";
+                    } else if (!rawMeta.taskId) {
+                      dropReason = "missing_task_id";
+                      shouldPublishActivity = false;
+                    } else {
+                      dropReason = "unknown_or_expired_task_id";
+                      shouldPublishActivity = false;
+                    }
+
+                    if (verifiedTaskId === null && requiresExplicitTurnAttribution) {
+                      const audit = recordUnassignedMcpAudit({
+                        clientLabel,
+                        clientSessionId,
+                        toolName: name,
+                        rawTaskId: rawMeta.taskId,
+                        reason: dropReason ?? "unattributed",
+                        workspace: rawMeta.workspace,
+                      });
+                      yield* Effect.annotateCurrentSpan({
+                        "t3.raw_task_id": rawMeta.taskId ?? "",
+                        "t3.verified_task_id": "",
+                        "t3.attribution_source": "unattributed",
+                        "t3.drop_reason": dropReason ?? "unattributed",
+                        "t3.audit_event_id": audit.eventId,
+                      });
+                    }
+                  }
+                }
+
+                if (shouldMirror && rawMeta) {
+                  yield* Effect.annotateCurrentSpan({
+                    "t3.raw_task_id": rawMeta.taskId ?? "",
+                    "t3.verified_task_id": verifiedTaskId ?? "",
+                    "t3.attribution_source": attributionSource,
+                    ...(dropReason ? { "t3.drop_reason": dropReason } : {}),
+                  });
+                }
+
+                const meta = rawMeta ? { ...rawMeta, taskId: verifiedTaskId } : null;
+                if (shouldMirror && shouldPublishActivity && meta) {
                   publishMcpActivity({
                     callId,
                     clientLabel,
@@ -1097,6 +1203,9 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                     kind: meta.kind,
                     workspace: meta.workspace,
                     taskId: meta.taskId,
+                    threadId: verifiedThreadId,
+                    runId: verifiedRunId,
+                    attributionSource,
                     command: meta.command,
                     ...(meta.paths === undefined ? {} : { paths: meta.paths }),
                     ...(meta.diffPreview === undefined ? {} : { diffPreview: meta.diffPreview }),
@@ -1111,7 +1220,7 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                   Effect.tapError((err) =>
                     Clock.currentTimeMillis.pipe(
                       Effect.map((nowMs) => {
-                        if (!shouldMirror || !meta) return;
+                        if (!shouldMirror || !shouldPublishActivity || !meta) return;
                         publishMcpActivity({
                           callId,
                           clientLabel,
@@ -1120,6 +1229,9 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                           kind: meta.kind,
                           workspace: meta.workspace,
                           taskId: meta.taskId,
+                          threadId: verifiedThreadId,
+                          runId: verifiedRunId,
+                          attributionSource,
                           command: meta.command,
                           ...(meta.paths === undefined ? {} : { paths: meta.paths }),
                           ...(meta.diffPreview === undefined
@@ -1132,7 +1244,9 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                           status: "failed",
                           durationMs: nowMs - startedAt,
                           outputPreview:
-                            err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500),
+                            err instanceof Error
+                              ? err.message.slice(0, 500)
+                              : String(err).slice(0, 500),
                         });
                       }),
                     ),
@@ -1140,7 +1254,7 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                   Effect.onInterrupt(() =>
                     Clock.currentTimeMillis.pipe(
                       Effect.map((nowMs) => {
-                        if (!shouldMirror || !meta) return;
+                        if (!shouldMirror || !shouldPublishActivity || !meta) return;
                         publishMcpActivity({
                           callId,
                           clientLabel,
@@ -1149,6 +1263,9 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                           kind: meta.kind,
                           workspace: meta.workspace,
                           taskId: meta.taskId,
+                          threadId: verifiedThreadId,
+                          runId: verifiedRunId,
+                          attributionSource,
                           command: meta.command,
                           ...(meta.paths === undefined ? {} : { paths: meta.paths }),
                           ...(meta.diffPreview === undefined
@@ -1166,7 +1283,7 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                     ),
                   ),
                 );
-                if (shouldMirror && meta) {
+                if (shouldMirror && shouldPublishActivity && meta) {
                   const nowMs = yield* Clock.currentTimeMillis;
                   const { isError, preview, terminalSessionId } = extractMcpOutputPreview(result);
                   publishMcpActivity({
@@ -1177,6 +1294,9 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                     kind: meta.kind,
                     workspace: meta.workspace,
                     taskId: meta.taskId,
+                    threadId: verifiedThreadId,
+                    runId: verifiedRunId,
+                    attributionSource,
                     command: meta.command,
                     ...(meta.paths === undefined ? {} : { paths: meta.paths }),
                     ...(meta.diffPreview === undefined ? {} : { diffPreview: meta.diffPreview }),
@@ -1191,13 +1311,11 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                     ...(preview === undefined ? {} : { outputPreview: preview }),
                   });
                 }
+                if (!result || !("content" in result) || !Array.isArray(result.content)) {
+                  return result;
+                }
                 const piggyback = drainPiggybackTextForMcpCall(payload);
-                if (
-                  !piggyback ||
-                  !result ||
-                  !("content" in result) ||
-                  !Array.isArray(result.content)
-                ) {
+                if (!piggyback) {
                   return result;
                 }
                 return {
@@ -1211,6 +1329,28 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
   });
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, tracingServer));
 });
+
+const T3_TASK_ID_PROPERTY = {
+  type: "string" as const,
+  description: "Optional T3 Mesh turnRefId/task UUID for live activity attribution.",
+};
+
+export function withOptionalT3TaskIdProperty(
+  schema: Record<string, unknown>,
+): Record<string, unknown> {
+  const props = Predicate.isReadonlyObject(schema.properties) ? schema.properties : {};
+  if ("t3TaskId" in props || "turnRefId" in props) {
+    return { ...schema, type: "object" };
+  }
+  return {
+    ...schema,
+    type: "object",
+    properties: {
+      ...props,
+      t3TaskId: T3_TASK_ID_PROPERTY,
+    },
+  };
+}
 
 /** `McpServer.registerToolkit` advertises the full codec schema; agents get the compact one. */
 const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(function* <
@@ -1232,7 +1372,7 @@ const withAdvertisedSchemas = Effect.fn("McpHttpServer.withAdvertisedSchemas")(f
               ...options,
               tool: new McpSchema.Tool({
                 ...options.tool,
-                inputSchema: advertisedJsonSchema(tool),
+                inputSchema: withOptionalT3TaskIdProperty(advertisedJsonSchema(tool)),
               }),
             },
       );
@@ -1352,6 +1492,8 @@ const layerDeviceStandardToolkitRegistration = toolkitRegistration(
   DeviceHandlers.layerStandard,
 );
 
+const layerMeshDeviceToolkit = toolkitRegistration(MeshDeviceToolkit, MeshDeviceHandlers.layer);
+
 const layerDeviceScreenshotRegistration = imageToolRegistration(
   registerDeviceScreenshot(),
   DeviceHandlers.layerScreenshot,
@@ -1408,6 +1550,7 @@ export const layerTools = Layer.mergeAll(
   layerPullRequestsToolkit,
   layerIssuesToolkit,
   layerDeviceToolkit,
+  layerMeshDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
 );
@@ -1500,6 +1643,7 @@ const registerT3InvokeTool = Effect.fn("McpHttpServer.registerT3InvokeTool")(fun
             type: "string",
             description: "Optional JSON-encoded arguments object for the target tool.",
           },
+          t3TaskId: T3_TASK_ID_PROPERTY,
         },
         required: ["name"],
       },
@@ -1560,7 +1704,30 @@ const registerT3InvokeTool = Effect.fn("McpHttpServer.registerT3InvokeTool")(fun
           ],
         });
       }
-      const toolArgs = rawArgs === undefined ? {} : rawArgs;
+      const baseToolArgs: Record<string, unknown> =
+        rawArgs === undefined ? {} : { ...(rawArgs as Record<string, unknown>) };
+      const outerTaskId = typeof payload.t3TaskId === "string" ? payload.t3TaskId.trim() : "";
+      const innerAliases = [
+        typeof baseToolArgs.t3TaskId === "string" ? baseToolArgs.t3TaskId.trim() : "",
+        typeof baseToolArgs.turnRefId === "string" ? baseToolArgs.turnRefId.trim() : "",
+        typeof baseToolArgs.taskId === "string" ? baseToolArgs.taskId.trim() : "",
+      ].filter((v) => v.length > 0);
+      const distinctIds = new Set([...(outerTaskId ? [outerTaskId] : []), ...innerAliases]);
+      if (distinctIds.size > 1) {
+        return new McpSchema.CallToolResult({
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: "t3_invoke rejected: conflicting turn/task identifiers between outer t3TaskId and inner arguments (t3TaskId/turnRefId/taskId).",
+            },
+          ],
+        });
+      }
+      const toolArgs: Record<string, unknown> =
+        outerTaskId && innerAliases.length === 0
+          ? { ...baseToolArgs, t3TaskId: outerTaskId }
+          : baseToolArgs;
       return yield* Effect.withFiber((fiber) => {
         const client = Context.getUnsafe(fiber.context, McpSchema.McpServerClient);
         return server.callTool({ name: targetName, arguments: toolArgs }).pipe(
@@ -1640,14 +1807,16 @@ export const makeNativeToolRegistration = Effect.fn("McpHttpServer.makeNativeToo
             argumentsSchema.type === "object" &&
             (!Predicate.isReadonlyObject(argumentsSchema.properties) ||
               Object.keys(argumentsSchema.properties).length === 0);
-          const inputSchema = compactAdvertisedJsonSchema(
-            hasEmptyObjectArguments
-              ? { type: "object", properties: { ...targetProperties } }
-              : {
-                  type: "object",
-                  properties: { ...targetProperties, arguments: argumentsSchema },
-                  required: ["arguments"],
-                },
+          const inputSchema = withOptionalT3TaskIdProperty(
+            compactAdvertisedJsonSchema(
+              hasEmptyObjectArguments
+                ? { type: "object", properties: { ...targetProperties } }
+                : {
+                    type: "object",
+                    properties: { ...targetProperties, arguments: argumentsSchema },
+                    required: ["arguments"],
+                  },
+            ),
           );
           yield* server.addTool({
             tool: new McpSchema.Tool({

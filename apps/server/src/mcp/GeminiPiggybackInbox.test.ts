@@ -1,5 +1,11 @@
+// @effect-diagnostics globalDate:off
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { afterEach, describe, expect, it, vi } from "@effect/vitest";
 import {
+  configureGeminiPiggybackPersistence,
   drainPiggybackTextForMcpCall,
   enqueueSubagentResult,
   enqueueUserSteer,
@@ -162,5 +168,62 @@ describe("GeminiPiggybackInbox idle auto-wake & piggyback state machine", () => 
       },
     ]);
     expect(drainPiggybackTextForMcpCall({ threadId: "thread-1" })).toContain("Preserved");
+  });
+
+  it("persists queued subagent results across simulated gateway restarts", async () => {
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-piggyback-"));
+    const file = NodePath.join(dir, "piggyback-inbox.json");
+    try {
+      configureGeminiPiggybackPersistence(file);
+      registerActiveGeminiThread("thread-persist", "proj-1");
+      enqueueSubagentResult("thread-persist", {
+        taskId: "sub-persist",
+        title: "Persisted audit",
+        status: "completed",
+        output: "Survived restart",
+      });
+
+      // Simulate restart
+      resetGeminiPiggybackStateForTests();
+      registerActiveGeminiThread("thread-persist", "proj-1");
+      configureGeminiPiggybackPersistence(file);
+
+      const drained = drainPiggybackTextForMcpCall({ threadId: "thread-persist" });
+      expect(drained).toContain("Survived restart");
+      expect(drained).toContain("sub-persist");
+    } finally {
+      resetGeminiPiggybackStateForTests();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("wakes idle thread when persisted inbox is hydrated before wake handler registration", async () => {
+    vi.useFakeTimers();
+    const dir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "t3-piggyback-wake-"));
+    const file = NodePath.join(dir, "piggyback-inbox.json");
+    try {
+      configureGeminiPiggybackPersistence(file);
+      enqueueSubagentResult("thread-idle-persist", {
+        taskId: "sub-wake",
+        title: "Persisted idle wake",
+        status: "completed",
+        output: "Woke after restart",
+      });
+
+      // Simulate restart: hydrate BEFORE registering wake handler
+      resetGeminiPiggybackStateForTests();
+      configureGeminiPiggybackPersistence(file);
+
+      const wakeSpy = vi.fn();
+      setIdleSubagentWakeHandler(wakeSpy, { graceMs: 100 });
+      vi.advanceTimersByTime(150);
+
+      expect(wakeSpy).toHaveBeenCalledTimes(1);
+      expect(wakeSpy.mock.calls[0]?.[0]?.threadId).toBe("thread-idle-persist");
+      expect(wakeSpy.mock.calls[0]?.[0]?.promptText).toContain("Woke after restart");
+    } finally {
+      resetGeminiPiggybackStateForTests();
+      await NodeFSP.rm(dir, { recursive: true, force: true });
+    }
   });
 });

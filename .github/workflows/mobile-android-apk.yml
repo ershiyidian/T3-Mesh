@@ -15,7 +15,7 @@ concurrency:
 jobs:
   mirror:
     name: Mirror beta APK
-    if: github.repository == 'pingdotgg/t3code'
+    if: github.repository == 'pingdotgg/t3code' || vars.T3CODE_ENABLE_FORK_RELEASE == 'true'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:

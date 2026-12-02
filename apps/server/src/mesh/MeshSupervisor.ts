@@ -1,3 +1,4 @@
+// @effect-diagnostics globalTimers:off
 // @effect-diagnostics nodeBuiltinImport:off -- Process supervisor, TOML rendering, and SHA-256 verification.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
@@ -286,8 +287,11 @@ export function buildSupervisorLaunchSpecs(input: {
 export class MeshBundleSupervisor {
   private readonly children = new Map<string, NodeChildProcess.ChildProcess>();
   private stopping = false;
+  private readonly specs: ReadonlyArray<SupervisedChildSpec>;
 
-  constructor(private readonly specs: ReadonlyArray<SupervisedChildSpec>) {}
+  constructor(specs: ReadonlyArray<SupervisedChildSpec>) {
+    this.specs = specs;
+  }
 
   start(): void {
     this.stopping = false;

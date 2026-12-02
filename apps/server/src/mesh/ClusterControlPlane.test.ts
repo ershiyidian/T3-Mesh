@@ -1,6 +1,7 @@
+// @effect-diagnostics globalDate:off
 import * as NodeNet from "node:net";
 import { EnvironmentId } from "@t3tools/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 import { ClusterRoster } from "./ClusterRoster.ts";
 import {
   generateClusterRootCa,

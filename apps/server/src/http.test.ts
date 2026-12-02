@@ -4,6 +4,7 @@ import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -15,6 +16,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as References from "effect/References";
+import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServerResponse } from "effect/http";
 import { ASSET_ROUTE_PREFIX } from "./assets/AssetAccess.ts";
@@ -32,6 +34,8 @@ import { ORCHESTRATION_PROTOCOL_HEADER } from "@t3tools/contracts";
 import { FILE_PREVIEW_SCROLL_SCRIPT } from "@t3tools/shared/htmlRender";
 
 import * as ServerConfig from "./config.ts";
+import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
+import * as MeshDevicePlane from "./mesh/MeshDevicePlane.ts";
 
 import { assetResponseHeaders, assetFileResponse, downloadContentDisposition } from "./http.ts";
 import * as ServerHttp from "./http.ts";
@@ -311,13 +315,23 @@ const makeStaticRequest = Effect.fn("HttpTest.makeStaticRequest")(function* (sta
     ),
   );
   const client = Context.get(services, HttpClient.HttpClient);
-  return (resource: string, options?: HttpClientRequest.Options) =>
+  const request = (resource: string, options?: HttpClientRequest.Options) =>
     client.execute(HttpClientRequest.make(options?.method ?? "GET")(resource, options));
+  return Object.assign(request, {
+    json: (resource: string, body: unknown, headers?: Record<string, string>) => {
+      const post = HttpClientRequest.post(resource);
+      const request = headers ? HttpClientRequest.setHeaders(post, headers) : post;
+      return client.execute(HttpClientRequest.bodyJsonUnsafe(request, body));
+    },
+  });
 });
 
 it.layer(
-  ServerConfig.layerTest(process.cwd(), { prefix: "t3-static-http-test-" }).pipe(
-    Layer.provideMerge(NodeServices.layer),
+  Layer.mergeAll(
+    ServerConfig.layerTest(process.cwd(), { prefix: "t3-static-http-test-" }).pipe(
+      Layer.provideMerge(NodeServices.layer),
+    ),
+    Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
   ),
 )("static HTTP responses", (it) => {
   it.effect("revalidates non-HTML files and returns changed contents", () =>
@@ -587,6 +601,151 @@ it.layer(
       yield* Queue.take(closed);
       expect(active.size).toBe(0);
     }),
+  );
+
+  it.effect("registers, authenticates, heartbeats, and revokes a mobile-edge device", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const staticDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mesh-device-http-" });
+      const request = yield* makeStaticRequest(staticDir);
+      const registered = yield* request.json("/api/mesh/devices/register", {
+        deviceId: "http-tablet",
+        label: "Tablet",
+        platform: "android",
+        capabilities: ["device.status"],
+        grantedScopes: ["device.status"],
+      });
+      expect(registered.status).toBe(200);
+      const registration = yield* registered.json;
+      const token = (registration as { deviceToken: string }).deviceToken;
+      expect(token).toBeTruthy();
+      const heartbeat = yield* request.json(
+        "/api/mesh/devices/http-tablet/heartbeat",
+        {},
+        { "x-t3-device-token": token },
+      );
+      expect(heartbeat.status).toBe(200);
+      const invalid = yield* request.json(
+        "/api/mesh/devices/http-tablet/heartbeat",
+        {},
+        { "x-t3-device-token": "invalid-token" },
+      );
+      expect(invalid.status).toBe(401);
+      const revoked = yield* request.json("/api/mesh/devices/http-tablet/revoke", {});
+      expect(revoked.status).toBe(200);
+      const afterRevoke = yield* request.json(
+        "/api/mesh/devices/http-tablet/heartbeat",
+        {},
+        { "x-t3-device-token": token },
+      );
+      expect(afterRevoke.status).toBe(401);
+    }),
+  );
+
+  it.effect(
+    "streams live SSE commands, handles ack/result, and closes stream on revoke",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const staticDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mesh-device-sse-" });
+        const request = yield* makeStaticRequest(staticDir);
+
+        const bootstrapRes = yield* request("/api/mesh/bootstrap");
+        expect(bootstrapRes.status).toBe(200);
+        const bootstrapBody = (yield* bootstrapRes.json) as {
+          ok: boolean;
+          gateways: Array<{ baseUrl: string }>;
+        };
+        expect(bootstrapBody.ok).toBe(true);
+        expect(bootstrapBody.gateways.length).toBeGreaterThan(0);
+
+        const registered = yield* request.json("/api/mesh/devices/register", {
+          deviceId: "sse-tablet",
+          label: "SSE Tablet",
+          platform: "android",
+          capabilities: ["device.status"],
+          grantedScopes: ["device.status"],
+          pushChannel: {
+            kind: "unifiedpush",
+            endpoint: "https://ntfy.example/t3-sse",
+            updatedAt: yield* Clock.currentTimeMillis,
+          },
+        });
+        expect(registered.status).toBe(200);
+        const token = ((yield* registered.json) as { deviceToken: string }).deviceToken;
+
+        const sseRes = yield* request("/api/mesh/devices/sse-tablet/stream", {
+          headers: { "x-t3-device-token": token, accept: "text/event-stream" },
+        });
+        expect(sseRes.status).toBe(200);
+        expect(sseRes.headers["content-type"]).toContain("text/event-stream");
+
+        const connectedDeferred = yield* Deferred.make<void>();
+        const commandDeferred = yield* Deferred.make<string>();
+        const decoder = new TextDecoder();
+        let sseBuffer = "";
+
+        const readerFiber = yield* sseRes.stream.pipe(
+          Stream.runForEach((chunk) =>
+            Effect.gen(function* () {
+              sseBuffer += decoder.decode(chunk, { stream: true });
+              if (sseBuffer.includes(": connected")) {
+                yield* Deferred.succeed(connectedDeferred, undefined);
+              }
+              const match = sseBuffer.match(/event: command\ndata: ([^\n]+)\n\n/);
+              if (match?.[1]) {
+                yield* Deferred.succeed(commandDeferred, match[1]);
+              }
+            }),
+          ),
+          Effect.forkScoped,
+        );
+
+        yield* Deferred.await(connectedDeferred);
+
+        const enqueued = yield* Effect.promise(() =>
+          MeshDevicePlane.enqueueCommand({
+            deviceId: "sse-tablet",
+            action: "device.status",
+            params: {},
+            requestedBy: { clientLabel: "sse-e2e" },
+          }),
+        );
+
+        const rawEventJson = yield* Deferred.await(commandDeferred);
+        const parsedCmd = JSON.parse(rawEventJson) as { commandId: string; action: string };
+        expect(parsedCmd.commandId).toBe(enqueued.commandId);
+        expect(parsedCmd.action).toBe("device.status");
+
+        const ackRes = yield* request.json(
+          `/api/mesh/devices/sse-tablet/commands/${encodeURIComponent(enqueued.commandId)}/ack`,
+          {},
+          { "x-t3-device-token": token },
+        );
+        expect(ackRes.status).toBe(200);
+
+        const resultRes = yield* request.json(
+          `/api/mesh/devices/sse-tablet/commands/${encodeURIComponent(enqueued.commandId)}/result`,
+          { status: "completed", result: { batteryLevel: 0.91 } },
+          { "x-t3-device-token": token },
+        );
+        expect(resultRes.status).toBe(200);
+
+        const finalCmd = MeshDevicePlane.getCommand(enqueued.commandId);
+        expect(finalCmd?.status).toBe("completed");
+        expect(finalCmd?.result).toEqual({ batteryLevel: 0.91 });
+
+        const revokeRes = yield* request.json("/api/mesh/devices/sse-tablet/revoke", {});
+        expect(revokeRes.status).toBe(200);
+
+        const streamExit = yield* Fiber.await(readerFiber);
+        expect(streamExit).toBeDefined();
+
+        const reconnectAfterRevoke = yield* request("/api/mesh/devices/sse-tablet/stream", {
+          headers: { "x-t3-device-token": token, accept: "text/event-stream" },
+        });
+        expect(reconnectAfterRevoke.status).toBe(401);
+      }),
   );
 });
 

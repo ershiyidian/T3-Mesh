@@ -1,3 +1,10 @@
+// @effect-diagnostics globalRandom:off
+// @effect-diagnostics globalTimers:off
+// @effect-diagnostics nodeBuiltinImport:off globalDate:off
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import { resolveGeminiTurnBinding } from "./GeminiTurnBindings.ts";
+
 /**
  * Thread-scoped piggyback inbox & idle auto-wake coordinator for Gemini Web (ACP/MCP) turns.
  *
@@ -62,6 +69,51 @@ const idleWakeTimersByThread = new Map<string, ReturnType<typeof setTimeout>>();
 
 let idleWakeHandler: IdleSubagentWakeHandler | null = null;
 let idleWakeGraceMs = DEFAULT_IDLE_WAKE_GRACE_MS;
+let persistencePath: string | null = null;
+
+function persistInbox(): void {
+  if (!persistencePath) return;
+  try {
+    const dir = NodePath.dirname(persistencePath);
+    NodeFS.mkdirSync(dir, { recursive: true });
+    const tmpPath = `${persistencePath}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
+    const payload = JSON.stringify({
+      version: 1,
+      inboxByThread: Object.fromEntries(inboxByThread.entries()),
+    });
+    NodeFS.writeFileSync(tmpPath, payload, "utf8");
+    NodeFS.renameSync(tmpPath, persistencePath);
+  } catch {
+    // Best-effort persistence; never break live inbox delivery on IO errors.
+  }
+}
+
+/**
+ * Enables best-effort atomic JSON persistence for queued subagent results and
+ * steers so gateway restarts never lose pending async subagent updates.
+ */
+export function configureGeminiPiggybackPersistence(filePath: string | null): void {
+  persistencePath = filePath?.trim() || null;
+  if (!persistencePath) return;
+  try {
+    if (!NodeFS.existsSync(persistencePath)) return;
+    const raw = JSON.parse(NodeFS.readFileSync(persistencePath, "utf8")) as {
+      readonly inboxByThread?: Record<string, ReadonlyArray<InboxItem>>;
+    };
+    if (raw?.inboxByThread && typeof raw.inboxByThread === "object") {
+      for (const [threadId, items] of Object.entries(raw.inboxByThread)) {
+        if (!Array.isArray(items) || items.length === 0) continue;
+        const existing = inboxByThread.get(threadId) ?? [];
+        inboxByThread.set(threadId, [...existing, ...items]);
+        if (!activeThreads.has(threadId) && items.some((i) => i.kind === "subagent")) {
+          scheduleIdleWakeIfNeeded(threadId);
+        }
+      }
+    }
+  } catch {
+    // Ignore corrupt snapshot; next mutation overwrites cleanly.
+  }
+}
 
 export function setIdleSubagentWakeHandler(
   handler: IdleSubagentWakeHandler | null,
@@ -70,6 +122,11 @@ export function setIdleSubagentWakeHandler(
   idleWakeHandler = handler;
   if (options?.graceMs !== undefined && options.graceMs >= 0) {
     idleWakeGraceMs = options.graceMs;
+  }
+  if (handler) {
+    for (const threadId of inboxByThread.keys()) {
+      scheduleIdleWakeIfNeeded(threadId);
+    }
   }
 }
 
@@ -110,6 +167,7 @@ function popPendingSubagents(threadId: string): ReadonlyArray<PendingSubagentUpd
   }
   if (remaining.length === 0) inboxByThread.delete(threadId);
   else inboxByThread.set(threadId, remaining);
+  persistInbox();
   return subagents;
 }
 
@@ -120,6 +178,7 @@ export function requeueSubagentResults(
   if (items.length === 0) return;
   const list = inboxByThread.get(parentThreadId) ?? [];
   inboxByThread.set(parentThreadId, [...items, ...list]);
+  persistInbox();
 }
 
 function scheduleIdleWakeIfNeeded(threadId: string): void {
@@ -168,6 +227,7 @@ export function unregisterActiveGeminiThread(threadId: string): ReadonlyArray<Pe
   }
   if (remaining.length === 0) inboxByThread.delete(threadId);
   else inboxByThread.set(threadId, remaining);
+  persistInbox();
 
   if (undeliveredSteers.length > 0) {
     const prev = returnedSteersByThread.get(threadId) ?? [];
@@ -188,6 +248,7 @@ export function enqueueSubagentResult(
   const list = inboxByThread.get(parentThreadId) ?? [];
   list.push({ ...entry, kind: "subagent", createdAt: Date.now() });
   inboxByThread.set(parentThreadId, list);
+  persistInbox();
   if (!activeThreads.has(parentThreadId)) {
     scheduleIdleWakeIfNeeded(parentThreadId);
   }
@@ -200,6 +261,7 @@ export function enqueueUserSteer(
   const list = inboxByThread.get(threadId) ?? [];
   list.push({ ...entry, kind: "steer", createdAt: Date.now() });
   inboxByThread.set(threadId, list);
+  persistInbox();
 }
 
 export function recordUserProgressNote(threadId: string, message: string): UserProgressNote {
@@ -238,23 +300,31 @@ function resolveTargetThreadId(payload: unknown): string | undefined {
     payload !== null && typeof payload === "object"
       ? (payload as Record<string, unknown>)
       : undefined;
-  const explicitThreadId =
-    (typeof obj?.parentThreadId === "string" && obj.parentThreadId) ||
-    (typeof obj?.threadId === "string" && obj.threadId) ||
-    undefined;
+  const rawTurnRefId =
+    typeof obj?.turnRefId === "string" && obj.turnRefId.trim() ? obj.turnRefId.trim() : undefined;
+  const rawParentThreadId =
+    typeof obj?.parentThreadId === "string" && obj.parentThreadId.trim()
+      ? obj.parentThreadId.trim()
+      : undefined;
+  const rawThreadId =
+    typeof obj?.threadId === "string" && obj.threadId.trim() ? obj.threadId.trim() : undefined;
+  if (rawParentThreadId && rawThreadId && rawParentThreadId !== rawThreadId) {
+    return undefined;
+  }
+  const explicitThreadId = rawParentThreadId ?? rawThreadId;
+  if (rawTurnRefId) {
+    const binding = resolveGeminiTurnBinding(rawTurnRefId);
+    if (!binding) return undefined;
+    if (explicitThreadId && explicitThreadId !== binding.parentThreadId) {
+      return undefined;
+    }
+    return activeThreads.has(binding.parentThreadId) ? binding.parentThreadId : undefined;
+  }
   if (explicitThreadId && activeThreads.has(explicitThreadId)) {
     return explicitThreadId;
   }
-  const projectId = typeof obj?.projectId === "string" ? obj.projectId : undefined;
-  if (projectId) {
-    const matched = [...activeThreads.values()].filter((t) => t.projectId === projectId);
-    if (matched.length === 1) return matched[0]!.threadId;
-    if (matched.length > 1) return matched.at(-1)!.threadId;
-  }
-  if (activeThreads.size === 1) {
-    return activeThreads.keys().next().value;
-  }
-  return [...activeThreads.values()].at(-1)?.threadId;
+  // Never guess a target thread by projectId or recency when explicit attribution is absent.
+  return undefined;
 }
 
 export function resolveActiveGeminiThreadId(payload?: unknown): string | undefined {
@@ -268,6 +338,7 @@ export function drainPiggybackTextForMcpCall(payload: unknown): string | null {
   if (!items || items.length === 0) return null;
   cancelPendingIdleWake(threadId);
   inboxByThread.delete(threadId);
+  persistInbox();
 
   const sections: Array<string> = [];
   for (const item of items) {
@@ -298,4 +369,5 @@ export function resetGeminiPiggybackStateForTests(): void {
   progressNotesByThread.clear();
   idleWakeHandler = null;
   idleWakeGraceMs = DEFAULT_IDLE_WAKE_GRACE_MS;
+  persistencePath = null;
 }

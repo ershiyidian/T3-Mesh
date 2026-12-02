@@ -9,7 +9,10 @@ import { isShownUnderParent } from "@t3tools/client-runtime/state/threads";
 import type { AnyRouter } from "@tanstack/react-router";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import type { EnvironmentId, OrchestrationV2ThreadShell, ThreadId } from "@t3tools/contracts";
-import { monitorHoldsWakeCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import {
+  backgroundWorkHoldsCompletion,
+  monitorHoldsWakeCompletion,
+} from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type { ClientSettings } from "@t3tools/contracts/settings";
 import * as Option from "effect/Option";
 import type { AtomRegistry } from "effect/reactivity";
@@ -81,6 +84,18 @@ export function startThreadNotifications(
   ) => {
     pending.get(notification.tag)?.notification.close();
     pending.set(notification.tag, { environmentId, threadId, notification });
+    setNotificationBadge(pending.size);
+  };
+  const closeThreadNotification = (environmentId: EnvironmentId, threadId: ThreadId) => {
+    const tag = threadNotificationTag(environmentId, threadId);
+    const existing = pending.get(tag);
+    if (!existing) return;
+    try {
+      existing.notification.close();
+    } catch {
+      // Ignore desktop notification close failures.
+    }
+    pending.delete(tag);
     setNotificationBadge(pending.size);
   };
   // Toast ids by thread key, so hiding or opening a thread, or removing its environment, closes them.
@@ -284,8 +299,18 @@ export function startThreadNotifications(
           ? `${status}:${requestId}`
           : `${thread.latestRun?.runId ?? ""}:${status}`;
       const completed = status === "ready" && thread.latestRun?.status === "completed";
-      const hasPendingBackgroundWork = (rawThread.pendingBackgroundTasks?.length ?? 0) > 0;
-      const settled = completed && !monitorHoldsWakeCompletion(rawThread) && !hasPendingBackgroundWork;
+      const hasPendingBackgroundWork = backgroundWorkHoldsCompletion(
+        rawThread.pendingBackgroundTasks ?? [],
+      );
+      const hasDelegatedContinuation = rawThread.delegatedContinuationPending === true;
+      const settled =
+        completed &&
+        !monitorHoldsWakeCompletion(rawThread) &&
+        !hasPendingBackgroundWork &&
+        !hasDelegatedContinuation;
+      if (status === "working" || status === "preparing") {
+        closeThreadNotification(environmentId, thread.id);
+      }
       const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
       const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
       const state = {
@@ -298,6 +323,7 @@ export function startThreadNotifications(
         settled,
         completedAt: settled ? completedAt : null,
         backgroundWake: rawThread.latestRunBackgroundWake === true,
+        heldByBackgroundWork: hasPendingBackgroundWork || hasDelegatedContinuation,
       };
       next.set(thread.id, state);
       changed.push([prior, state]);

@@ -14,6 +14,7 @@ import { Pressable, View } from "react-native";
 
 import { AndroidAnchoredMenu } from "./AndroidAnchoredMenu.android";
 import { AndroidHeaderIconButton } from "./AndroidScreenHeader.android";
+import type { AppSymbolName } from "./AppSymbol";
 import { AppText } from "./AppText";
 import { NativeAppBar } from "./NativeAppBar.android";
 import { useControlTheme } from "./useControlTheme";
@@ -29,6 +30,11 @@ const ACTION_END_INSET = 4;
 export interface WorkspaceAppBarProps {
   readonly title: string;
   readonly titleContent?: ReactNode;
+  readonly extraAction?: {
+    readonly accessibilityLabel: string;
+    readonly icon: AppSymbolName;
+    readonly onPress: () => void;
+  };
   readonly search?: {
     readonly accessibilityLabel: string;
     readonly active: boolean;
@@ -129,7 +135,7 @@ export function WorkspaceAppBar(props: WorkspaceAppBarProps) {
  */
 function WorkspaceAppBarView(props: WorkspaceAppBarProps) {
   const gt = useGT();
-  const { search, filter } = props;
+  const { extraAction, search, filter } = props;
   const searching = search?.active === true;
   const { colors } = useControlTheme();
   const tint = colors["--color-header-foreground"];
@@ -211,6 +217,18 @@ function WorkspaceAppBarView(props: WorkspaceAppBarProps) {
             style={{ right: ACTION_END_INSET, top: (height - ACTION_SIZE) / 2 }}
           >
             {filterMenu}
+          </View>
+        ) : null}
+        {extraAction && !searching ? (
+          <View
+            className="absolute"
+            style={{ right: ACTION_END_INSET + ACTION_SIZE * 2, top: (height - ACTION_SIZE) / 2 }}
+          >
+            <AndroidHeaderIconButton
+              accessibilityLabel={extraAction.accessibilityLabel}
+              icon={extraAction.icon}
+              onPress={extraAction.onPress}
+            />
           </View>
         ) : null}
       </View>
