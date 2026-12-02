@@ -142,6 +142,9 @@ const authenticateMediaRequest = Effect.fn("MeshMediaHost.authenticate")(functio
  * Resolves a Mesh media asset from local content-addressed storage, or transparently
  * pulls and caches it across known Peer-Links with loop/hop protection.
  */
+let capturedPeerLinks: PeerLinks.PeerLinks["Service"] | null = null;
+let capturedServerEnv: ServerEnvironment.ServerEnvironment["Service"] | null = null;
+
 export const resolveMeshMedia = Effect.fn("MeshMediaHost.resolveMeshMedia")(function* (input: {
   readonly mediaId: MeshMediaId;
   readonly ownerEnvironmentId?: EnvironmentId;
@@ -158,18 +161,24 @@ export const resolveMeshMedia = Effect.fn("MeshMediaHost.resolveMeshMedia")(func
 
   const serverEnvOpt = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
   const peerLinksOpt = yield* Effect.serviceOption(PeerLinks.PeerLinks);
-  if (Option.isNone(serverEnvOpt) || Option.isNone(peerLinksOpt)) {
+  const serverEnv = Option.isSome(serverEnvOpt) ? serverEnvOpt.value : capturedServerEnv;
+  const peerLinks = Option.isSome(peerLinksOpt) ? peerLinksOpt.value : capturedPeerLinks;
+  if (!serverEnv || !peerLinks) {
     return null;
   }
-  const descriptor = yield* serverEnvOpt.value.getDescriptor;
-  const links = yield* peerLinksOpt.value.list.pipe(Effect.orElseSucceed(() => []));
-  const reachableLinks = links.filter((link) => link.status === "reachable");
-  if (reachableLinks.length === 0) return null;
+  const descriptor = yield* serverEnv.getDescriptor;
+  const links = yield* peerLinks.list.pipe(Effect.orElseSucceed(() => []));
+  const nonExpiredLinks = links.filter((link) => link.status !== "expired");
+  const orderedLinks = [
+    ...nonExpiredLinks.filter((link) => link.status === "reachable"),
+    ...nonExpiredLinks.filter((link) => link.status !== "reachable"),
+  ];
+  if (orderedLinks.length === 0) return null;
 
   const resolvedPeers = yield* Effect.forEach(
-    reachableLinks,
+    orderedLinks,
     (link) =>
-      peerLinksOpt.value.resolve(link.environmentId).pipe(
+      peerLinks.resolve(link.environmentId).pipe(
         Effect.map(
           (resolved): MeshMediaPeerTarget => ({
             environmentId: link.environmentId,
@@ -381,7 +390,24 @@ const handleDownload = Effect.fn("MeshMediaHost.download")(function* () {
     });
 });
 
-export const layer = Layer.mergeAll(
-  HttpRouter.add("POST", "/api/mesh/media", handleUpload()),
-  HttpRouter.add("*", "/api/mesh/media/:mediaId", handleDownload()),
+export const layer = Layer.unwrap(
+  Effect.gen(function* () {
+    const peerLinks = yield* Effect.serviceOption(PeerLinks.PeerLinks);
+    const serverEnv = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+    if (Option.isSome(peerLinks)) capturedPeerLinks = peerLinks.value;
+    if (Option.isSome(serverEnv)) capturedServerEnv = serverEnv.value;
+    const upload = Option.isSome(serverEnv)
+      ? Effect.provideService(handleUpload(), ServerEnvironment.ServerEnvironment, serverEnv.value)
+      : handleUpload();
+    const downloadWithEnv = Option.isSome(serverEnv)
+      ? Effect.provideService(handleDownload(), ServerEnvironment.ServerEnvironment, serverEnv.value)
+      : handleDownload();
+    const download = Option.isSome(peerLinks)
+      ? Effect.provideService(downloadWithEnv, PeerLinks.PeerLinks, peerLinks.value)
+      : downloadWithEnv;
+    return Layer.mergeAll(
+      HttpRouter.add("POST", "/api/mesh/media", upload),
+      HttpRouter.add("*", "/api/mesh/media/:mediaId", download),
+    );
+  }),
 );

@@ -190,8 +190,10 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
     case "dynamic_tool": {
       const { output: rawOutput, ...projected } = item;
       const output = compactDynamicToolOutput(rawOutput);
+      const meshMediaViewedPath = extractViewedMeshMediaUrl(rawOutput, item.viewedImagePath);
       return {
         ...projected,
+        ...(meshMediaViewedPath ? { viewedImagePath: meshMediaViewedPath } : {}),
         input: summarizeDynamicValue(item.input),
         ...(output === undefined ? {} : { output }),
         ...(hasDynamicValue(rawOutput) ? { outputOmitted: true } : {}),
@@ -200,6 +202,55 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
     default:
       return item;
   }
+}
+
+
+function extractMeshMediaFromDynamicOutput(rawOutput: unknown): {
+  readonly url: string;
+  readonly fileName?: string;
+  readonly originalPath?: string;
+} | null {
+  if (!rawOutput || typeof rawOutput !== "object") return null;
+  const rec = rawOutput as Record<string, unknown>;
+  const direct = rec.meshMedia;
+  const readObj = (candidate: unknown) => {
+    if (!candidate || typeof candidate !== "object") return null;
+    const m = candidate as Record<string, unknown>;
+    if (typeof m.url !== "string" || !m.url.startsWith("/api/mesh/media/")) return null;
+    return {
+      url: m.url,
+      ...(typeof m.fileName === "string" && m.fileName.trim() ? { fileName: m.fileName.trim() } : {}),
+      ...(typeof m.originalPath === "string" && m.originalPath.trim()
+        ? { originalPath: m.originalPath.trim() }
+        : {}),
+    };
+  };
+  const foundDirect = readObj(direct);
+  if (foundDirect) return foundDirect;
+  if (typeof rec.output === "string" && rec.output.includes('"meshMedia"')) {
+    try {
+      const parsed = JSON.parse(rec.output) as Record<string, unknown>;
+      return readObj(parsed?.meshMedia);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function extractViewedMeshMediaUrl(
+  rawOutput: unknown,
+  existingViewedImagePath: string | undefined,
+): string | undefined {
+  if (existingViewedImagePath && existingViewedImagePath.startsWith("/api/mesh/media/")) {
+    return existingViewedImagePath;
+  }
+  const media = extractMeshMediaFromDynamicOutput(rawOutput);
+  if (!media) return undefined;
+  const fallbackName =
+    media.fileName ??
+    (media.originalPath ?? existingViewedImagePath ?? "").split(/[\\/]/).filter(Boolean).at(-1);
+  return fallbackName ? `${media.url}#${encodeURIComponent(fallbackName)}` : media.url;
 }
 
 function hasDynamicValue(value: unknown): boolean {

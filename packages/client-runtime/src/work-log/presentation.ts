@@ -1,6 +1,7 @@
 import {
   isOrchestrationV2WorkActive,
   isToolLifecycleItemType,
+  parseMeshMediaRef,
   type AssetResource,
   type RuntimeItemStatus,
   type ToolActivitySource,
@@ -434,7 +435,7 @@ export function workEntryViewedImagePath(entry: WorkLogPresentationEntry): strin
   if (
     viewedImagePath !== undefined &&
     !/[\r\n]/.test(viewedImagePath) &&
-    isWorkspaceImagePreviewPath(viewedImagePath)
+    (parseMeshMediaRef(viewedImagePath) !== null || isWorkspaceImagePreviewPath(viewedImagePath))
   ) {
     return viewedImagePath;
   }
@@ -455,7 +456,7 @@ export function workEntriesViewedImagePaths(
 }
 
 export interface ViewedImageAsset {
-  readonly resource: Extract<AssetResource, { readonly _tag: "media-file" }>;
+  readonly resource: Extract<AssetResource, { readonly _tag: "media-file" | "mesh-media" }>;
   readonly alt: string;
   readonly srcFragment: string;
 }
@@ -467,6 +468,29 @@ export function resolveViewedImageAsset(
     readonly workspaceRoot?: string | null | undefined;
   },
 ): ViewedImageAsset | null {
+  const meshRef = parseMeshMediaRef(source);
+  if (meshRef !== null) {
+    const hashIdx = source.indexOf("#");
+    let alt: string = meshRef.mediaId;
+    if (hashIdx >= 0 && hashIdx + 1 < source.length) {
+      try {
+        const decoded = decodeURIComponent(source.slice(hashIdx + 1)).trim();
+        if (decoded) alt = decoded;
+      } catch {
+        const raw = source.slice(hashIdx + 1).trim();
+        if (raw) alt = raw;
+      }
+    }
+    return {
+      resource: {
+        _tag: "mesh-media",
+        mediaId: meshRef.mediaId,
+        ...(meshRef.ownerEnvironmentId ? { ownerEnvironmentId: meshRef.ownerEnvironmentId } : {}),
+      },
+      alt,
+      srcFragment: "",
+    };
+  }
   const imageSource = classifyMarkdownImageSource(source, input.workspaceRoot ?? ".");
   if (imageSource._tag !== "WorkspaceFile") return null;
   const resolvedFilePath =

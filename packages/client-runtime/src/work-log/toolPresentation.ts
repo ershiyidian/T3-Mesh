@@ -1,3 +1,4 @@
+import { parseMeshMediaRef } from "@t3tools/contracts";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import { COMPUTER_USE_TOOL_SOURCE, dynamicToolSurface } from "@t3tools/shared/toolActivity";
 import type {
@@ -136,7 +137,7 @@ export function extractToolActivityPresentation(
     ...(toolSource ? { toolSource } : {}),
     ...(viewedImagePath &&
     !/[\r\n]/.test(viewedImagePath) &&
-    isWorkspaceImagePreviewPath(viewedImagePath)
+    (parseMeshMediaRef(viewedImagePath) !== null || isWorkspaceImagePreviewPath(viewedImagePath))
       ? { viewedImagePath }
       : {}),
   };
