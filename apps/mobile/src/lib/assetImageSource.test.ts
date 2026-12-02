@@ -1,4 +1,9 @@
-import { EnvironmentId, SOURCE_CONTROL_MEDIA_ASSET, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  MeshMediaId,
+  SOURCE_CONTROL_MEDIA_ASSET,
+  ThreadId,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { assetImageCacheKey, assetImageSource } from "./assetImageSource";
@@ -102,5 +107,28 @@ describe("assetImageSource", () => {
       ),
     ).not.toBe(pinned);
     expect(key("https://raw.githubusercontent.com/owner/repo/main/docs/shot.png")).toBeUndefined();
+  });
+
+  it("keys mesh-media content-addressed assets identically across entry nodes and re-signed URLs", () => {
+    const mediaId = MeshMediaId.make(
+      "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
+    const resource = {
+      _tag: "mesh-media" as const,
+      mediaId,
+      ownerEnvironmentId: EnvironmentId.make("env-s1"),
+    };
+    const viaEntryA = assetImageSource(
+      EnvironmentId.make("env-entry-a"),
+      resource,
+      "https://entry-a/api/assets/tok-a/fig.png",
+    );
+    const viaEntryB = assetImageSource(
+      EnvironmentId.make("env-entry-b"),
+      resource,
+      "https://entry-b/api/assets/tok-b/fig.png",
+    );
+    expect(viaEntryA.cacheKey).toBe(`t3-mesh-media:${mediaId}`);
+    expect(viaEntryB.cacheKey).toBe(viaEntryA.cacheKey);
   });
 });

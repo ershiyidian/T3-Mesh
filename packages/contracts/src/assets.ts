@@ -1,6 +1,13 @@
 import * as Schema from "effect/Schema";
 
-import { NonNegativeInt, ThreadId, TrimmedNonEmptyString, TurnItemId } from "./baseSchemas.ts";
+import {
+  EnvironmentId,
+  NonNegativeInt,
+  ThreadId,
+  TrimmedNonEmptyString,
+  TurnItemId,
+} from "./baseSchemas.ts";
+import { MeshMediaId } from "./meshMedia.ts";
 import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
@@ -74,6 +81,10 @@ export const AssetResource = Schema.Union([
     cwd: TrimmedNonEmptyString.check(Schema.isMaxLength(ASSET_PATH_MAX_LENGTH)),
     url: TrimmedNonEmptyString.check(Schema.isMaxLength(2048)),
     repository: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(512))),
+  }),
+  Schema.TaggedStruct("mesh-media", {
+    mediaId: MeshMediaId,
+    ownerEnvironmentId: Schema.optionalKey(EnvironmentId),
   }),
 ]);
 export type AssetResource = typeof AssetResource.Type;
@@ -245,6 +256,8 @@ export class AssetWorkspaceAssetNotFoundError extends Schema.TaggedError<AssetWo
       ? "Media file was not found."
       : this.resource._tag === "tool-output-image"
         ? "Tool output image was not found."
+        : this.resource._tag === "mesh-media"
+          ? "Mesh media asset was not found."
         : "Workspace asset was not found.";
   }
 }

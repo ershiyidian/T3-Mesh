@@ -426,9 +426,13 @@ const NotifyUserTool = Tool.make("t3_notify_user", {
 
 const DelegateAsyncTool = Tool.make("t3_delegate_async", {
   description:
-    "Launch an asynchronous subagent task without blocking or ending your current turn. Returns immediately with taskId; when the subagent finishes, its result is automatically appended to the tail of your next MCP tool response.",
+    "Launch or continue an asynchronous subagent task without blocking or ending your current turn. Pass optional `taskId` (from a prior t3_delegate_async call) to send a follow-up turn to the same subagent thread preserving its full prior context. For new subagents, the parent thread's recent final user/assistant dialogue (default: last 2 completed turns + current user message, excluding tool calls) is automatically injected. Returns immediately with taskId; when the subagent finishes, its result is automatically delivered back to the parent thread.",
   parameters: Schema.Struct({
     task: Schema.String.annotate({ description: "Self-contained task instructions for the subagent." }),
+    taskId: Schema.optionalKey(Schema.String).annotate({
+      description:
+        "Optional existing subagent taskId/threadId returned by a prior t3_delegate_async call to continue that same subagent session in-place instead of spawning a new one.",
+    }),
     title: Schema.optionalKey(Schema.String),
     environmentId: Schema.optionalKey(OrchestratorMcpEnvironmentTarget),
     projectId: Schema.optionalKey(Schema.String),
@@ -436,6 +440,10 @@ const DelegateAsyncTool = Tool.make("t3_delegate_async", {
     model: Schema.optionalKey(Schema.String),
     reasoningEffort: Schema.optionalKey(Schema.String),
     serviceTier: Schema.optionalKey(Schema.String),
+    parentContextTurns: Schema.optionalKey(Schema.Number).annotate({
+      description:
+        "Number of recent completed parent user/assistant turns (plus the current unanswered user message, final outputs only without tool calls) to inject when spawning a new subagent. Defaults to 2; pass 0 to disable.",
+    }),
     turnRefId: Schema.optionalKey(Schema.String).annotate({
       description:
         "T3 Mesh task/turn reference UUID from your current turn prompt. Required for external Gemini Web turns so subagents attach to the exact parent thread.",

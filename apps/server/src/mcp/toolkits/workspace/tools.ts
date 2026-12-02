@@ -1,5 +1,7 @@
 import {
   CodexNativeTool,
+  EnvironmentId,
+  MeshMediaId,
   NonNegativeInt,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
@@ -176,7 +178,20 @@ export const WorkspaceNativeCallTool = Tool.make("t3_workspace_codex_call", {
     arguments: Schema.Union([Schema.Record(Schema.String, Schema.Json), Schema.String]),
     sandbox: workspaceSandbox,
   }),
-  success: Schema.Struct({ output: Schema.Json }),
+  success: Schema.Struct({
+    output: Schema.Json,
+    meshMedia: Schema.optionalKey(
+      Schema.Struct({
+        mediaId: MeshMediaId,
+        ownerEnvironmentId: EnvironmentId,
+        mimeType: Schema.String,
+        byteLength: Schema.Number,
+        fileName: Schema.optionalKey(Schema.String),
+        url: Schema.String,
+        originalPath: Schema.String,
+      }),
+    ),
+  }),
 }).annotate(Tool.Destructive, true);
 
 const MeshCatalogTool = Tool.make("t3_mesh_catalog", {

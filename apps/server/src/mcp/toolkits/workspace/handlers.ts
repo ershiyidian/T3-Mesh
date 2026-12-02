@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodePath from "node:path";
 import {
   MESH_CODEX,
   OrchestratorMcpFailure,
@@ -8,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { ingestMeshMediaFile } from "../../../mesh/MeshMediaPlane.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../../../provider/ProviderInstanceRegistry.ts";
 import {
@@ -123,6 +126,45 @@ export const layer = McpToolAccess.toLayer(WorkspaceToolkit, {
           arguments: input.arguments,
         })
         .pipe(Effect.mapError(workspaceFileFailure));
+      if (input.name === "view_image" && input.arguments && typeof input.arguments === "object") {
+        const argRec = input.arguments as Record<string, unknown>;
+        const rawPath =
+          typeof argRec.path === "string" && argRec.path.trim().length > 0
+            ? argRec.path.trim()
+            : typeof argRec.file_path === "string" && argRec.file_path.trim().length > 0
+              ? argRec.file_path.trim()
+              : null;
+        if (rawPath) {
+          const resolvedPath = NodePath.isAbsolute(rawPath)
+            ? rawPath
+            : NodePath.resolve(cwd, rawPath);
+          const ingested = yield* Effect.tryPromise({
+            try: () =>
+              ingestMeshMediaFile({
+                filePath: resolvedPath,
+                ownerEnvironmentId: scope.environmentId,
+                source: "view_image",
+              }),
+            catch: () => null,
+          }).pipe(Effect.orElseSucceed(() => null));
+          if (ingested) {
+            return {
+              output,
+              meshMedia: {
+                mediaId: ingested.descriptor.mediaId,
+                ownerEnvironmentId: ingested.descriptor.ownerEnvironmentId,
+                mimeType: ingested.descriptor.mimeType,
+                byteLength: ingested.descriptor.byteLength,
+                ...(ingested.descriptor.fileName
+                  ? { fileName: ingested.descriptor.fileName }
+                  : {}),
+                url: ingested.url,
+                originalPath: rawPath,
+              },
+            };
+          }
+        }
+      }
       return { output };
     }),
   ),

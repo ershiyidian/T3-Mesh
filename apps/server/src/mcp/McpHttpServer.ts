@@ -1285,7 +1285,8 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                 );
                 if (shouldMirror && shouldPublishActivity && meta) {
                   const nowMs = yield* Clock.currentTimeMillis;
-                  const { isError, preview, terminalSessionId } = extractMcpOutputPreview(result);
+                  const { isError, preview, terminalSessionId, mediaRef } =
+                    extractMcpOutputPreview(result);
                   publishMcpActivity({
                     callId,
                     clientLabel,
@@ -1309,6 +1310,7 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                     status: isError ? "failed" : "completed",
                     durationMs: nowMs - startedAt,
                     ...(preview === undefined ? {} : { outputPreview: preview }),
+                    ...(mediaRef === undefined ? {} : { mediaRef }),
                   });
                 }
                 if (!result || !("content" in result) || !Array.isArray(result.content)) {

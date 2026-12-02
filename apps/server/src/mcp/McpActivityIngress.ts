@@ -17,6 +17,16 @@ export type McpActivityKind = "execute" | "edit" | "read" | "other";
 export type McpActivityStatus = "in_progress" | "completed" | "failed" | "cancelled";
 export type McpAttributionSource = "explicit" | "session_lease" | "unattributed";
 
+export interface McpActivityMediaRef {
+  readonly mediaId: string;
+  readonly ownerEnvironmentId: string;
+  readonly mimeType: string;
+  readonly byteLength: number;
+  readonly fileName?: string;
+  readonly url: string;
+  readonly originalPath: string;
+}
+
 export interface McpActivityEventV1 {
   readonly schemaVersion: 1;
   readonly eventId: string;
@@ -40,6 +50,7 @@ export interface McpActivityEventV1 {
   readonly status: McpActivityStatus;
   readonly durationMs?: number;
   readonly outputPreview?: string;
+  readonly mediaRef?: McpActivityMediaRef;
 }
 
 export interface McpUnassignedAuditEvent {
@@ -182,6 +193,7 @@ export function configureMcpActivityPersistence(filePath: string | null): void {
             status: parsed.status ?? "in_progress",
             ...(parsed.durationMs !== undefined ? { durationMs: parsed.durationMs } : {}),
             ...(parsed.outputPreview !== undefined ? { outputPreview: parsed.outputPreview } : {}),
+            ...(parsed.mediaRef !== undefined ? { mediaRef: parsed.mediaRef } : {}),
           });
           if (parsed.seq > maxSeq) maxSeq = parsed.seq;
         }

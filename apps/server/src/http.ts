@@ -52,6 +52,8 @@ import {
   setMeshDeviceReplicationHandler,
 } from "./mesh/NatsMeshPlane.ts";
 import * as MeshDevicePlane from "./mesh/MeshDevicePlane.ts";
+import * as MeshMediaPlane from "./mesh/MeshMediaPlane.ts";
+import * as MeshMediaHost from "./mesh/MeshMediaHost.ts";
 import * as MeshProviderRemoteHost from "./mesh/MeshProviderRemoteHost.ts";
 import {
   configureGeminiTurnBindingsPersistence,
@@ -315,6 +317,7 @@ export const layerBrowserApiCors = Layer.unwrap(
     configureMcpActivityPersistence(path.join(config.stateDir, "mcp-activity-log.ndjson"));
     configureNatsMeshPlane(config.stateDir);
     MeshDevicePlane.configureMeshDevicePlane(config.stateDir);
+    MeshMediaPlane.configureMeshMediaPlane(config.stateDir);
     setMeshDeviceReplicationHandler(MeshDevicePlane.applyReplicatedMeshDevice);
     configureGeminiPiggybackPersistence(path.join(config.stateDir, "gemini-piggyback-inbox.json"));
     const devOrigin = config.devUrl?.origin;
@@ -1345,6 +1348,7 @@ export const layerStaticAndDevRoute = Layer.unwrap(
 );
 
 export const layerMeshProviderRemoteHost = MeshProviderRemoteHost.layer;
+export const layerMeshMediaHost = MeshMediaHost.layer;
 
 function handleMeshDevicePostRequest() {
   return handleMeshDeviceRequest().pipe(

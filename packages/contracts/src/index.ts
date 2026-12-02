@@ -82,3 +82,4 @@ export * from "./meshBundle.ts";
 export * from "./meshControlPlane.ts";
 export * from "./meshDevice.ts";
 export * from "./meshNode.ts";
+export * from "./meshMedia.ts";

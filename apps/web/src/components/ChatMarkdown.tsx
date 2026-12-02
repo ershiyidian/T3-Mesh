@@ -19,6 +19,7 @@ import { usePullRequestLinking } from "~/hooks/usePullRequestLinking";
 import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
+  parseMeshMediaRef,
   SOURCE_CONTROL_MEDIA_ASSET,
 } from "@t3tools/contracts";
 import {
@@ -442,6 +443,7 @@ const CHAT_MARKDOWN_LITERAL_HTML_REHYPE_PLUGINS = [
 ] satisfies NonNullable<ReactMarkdownOptions["rehypePlugins"]>;
 
 function markdownUrlTransform(href: string) {
+  if (parseMeshMediaRef(href)) return href;
   if (parseAssistantCitationHref(href)) return href;
   if (parseComposerContextHref(href)) return href;
   if (parseThreadLinkHref(href)) return href;
@@ -1607,6 +1609,31 @@ const CHAT_MARKDOWN_COMPONENTS = {
     const copyMarkdown = markdownImageCopy(altText, srcString, authoredTitle);
     const { className, style: _style, width, height, ...imageProps } = props;
     const authoredSizeStyle = authoredImageSizeStyle(width, height);
+    const meshMediaRef = parseMeshMediaRef(classifiedSrc) ?? parseMeshMediaRef(srcString);
+    const meshMediaEnvId = environmentId ?? threadRef?.environmentId ?? null;
+    if (meshMediaRef !== null && meshMediaEnvId !== null) {
+      return (
+        <ChatMarkdownAssetImage
+          environmentId={meshMediaEnvId}
+          resource={{
+            _tag: "mesh-media",
+            mediaId: meshMediaRef.mediaId,
+            ...(meshMediaRef.ownerEnvironmentId !== undefined
+              ? { ownerEnvironmentId: meshMediaRef.ownerEnvironmentId }
+              : {}),
+          }}
+          alt={altText}
+          kind="image"
+          copyMarkdown={copyMarkdown}
+          standalone={standalone}
+          className={className}
+          style={authoredSizeStyle}
+          imageProps={imageProps}
+          srcFragment={markdownImageSourceFragment(classifiedSrc)}
+          onImageExpand={imageExpand}
+        />
+      );
+    }
     const imageSource = classifyMarkdownImageSource(classifiedSrc, imageBaseDir ?? cwd);
     const mediaKind = mediaKindFromPath(classifiedSrc);
     if (mediaKind === "audio") {

@@ -290,12 +290,14 @@ export interface OrchestratorMcpServiceShape {
   ) => Effect.Effect<OrchestratorMcpThreadInterruptResult, OrchestratorMcpFailure>;
   readonly delegateAsyncExternal: (input: {
     readonly task: string;
+    readonly taskId?: string;
     readonly title?: string;
     readonly projectId?: string;
     readonly providerInstanceId?: string;
     readonly model?: string;
     readonly reasoningEffort?: string;
     readonly serviceTier?: string;
+    readonly parentContextTurns?: number;
     readonly turnRefId?: string;
     readonly parentThreadId?: string;
     readonly parentRunId?: string;
@@ -355,6 +357,81 @@ function agentStopReason(reason: string | undefined): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+const DEFAULT_PARENT_CONTEXT_TURNS = 2;
+const MAX_PARENT_CONTEXT_MESSAGE_CHARS = 4_000;
+
+/**
+ * Extracts recent parent conversation turns (default: last 2 completed
+ * user/assistant turns + the current unanswered user message, or the entire
+ * conversation if shorter). Strictly includes final user/assistant text outputs
+ * only — never tool calls, reasoning, or intermediate non-final chunks.
+ */
+export function buildParentConversationContext(
+  timelineItems: ReadonlyArray<unknown>,
+  maxCompletedTurns = DEFAULT_PARENT_CONTEXT_TURNS,
+): string | null {
+  if (!Number.isFinite(maxCompletedTurns) || maxCompletedTurns <= 0) return null;
+  const normalized: Array<{ readonly role: "user" | "assistant"; readonly text: string }> = [];
+  for (const row of timelineItems) {
+    const item =
+      row && typeof row === "object" && "item" in row
+        ? (row as { readonly item?: unknown }).item
+        : row;
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const rawText = typeof rec.text === "string" ? rec.text.trim() : "";
+    if (!rawText) continue;
+    const isUser =
+      rec.type === "user_message" || (rec.kind === "message" && rec.role === "user");
+    const isAssistant =
+      rec.type === "assistant_message" || (rec.kind === "message" && rec.role === "assistant");
+    if (!isUser && !isAssistant) continue;
+    if (isAssistant && rec.status !== undefined && rec.status !== "completed") continue;
+    const role: "user" | "assistant" = isUser ? "user" : "assistant";
+    const clipped =
+      rawText.length > MAX_PARENT_CONTEXT_MESSAGE_CHARS
+        ? `${rawText.slice(0, MAX_PARENT_CONTEXT_MESSAGE_CHARS)}...`
+        : rawText;
+    // Keep only the final assistant message per turn when consecutive assistant bubbles appear.
+    const prev = normalized.at(-1);
+    if (role === "assistant" && prev?.role === "assistant") {
+      normalized[normalized.length - 1] = { role: "assistant", text: clipped };
+    } else {
+      normalized.push({ role, text: clipped });
+    }
+  }
+  if (normalized.length === 0) return null;
+
+  // Group into completed turns (user + final assistant) plus optional trailing unanswered user message.
+  const completedTurns: Array<{ readonly user?: string; readonly assistant: string }> = [];
+  let pendingUser: string | undefined = undefined;
+  for (const entry of normalized) {
+    if (entry.role === "user") {
+      pendingUser = entry.text;
+    } else {
+      completedTurns.push({
+        ...(pendingUser !== undefined ? { user: pendingUser } : {}),
+        assistant: entry.text,
+      });
+      pendingUser = undefined;
+    }
+  }
+
+  const selectedCompleted = completedTurns.slice(-Math.floor(maxCompletedTurns));
+  const sections: Array<string> = [];
+  for (const turn of selectedCompleted) {
+    if (turn.user !== undefined) {
+      sections.push(`## User\n\n${turn.user}`);
+    }
+    sections.push(`## Assistant\n\n${turn.assistant}`);
+  }
+  if (pendingUser !== undefined) {
+    sections.push(`## User (current turn)\n\n${pendingUser}`);
+  }
+  if (sections.length === 0) return null;
+  return `# Parent conversation context (recent final user/assistant turns, excluding tool calls)\n\n${sections.join("\n\n")}`;
 }
 
 function scheduledTaskSummary(task: ScheduledTask, mayRun: boolean): OrchestratorMcpScheduledTask {
@@ -3929,6 +4006,210 @@ const make = Effect.gen(function* () {
         } as any;
         const title = (input.title ?? input.task.slice(0, 60)).trim() || "Async Subagent";
 
+        // Helper to register idle-wake handler and fork async completion monitor for a child thread.
+        const attachAsyncCompletionWatcher = Effect.fn(
+          "OrchestratorMcpService.attachAsyncCompletionWatcher",
+        )(function* (
+          watchChildThreadId: ThreadId,
+          watchProjectId: ProjectId,
+          reportTaskId: string,
+        ) {
+            if (!parentThreadId) return;
+            const wakeServices = yield* Effect.context<never>();
+            setIdleSubagentWakeHandler(({ threadId: wakeThreadId, items, promptText }) => {
+              const wakeEffect = Effect.gen(function* () {
+                const tid = wakeThreadId as ThreadId;
+                const records = yield* threadManagement
+                  .getThreadRecords(tid, ["runs"])
+                  .pipe(Effect.orElseSucceed(() => null));
+                if (!records) {
+                  requeueSubagentResults(wakeThreadId, items);
+                  return;
+                }
+                const latestStatus = records.runs.at(-1)?.status;
+                if (
+                  latestStatus === "running" ||
+                  latestStatus === "starting" ||
+                  latestStatus === "preparing" ||
+                  latestStatus === "queued"
+                ) {
+                  requeueSubagentResults(wakeThreadId, items);
+                  return;
+                }
+                const wakeNow = yield* Clock.currentTimeMillis;
+                const wakeNonce = `${wakeNow}-${items.map((item) => item.taskId).join(",")}`;
+                yield* threadManagement
+                  .sendToThread({
+                    projectId: records.thread.projectId,
+                    commandId: CommandId.make(`mcp:gemini-idle-wake:${wakeThreadId}:${wakeNonce}`),
+                    threadId: tid,
+                    messageId: MessageId.make(`msg:gemini-idle-wake:${wakeThreadId}:${wakeNonce}`),
+                    text: promptText,
+                    attachments: [],
+                    mode: "auto",
+                    createdBy: "agent",
+                    creationSource: "mcp",
+                  })
+                  .pipe(
+                    Effect.catch((err) =>
+                      Effect.logWarning("Failed to auto-wake idle Gemini parent thread", {
+                        threadId: wakeThreadId,
+                        err,
+                      }).pipe(
+                        Effect.andThen(Effect.sync(() => requeueSubagentResults(wakeThreadId, items))),
+                      ),
+                    ),
+                  );
+              });
+              Effect.runForkWith(wakeServices)(wakeEffect);
+            });
+            yield* Effect.forkDetach(
+              Effect.gen(function* () {
+                const waited = yield* threadManagement
+                  .waitForThread({
+                    projectId: watchProjectId,
+                    threadId: watchChildThreadId,
+                    timeoutMs: 1_800_000,
+                  })
+                  .pipe(
+                    Effect.catch((err) =>
+                      Effect.succeed({ run: null, timedOut: false, error: String(err) } as any),
+                    ),
+                  );
+                const status = (waited as any)?.timedOut
+                  ? "timed_out"
+                  : (waited as any)?.run
+                    ? runOutcome((waited as any).run)
+                    : (waited as any)?.error
+                      ? "failed"
+                      : "completed";
+                const page = yield* threadManagement
+                  .getTimelinePage(watchChildThreadId, {
+                    beforePosition: Number.POSITIVE_INFINITY,
+                    limit: 10,
+                    view: "messages",
+                  })
+                  .pipe(Effect.orElseSucceed(() => ({ items: [] }) as any));
+                const assistantItems = ((page as any)?.items ?? [])
+                  .map((row: any) => row?.item ?? row)
+                  .filter(
+                    (it: any) =>
+                      (it?.type === "assistant_message" ||
+                        (it?.kind === "message" && it?.role === "assistant")) &&
+                      typeof it?.text === "string" &&
+                      it.text.trim().length > 0,
+                  );
+                const lastAssistant = assistantItems.at(-1);
+                const output =
+                  (typeof lastAssistant?.text === "string" && lastAssistant.text.trim()) ||
+                  (typeof (waited as any)?.error === "string" && (waited as any).error) ||
+                  `Subagent finished with status: ${status}`;
+                enqueueSubagentResult(parentThreadId, {
+                  taskId: reportTaskId,
+                  title,
+                  status,
+                  output: output.slice(0, 8000),
+                });
+              }),
+            );
+        });
+
+        // Continuation path: when `taskId` is provided, send a follow-up turn to that exact
+        // existing subagent thread so it retains its full prior conversation context.
+        const continueTaskId = input.taskId?.trim() || undefined;
+        if (continueTaskId) {
+          const mapped = externalDelegationTaskThreadMap.get(continueTaskId);
+          if (mapped?.parentThreadId && String(mapped.parentThreadId) !== String(parentThreadId)) {
+            return yield* failure(
+              "invalid_request",
+              `Subagent taskId "${continueTaskId}" does not belong to parent thread "${parentThreadId}".`,
+            );
+          }
+          let targetChildThreadId: ThreadId | undefined = mapped?.childThreadId;
+          if (!targetChildThreadId && parentThreadId) {
+            const parentSubagents = yield* threadManagement
+              .getThreadRecords(parentThreadId as ThreadId, ["subagents"])
+              .pipe(Effect.orElseSucceed(() => null));
+            const matchedSubagent = parentSubagents?.subagents?.find(
+              (s) =>
+                String(s.id) === continueTaskId ||
+                (s.childThreadId !== null && String(s.childThreadId) === continueTaskId),
+            );
+            if (matchedSubagent?.childThreadId) {
+              targetChildThreadId = matchedSubagent.childThreadId;
+            }
+          }
+          if (!targetChildThreadId && continueTaskId.startsWith("thread:")) {
+            targetChildThreadId = continueTaskId as ThreadId;
+          }
+          if (!targetChildThreadId) {
+            return yield* failure(
+              "thread_not_found",
+              `Unable to locate existing subagent thread for taskId "${continueTaskId}".`,
+            );
+          }
+          const childRecords = yield* threadManagement
+            .getThreadRecords(targetChildThreadId, ["runs"])
+            .pipe(Effect.mapError(threadManagementFailure));
+          const continueNow = yield* Clock.currentTimeMillis;
+          const continueSeq = nextExternalDelegateSeq++;
+          yield* threadManagement
+            .sendToThread({
+              projectId: childRecords.thread.projectId,
+              commandId: CommandId.make(`mcp:gemini-delegate-continue:${continueNow}-${continueSeq}`),
+              threadId: targetChildThreadId,
+              messageId: MessageId.make(`msg:gemini-delegate-continue:${continueNow}-${continueSeq}`),
+              text: input.task,
+              attachments: [],
+              mode: "auto",
+              createdBy: "agent",
+              creationSource: "mcp",
+            })
+            .pipe(Effect.mapError(threadManagementFailure));
+          externalDelegationTaskThreadMap.set(continueTaskId, {
+            childThreadId: targetChildThreadId,
+            parentThreadId: parentThreadId as ThreadId,
+          });
+          externalDelegationTaskThreadMap.set(String(targetChildThreadId), {
+            childThreadId: targetChildThreadId,
+            parentThreadId: parentThreadId as ThreadId,
+          });
+          yield* attachAsyncCompletionWatcher(
+            targetChildThreadId,
+            childRecords.thread.projectId,
+            continueTaskId,
+          );
+          return {
+            taskId: continueTaskId,
+            threadId: String(targetChildThreadId),
+            status: "running",
+            note: "Follow-up sent to existing subagent thread (preserving full prior context). Continue working or check status with t3_delegate_status.",
+          };
+        }
+
+        // Build parent conversation context (default: last 2 completed user/assistant turns +
+        // current unanswered user message, final outputs only without tool calls) for new subagents.
+        const requestedContextTurns = input.parentContextTurns ?? DEFAULT_PARENT_CONTEXT_TURNS;
+        let enrichedTaskText = input.task;
+        if (parentThreadId && requestedContextTurns > 0) {
+          const parentTimeline = yield* threadManagement
+            .getTimelinePage(parentThreadId as ThreadId, {
+              beforePosition: Number.POSITIVE_INFINITY,
+              limit: 64,
+              view: "messages",
+            })
+            .pipe(Effect.orElseSucceed(() => null));
+          if (parentTimeline) {
+            const contextBlock = buildParentConversationContext(
+              parentTimeline.items,
+              requestedContextTurns,
+            );
+            if (contextBlock) {
+              enrichedTaskText = `${contextBlock}\n\n---\n\n# Delegated task\n\n${input.task}`;
+            }
+          }
+        }
+
         // First-class path: when an active local parent thread & run exist, dispatch a real
         // `delegated_task.request` so the child appears inline in chat AND in "Previous agents".
         const parentRecords = parentThreadId
@@ -3993,7 +4274,7 @@ const make = Effect.gen(function* () {
                 parentThreadId: parentRecords.thread.id,
                 parentRunId: parentRun.id,
                 parentNodeId: parentRun.rootNodeId,
-                task: input.task,
+                task: enrichedTaskText,
                 title,
                 modelSelection,
                 runtimeMode: parentRecords.thread.runtimeMode,
@@ -4073,37 +4354,6 @@ const make = Effect.gen(function* () {
         externalDelegationTaskThreadMap.set(String(childThreadId), { childThreadId });
         const commandId = CommandId.make(`cmd:gemini-async:${fallbackNow}-${fallbackSeq}`);
         const messageId = MessageId.make(`msg:gemini-async:${fallbackNow}-${fallbackSeq}`);
-        let fallbackTaskText = input.task;
-        if (parentThreadId) {
-          const parentTimeline = yield* threadManagement
-            .getTimelinePage(parentThreadId as ThreadId, {
-              beforePosition: Number.POSITIVE_INFINITY,
-              limit: 24,
-              view: "messages",
-            })
-            .pipe(Effect.orElseSucceed(() => null));
-          if (parentTimeline) {
-            const excerpts = parentTimeline.items
-              .map((row: any) => row?.item ?? row)
-              .filter(
-                (item: any) =>
-                  item?.status === "completed" &&
-                  typeof item?.text === "string" &&
-                  item.text.trim().length > 0 &&
-                  (item.type === "user_message" || item.type === "assistant_message"),
-              )
-              .slice(-5)
-              .map((item: any) => {
-                const label = item.type === "user_message" ? "User" : "Assistant";
-                const body =
-                  item.text.length > 3000 ? `${item.text.slice(0, 3000)}...` : item.text;
-                return `## ${label}\n\n${body}`;
-              });
-            if (excerpts.length > 0) {
-              fallbackTaskText = `${input.task}\n\n# Parent conversation (last 2 turns, pure user/assistant dialogue without tool calls)\n\n${excerpts.join("\n\n")}`;
-            }
-          }
-        }
         yield* threadManagement
           .dispatch({
             type: "thread.create",
@@ -4120,7 +4370,7 @@ const make = Effect.gen(function* () {
             worktreePath: null,
             initialMessage: {
               messageId,
-              text: fallbackTaskText,
+              text: enrichedTaskText,
               attachments: [],
             },
           })
@@ -4132,102 +4382,11 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-        if (parentThreadId) {
-          const wakeServices = yield* Effect.context<never>();
-          setIdleSubagentWakeHandler(({ threadId: wakeThreadId, items, promptText }) => {
-            const wakeEffect = Effect.gen(function* () {
-              const tid = wakeThreadId as ThreadId;
-              const records = yield* threadManagement
-                .getThreadRecords(tid, ["runs"])
-                .pipe(Effect.orElseSucceed(() => null));
-              if (!records) {
-                requeueSubagentResults(wakeThreadId, items);
-                return;
-              }
-              const latestStatus = records.runs.at(-1)?.status;
-              if (
-                latestStatus === "running" ||
-                latestStatus === "starting" ||
-                latestStatus === "preparing" ||
-                latestStatus === "queued"
-              ) {
-                // Parent became active (e.g. user sent a new turn) ? re-queue for Branch 1 piggyback.
-                requeueSubagentResults(wakeThreadId, items);
-                return;
-              }
-              const wakeNow = yield* Clock.currentTimeMillis;
-              const wakeNonce = `${wakeNow}-${items.map((item) => item.taskId).join(",")}`;
-              yield* threadManagement
-                .sendToThread({
-                  projectId: records.thread.projectId,
-                  commandId: CommandId.make(`mcp:gemini-idle-wake:${wakeThreadId}:${wakeNonce}`),
-                  threadId: tid,
-                  messageId: MessageId.make(`msg:gemini-idle-wake:${wakeThreadId}:${wakeNonce}`),
-                  text: promptText,
-                  attachments: [],
-                  mode: "auto",
-                  createdBy: "agent",
-                  creationSource: "mcp",
-                })
-                .pipe(
-                  Effect.catch((err) =>
-                    Effect.logWarning("Failed to auto-wake idle Gemini parent thread", {
-                      threadId: wakeThreadId,
-                      err,
-                    }).pipe(
-                      Effect.andThen(Effect.sync(() => requeueSubagentResults(wakeThreadId, items))),
-                    ),
-                  ),
-                );
-            });
-            Effect.runForkWith(wakeServices)(wakeEffect);
-          });
-          yield* Effect.forkDetach(
-            Effect.gen(function* () {
-              const waited = yield* threadManagement
-                .waitForThread({
-                  projectId: resolvedProjectId as ProjectId,
-                  threadId: childThreadId,
-                  timeoutMs: 1_800_000,
-                })
-                .pipe(Effect.catch((err) => Effect.succeed({ run: null, timedOut: false, error: String(err) } as any)));
-              const status = (waited as any)?.timedOut
-                ? "timed_out"
-                : (waited as any)?.run
-                  ? runOutcome((waited as any).run)
-                  : (waited as any)?.error
-                    ? "failed"
-                    : "completed";
-              const page = yield* threadManagement
-                .getTimelinePage(childThreadId, {
-                  beforePosition: Number.POSITIVE_INFINITY,
-                  limit: 10,
-                  view: "messages",
-                })
-                .pipe(Effect.orElseSucceed(() => ({ items: [] }) as any));
-              const assistantItems = ((page as any)?.items ?? [])
-                .map((row: any) => row?.item ?? row)
-                .filter(
-                  (it: any) =>
-                    (it?.type === "assistant_message" ||
-                      (it?.kind === "message" && it?.role === "assistant")) &&
-                    typeof it?.text === "string" &&
-                    it.text.trim().length > 0,
-                );
-              const lastAssistant = assistantItems.at(-1);
-              const output =
-                (typeof lastAssistant?.text === "string" && lastAssistant.text.trim()) ||
-                (typeof (waited as any)?.error === "string" && (waited as any).error) ||
-                `Subagent finished with status: ${status}`;
-              enqueueSubagentResult(parentThreadId, {
-                taskId: childThreadId,
-                title,
-                status,
-                output: output.slice(0, 8000),
-              });
-            }),
-          );
-        }
+        yield* attachAsyncCompletionWatcher(
+          childThreadId,
+          resolvedProjectId as ProjectId,
+          String(childThreadId),
+        );
         return {
           taskId: childThreadId,
           threadId: childThreadId,

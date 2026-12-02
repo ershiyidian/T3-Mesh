@@ -1126,4 +1126,27 @@ describe("ChatMarkdown host media", () => {
     );
     expect(screen.container.textContent).not.toContain("Retry video");
   });
+
+  it("preserves both /api/mesh/media/ and t3-mesh-media:// image refs through markdownUrlTransform", async () => {
+    setup();
+    const mediaId =
+      "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const relativeRef = `/api/mesh/media/${mediaId}?owner=env-s1`;
+    const schemeRef = `t3-mesh-media://${mediaId}?owner=env-s1`;
+    await using screen = await renderText(
+      `![RelFig](${relativeRef})\n\n![SchemeFig](${schemeRef})`,
+      {
+        environmentId: EnvironmentId.make("env-entry"),
+        threadRef: {
+          environmentId: EnvironmentId.make("env-entry"),
+          threadId: ThreadId.make("thread-mesh-media"),
+        },
+      },
+    );
+    const copyAttrs = [...screen.container.querySelectorAll("[data-markdown-copy]")].map((el) =>
+      el.getAttribute("data-markdown-copy"),
+    );
+    expect(copyAttrs).toContain(`![RelFig](${relativeRef})`);
+    expect(copyAttrs).toContain(`![SchemeFig](${schemeRef})`);
+  });
 });

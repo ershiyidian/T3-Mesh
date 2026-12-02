@@ -277,7 +277,14 @@ export function ThreadMarkdownImage(props: {
   readonly environmentId: EnvironmentId;
   readonly resource: Extract<
     AssetResource,
-    { readonly _tag: "attachment" | "media-file" | "draft-workspace-file" | "tool-output-image" }
+    {
+      readonly _tag:
+        | "attachment"
+        | "media-file"
+        | "draft-workspace-file"
+        | "tool-output-image"
+        | "mesh-media";
+    }
   >;
   readonly alt: string | null;
   readonly srcFragment?: string;
@@ -297,7 +304,9 @@ export function ThreadMarkdownImage(props: {
       ? `attachment:${props.resource.attachmentId}`
       : props.resource._tag === "tool-output-image"
         ? `tool-output:${props.resource.itemId}:${props.resource.index}`
-        : `workspace:${props.resource.path}`;
+        : props.resource._tag === "mesh-media"
+          ? `mesh-media:${props.resource.mediaId}`
+          : `workspace:${props.resource.path}`;
   // The view keeps the first decoded size per key, so a file edited in place needs a
   // new key; a re-signed URL for the same revision must not get one.
   const sourceKey =

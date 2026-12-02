@@ -3,6 +3,7 @@ import {
   readMcpActivityAfter,
   subscribeMcpActivityWithReplay,
   type McpActivityEventV1,
+  type McpActivityMediaRef,
 } from "./McpActivityIngress.ts";
 
 /**
@@ -176,13 +177,42 @@ export function extractMcpCallMetadata(
   };
 }
 
+function extractMeshMediaRef(candidate: unknown): McpActivityMediaRef | undefined {
+  const rec = asRecord(candidate);
+  if (!rec) return undefined;
+  if (
+    typeof rec.mediaId === "string" &&
+    typeof rec.ownerEnvironmentId === "string" &&
+    typeof rec.mimeType === "string" &&
+    typeof rec.byteLength === "number" &&
+    typeof rec.url === "string" &&
+    typeof rec.originalPath === "string"
+  ) {
+    return {
+      mediaId: rec.mediaId,
+      ownerEnvironmentId: rec.ownerEnvironmentId,
+      mimeType: rec.mimeType,
+      byteLength: rec.byteLength,
+      ...(typeof rec.fileName === "string" && rec.fileName.length > 0
+        ? { fileName: rec.fileName }
+        : {}),
+      url: rec.url,
+      originalPath: rec.originalPath,
+    };
+  }
+  return undefined;
+}
+
 export function extractMcpOutputPreview(result: unknown): {
   readonly isError: boolean;
   readonly preview: string | undefined;
   readonly terminalSessionId?: string | null;
+  readonly mediaRef?: McpActivityMediaRef;
 } {
   const obj = asRecord(result);
   const isError = obj?.isError === true;
+  const structured = asRecord(obj?.structuredContent);
+  let mediaRef = extractMeshMediaRef(structured?.meshMedia);
   const content = obj?.content;
   if (Array.isArray(content)) {
     const texts: Array<string> = [];
@@ -190,6 +220,14 @@ export function extractMcpOutputPreview(result: unknown): {
       const rec = asRecord(block);
       if (rec?.type === "text" && typeof rec.text === "string" && rec.text.trim()) {
         texts.push(rec.text.trim());
+        if (!mediaRef && rec.text.includes("\"meshMedia\"")) {
+          try {
+            const parsed = JSON.parse(rec.text) as Record<string, unknown>;
+            mediaRef = extractMeshMediaRef(parsed?.meshMedia);
+          } catch {
+            // Ignore non-JSON text blocks.
+          }
+        }
       }
     }
     if (texts.length > 0) {
@@ -199,10 +237,11 @@ export function extractMcpOutputPreview(result: unknown): {
         isError,
         preview: truncate(joined, MAX_OUTPUT_CHARS),
         ...(sessionMatch?.[1] ? { terminalSessionId: sessionMatch[1] } : {}),
+        ...(mediaRef ? { mediaRef } : {}),
       };
     }
   }
-  return { isError, preview: undefined };
+  return { isError, preview: undefined, ...(mediaRef ? { mediaRef } : {}) };
 }
 
 export function publishMcpActivity(

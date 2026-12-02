@@ -13,6 +13,8 @@ import {
   AssetWorkspacePathValidationError,
   AssetWorkspaceResolutionError,
   AssetWorkspaceRootNormalizationError,
+  EnvironmentId,
+  MeshMediaId,
   SOURCE_CONTROL_MEDIA_ASSET,
   ThreadId,
   NativeAppIconReference,
@@ -58,6 +60,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
+import * as MeshMediaHost from "../mesh/MeshMediaHost.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { toHostDrivePath } from "../workspace/hostDrivePath.ts";
 import * as NativeAppIconResolver from "./NativeAppIconResolver.ts";
@@ -188,6 +191,13 @@ const AssetClaimsSchema = Schema.Union([
     threadId: ThreadId,
     itemId: TurnItemId,
     index: Schema.Number,
+    expiresAt: Schema.Number,
+  }),
+  Schema.Struct({
+    version: Schema.Literal(1),
+    kind: Schema.Literal("mesh-media"),
+    mediaId: MeshMediaId,
+    ownerEnvironmentId: Schema.optionalKey(EnvironmentId),
     expiresAt: Schema.Number,
   }),
   Schema.Struct({
@@ -873,6 +883,36 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       imageDimensions = readImageDimensions(image.bytes);
       break;
     }
+    case "mesh-media": {
+      const stored = yield* MeshMediaHost.resolveMeshMedia({
+        mediaId: input.resource.mediaId,
+        ...(input.resource.ownerEnvironmentId === undefined
+          ? {}
+          : { ownerEnvironmentId: input.resource.ownerEnvironmentId }),
+      });
+      if (stored === null) {
+        return yield* new AssetWorkspaceAssetNotFoundError({ resource: input.resource });
+      }
+      claims = {
+        version: 1,
+        kind: "mesh-media",
+        mediaId: stored.descriptor.mediaId,
+        ownerEnvironmentId: stored.descriptor.ownerEnvironmentId,
+        expiresAt,
+      };
+      const ext = stored.descriptor.mimeType.startsWith("image/")
+        ? stored.descriptor.mimeType.slice("image/".length).replace("jpeg", "jpg")
+        : "bin";
+      fileName = stored.descriptor.fileName ?? `${stored.descriptor.mediaId}.${ext}`;
+      const fs = yield* FileSystem.FileSystem;
+      const bytes = yield* fs.readFile(stored.blobPath).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (bytes) {
+        imageDimensions = readImageDimensions(new Uint8Array(bytes));
+      }
+      break;
+    }
     case "environment-theme-background": {
       // Published themes go to every client, so any client may read their backgrounds.
       claims = {
@@ -1030,6 +1070,27 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
       Effect.orElseSucceed(() => null),
     );
     return image ? ({ kind: "bytes", ...image } satisfies ResolvedAsset) : null;
+  }
+
+  if (claims.kind === "mesh-media") {
+    const stored = yield* MeshMediaHost.resolveMeshMedia({
+      mediaId: claims.mediaId,
+      ...(claims.ownerEnvironmentId === undefined
+        ? {}
+        : { ownerEnvironmentId: claims.ownerEnvironmentId }),
+    });
+    if (!stored) return null;
+    const fs = yield* FileSystem.FileSystem;
+    const bytes = yield* fs.readFile(stored.blobPath).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    return bytes
+      ? ({
+          kind: "bytes",
+          bytes: new Uint8Array(bytes),
+          mimeType: stored.descriptor.mimeType,
+        } satisfies ResolvedAsset)
+      : null;
   }
 
   if (claims.kind === "environment-theme-background") {
