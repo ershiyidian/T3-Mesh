@@ -9,7 +9,10 @@ import * as DateTime from "effect/DateTime";
 import type { Atom } from "effect/reactivity";
 
 import type { EnvironmentRegistry } from "../connection/registry.ts";
-import { createEnvironmentRpcQueryAtomFamily } from "./runtime.ts";
+import {
+  createEnvironmentRpcQueryAtomFamily,
+  createEnvironmentRpcSubscriptionAtomFamily,
+} from "./runtime.ts";
 
 export function createMeshNodeEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
@@ -17,15 +20,20 @@ export function createMeshNodeEnvironmentAtoms<R, E>(
   const list = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:mesh:nodes:list",
     tag: WS_METHODS.meshNodesList,
-    staleTimeMs: 10_000,
-    refreshIntervalMs: 15_000,
+    staleTimeMs: 3_000,
+    refreshIntervalMs: 5_000,
   });
 
   const viewSnapshot = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:mesh:view:snapshot",
     tag: WS_METHODS.meshViewSnapshot,
-    staleTimeMs: 5_000,
-    refreshIntervalMs: 10_000,
+    staleTimeMs: 2_000,
+    refreshIntervalMs: 5_000,
+  });
+
+  const subscribeView = createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:mesh:view:stream",
+    tag: WS_METHODS.subscribeMeshView,
   });
 
   const providerCatalog = createEnvironmentRpcQueryAtomFamily(runtime, {
@@ -38,6 +46,7 @@ export function createMeshNodeEnvironmentAtoms<R, E>(
   return {
     list,
     viewSnapshot,
+    subscribeView,
     providerCatalog,
   };
 }

@@ -113,8 +113,10 @@ import {
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import {
+  acknowledgeConsumedSubagentResult,
   enqueueSubagentResult,
   getActiveGeminiThread,
+  resolveActiveGeminiThreadId,
   requeueSubagentResults,
   setIdleSubagentWakeHandler,
 } from "./GeminiPiggybackInbox.ts";
@@ -307,6 +309,7 @@ export interface OrchestratorMcpServiceShape {
   >;
   readonly delegateStatusExternal: (input: {
     readonly taskId: string;
+    readonly t3TaskId?: string;
   }) => Effect.Effect<
     { readonly taskId: string; readonly status: string; readonly output: string },
     OrchestratorMcpFailure
@@ -3862,7 +3865,7 @@ const make = Effect.gen(function* () {
             );
       // A read past the end of an item's text shows the agent nothing to acknowledge.
       const readPastEnd = (input.textOffset ?? 0) > 0 && items.every((item) => !item.text);
-      if (parent !== undefined && scope.thread !== undefined && tasks.length > 0 && !readPastEnd) {
+      if (parent !== undefined && tasks.length > 0 && !readPastEnd) {
         for (const task of tasks) {
           const transfer = taskResultTransfer(parent.thread.id, target, task);
           const resultRunId = transfer?.sourcePoint.runId ?? delegatedTaskRun(target, task)?.id;
@@ -3883,13 +3886,42 @@ const make = Effect.gen(function* () {
               target: { ...target, ...resultRecords },
             })
           ) {
-            yield* readTask(
-              scope as McpThreadInvocationScope,
-              task.id,
-              false,
-              true,
-              "thread-read-acknowledge",
-            );
+            acknowledgeConsumedSubagentResult(String(parent.thread.id), {
+              taskIds: [String(task.id), String(target.thread.id)],
+              childThreadId: String(target.thread.id),
+              ...(resultRunId === undefined ? {} : { runId: String(resultRunId) }),
+            });
+            if (scope.thread !== undefined) {
+              yield* readTask(
+                scope as McpThreadInvocationScope,
+                task.id,
+                false,
+                true,
+                "thread-read-acknowledge",
+              );
+            } else if (
+              task.completionDelivery?.state !== "acknowledged" &&
+              task.completionDelivery?.state !== "disposed"
+            ) {
+              const parentRuns = yield* threadManagement
+                .getThreadRecords(parent.thread.id, ["runs"])
+                .pipe(Effect.orElseSucceed(() => null));
+              const observingRun = parentRuns
+                ? ThreadManagementService.latestActiveRun(parentRuns)
+                : undefined;
+              const ackNow = yield* Clock.currentTimeMillis;
+              yield* threadManagement
+                .dispatch({
+                  type: "delegated_task.completion-delivery.acknowledge",
+                  commandId: CommandId.make(
+                    `cmd:external-thread-read-ack:${String(task.id)}:${String(observingRun?.id ?? ackNow)}`,
+                  ),
+                  parentThreadId: parent.thread.id,
+                  taskId: task.id,
+                  observedByRunId: observingRun?.id ?? null,
+                })
+                .pipe(Effect.catchCause(() => Effect.void));
+            }
           }
         }
       }
@@ -4104,11 +4136,19 @@ const make = Effect.gen(function* () {
                   (typeof lastAssistant?.text === "string" && lastAssistant.text.trim()) ||
                   (typeof (waited as any)?.error === "string" && (waited as any).error) ||
                   `Subagent finished with status: ${status}`;
+                const terminalRunId =
+                  typeof (waited as any)?.run?.id === "string"
+                    ? String((waited as any).run.id)
+                    : typeof lastAssistant?.runId === "string"
+                      ? String(lastAssistant.runId)
+                      : undefined;
                 enqueueSubagentResult(parentThreadId, {
                   taskId: reportTaskId,
                   title,
                   status,
                   output: output.slice(0, 8000),
+                  childThreadId: String(watchChildThreadId),
+                  ...(terminalRunId === undefined ? {} : { runId: terminalRunId }),
                 });
               }),
             );
@@ -4166,19 +4206,45 @@ const make = Effect.gen(function* () {
               creationSource: "mcp",
             })
             .pipe(Effect.mapError(threadManagementFailure));
-          externalDelegationTaskThreadMap.set(continueTaskId, {
-            childThreadId: targetChildThreadId,
-            parentThreadId: parentThreadId as ThreadId,
-          });
-          externalDelegationTaskThreadMap.set(String(targetChildThreadId), {
-            childThreadId: targetChildThreadId,
-            parentThreadId: parentThreadId as ThreadId,
-          });
-          yield* attachAsyncCompletionWatcher(
-            targetChildThreadId,
-            childRecords.thread.projectId,
-            continueTaskId,
+          // Inspect parent subagents to see if Orchestration V2 created/attached a native
+          // `app_owned` subagent row for this continuation (e.g. `node:delegated-task:mcp%3Agemini-delegate-continue%3A...`).
+          // When it did, register that new node ID in `externalDelegationTaskThreadMap` AND skip
+          // `attachAsyncCompletionWatcher` so Orchestration V2's native completion delivery does NOT
+          // collide with a duplicate `[T3-Mesh Async Subagent Update]` wake!
+          const updatedParentSubagents = parentThreadId
+            ? yield* threadManagement
+                .getThreadRecords(parentThreadId as ThreadId, ["subagents"])
+                .pipe(Effect.orElseSucceed(() => null))
+            : null;
+          const openAppOwnedForChild = (updatedParentSubagents?.subagents ?? []).filter(
+            (s) =>
+              s.origin === "app_owned" &&
+              s.childThreadId === targetChildThreadId &&
+              s.cancelledRunId === undefined &&
+              s.result === null,
           );
+          const activeNativeSubagent = openAppOwnedForChild.at(-1);
+          const updatedEntry: ExternalDelegationEntry = {
+            childThreadId: targetChildThreadId,
+            parentThreadId: parentThreadId as ThreadId,
+            ...(activeNativeSubagent?.runId ? { parentRunId: activeNativeSubagent.runId } : {}),
+            ...(activeNativeSubagent
+              ? { taskNodeId: activeNativeSubagent.id }
+              : mapped?.taskNodeId
+                ? { taskNodeId: mapped.taskNodeId }
+                : {}),
+          };
+          externalDelegationTaskThreadMap.set(continueTaskId, updatedEntry);
+          externalDelegationTaskThreadMap.set(String(targetChildThreadId), updatedEntry);
+          if (activeNativeSubagent) {
+            externalDelegationTaskThreadMap.set(String(activeNativeSubagent.id), updatedEntry);
+          } else {
+            yield* attachAsyncCompletionWatcher(
+              targetChildThreadId,
+              childRecords.thread.projectId,
+              continueTaskId,
+            );
+          }
           return {
             taskId: continueTaskId,
             threadId: String(targetChildThreadId),
@@ -4397,7 +4463,36 @@ const make = Effect.gen(function* () {
     ),
     delegateStatusExternal: Effect.fn("OrchestratorMcpService.delegateStatusExternal")(
       function* (input) {
-        const entry = externalDelegationTaskThreadMap.get(input.taskId);
+        let entry = externalDelegationTaskThreadMap.get(input.taskId);
+        if (!entry) {
+          // Fallback across server restarts or continuation-derived `node:delegated-task:...` IDs:
+          // inspect the caller's active parent thread subagent records.
+          const rawTurnRef = input.t3TaskId?.trim() || undefined;
+          const boundStatus = rawTurnRef ? resolveGeminiTurnBindingStatus(rawTurnRef) : null;
+          const candidateParentId =
+            (boundStatus?.status === "matched" ? boundStatus.binding.parentThreadId : undefined) ??
+            resolveActiveGeminiThreadId(rawTurnRef ? { turnRefId: rawTurnRef } : undefined);
+          if (candidateParentId) {
+            const parentSubs = yield* threadManagement
+              .getThreadRecords(candidateParentId as ThreadId, ["subagents"])
+              .pipe(Effect.orElseSucceed(() => null));
+            const matched = parentSubs?.subagents?.find(
+              (s) =>
+                String(s.id) === input.taskId ||
+                (s.childThreadId !== null && String(s.childThreadId) === input.taskId),
+            );
+            if (matched?.childThreadId) {
+              entry = {
+                childThreadId: matched.childThreadId,
+                parentThreadId: candidateParentId as ThreadId,
+                ...(matched.runId ? { parentRunId: matched.runId } : {}),
+                taskNodeId: matched.id,
+              };
+              externalDelegationTaskThreadMap.set(input.taskId, entry);
+              externalDelegationTaskThreadMap.set(String(matched.childThreadId), entry);
+            }
+          }
+        }
         const tid =
           entry?.childThreadId ??
           (input.taskId.startsWith("thread:") ? (input.taskId as ThreadId) : undefined);
@@ -4441,35 +4536,66 @@ const make = Effect.gen(function* () {
           `Current status: ${status}`;
         // Acknowledge terminal completion delivery ONLY AFTER successfully reading the terminal
         // timeline output, preventing both premature acks and redundant follow-up wake turns.
+        const effectiveParentThreadId =
+          entry?.parentThreadId ?? records.thread.lineage?.parentThreadId ?? undefined;
         if (
           timelineReadSucceeded &&
-          lastAssistant !== undefined &&
-          entry?.parentThreadId !== undefined &&
-          entry?.taskNodeId !== undefined &&
+          (lastAssistant !== undefined ||
+            status === "failed" ||
+            status === "cancelled" ||
+            status === "interrupted") &&
+          effectiveParentThreadId !== undefined &&
           (status === "completed" ||
             status === "failed" ||
             status === "cancelled" ||
             status === "interrupted")
         ) {
-          const parentRuns = yield* threadManagement
-            .getThreadRecords(entry.parentThreadId, ["runs"])
+          const parentRecords = yield* threadManagement
+            .getThreadRecords(effectiveParentThreadId, ["runs", "subagents"])
             .pipe(Effect.orElseSucceed(() => null));
-          const activeParentRun = parentRuns
-            ? ThreadManagementService.latestActiveRun(parentRuns)
+          const activeParentRun = parentRecords
+            ? ThreadManagementService.latestActiveRun(parentRecords)
             : undefined;
-          const observedByRunId = activeParentRun?.id ?? entry.parentRunId ?? null;
+          const observedByRunId = activeParentRun?.id ?? entry?.parentRunId ?? null;
+          const childSubagents = (parentRecords?.subagents ?? []).filter(
+            (s) => s.origin === "app_owned" && s.childThreadId === tid,
+          );
+          const taskNodesToAck = new Map<string, NodeId>();
+          if (entry?.taskNodeId !== undefined) {
+            taskNodesToAck.set(String(entry.taskNodeId), entry.taskNodeId);
+          }
+          for (const sub of childSubagents) {
+            if (
+              sub.completionDelivery?.state !== "acknowledged" &&
+              sub.completionDelivery?.state !== "disposed"
+            ) {
+              taskNodesToAck.set(String(sub.id), sub.id);
+            }
+          }
+          acknowledgeConsumedSubagentResult(String(effectiveParentThreadId), {
+            taskIds: [
+              input.taskId,
+              String(tid),
+              ...childSubagents.map((s) => String(s.id)),
+              ...taskNodesToAck.keys(),
+            ],
+            childThreadId: String(tid),
+            ...(latestRun?.id === undefined ? {} : { runId: String(latestRun.id) }),
+          });
           const ackNow = yield* Clock.currentTimeMillis;
-          yield* threadManagement
-            .dispatch({
-              type: "delegated_task.completion-delivery.acknowledge",
-              commandId: CommandId.make(
-                `cmd:external-delegate-ack:${String(entry.taskNodeId)}:${String(observedByRunId ?? ackNow)}`,
-              ),
-              parentThreadId: entry.parentThreadId,
-              taskId: entry.taskNodeId,
-              observedByRunId,
-            })
-            .pipe(Effect.catchCause(() => Effect.void));
+          for (const taskNodeId of taskNodesToAck.values()) {
+            yield* threadManagement
+              .dispatch({
+                type: "delegated_task.completion-delivery.acknowledge",
+                commandId: CommandId.make(
+                  `cmd:external-delegate-ack:${String(taskNodeId)}:${String(observedByRunId ?? ackNow)}`,
+                ),
+                parentThreadId: effectiveParentThreadId,
+                taskId: taskNodeId,
+                observedByRunId,
+              })
+              .pipe(Effect.catchCause(() => Effect.void));
+          }
         }
         return {
           taskId: input.taskId,

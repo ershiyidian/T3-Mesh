@@ -209,32 +209,55 @@ const startLocalBackend = Effect.gen(function* () {
     return yield* new DesktopDevelopmentBackendPortRequiredError();
   }
 
-  // A backend started while another server holds this home's lock can only exit with code 78.
-  if (
-    !(settings.wslOnly && settings.wslBackendEnabled) &&
-    !(yield* DesktopHomeOwner.awaitHomeOwnershipRelease())
-  ) {
-    const owner = yield* DesktopHomeOwner.readLiveHomeOwner();
-    yield* logBootstrapWarning("bootstrap found another server owning the T3 home", {
-      owner: Option.getOrNull(owner),
-    });
-    yield* (yield* ElectronDialog.ElectronDialog).showErrorBox(
-      m(msg("This T3 home is unavailable")),
-      DesktopHomeOwner.homeOwnedMessage(owner),
+  const useWslPrimary = Boolean(settings.wslOnly && settings.wslBackendEnabled);
+  let attachOwner: Option.Option<DesktopHomeOwner.HomeOwner> = Option.none();
+  if (!useWslPrimary) {
+    attachOwner = yield* DesktopHomeOwner.findAttachableLiveHomeOwner().pipe(
+      Effect.orElseSucceed(() => Option.none<DesktopHomeOwner.HomeOwner>()),
     );
-    yield* (yield* ElectronApp.ElectronApp).quit;
-    return false;
+    if (Option.isNone(attachOwner) && !(yield* DesktopHomeOwner.awaitHomeOwnershipRelease())) {
+      attachOwner = yield* DesktopHomeOwner.findAttachableLiveHomeOwner().pipe(
+        Effect.orElseSucceed(() => Option.none<DesktopHomeOwner.HomeOwner>()),
+      );
+      if (Option.isNone(attachOwner)) {
+        const owner = yield* DesktopHomeOwner.readLiveHomeOwner();
+        yield* logBootstrapWarning("bootstrap found unattachable server owning the T3 home", {
+          owner: Option.getOrNull(owner),
+        });
+        yield* (yield* ElectronDialog.ElectronDialog).showErrorBox(
+          m(msg("This T3 home is unavailable")),
+          DesktopHomeOwner.homeOwnedMessage(owner),
+        );
+        yield* (yield* ElectronApp.ElectronApp).quit;
+        return false;
+      }
+    }
   }
 
-  const backendPortSelection = yield* resolveDesktopBackendPort(environment.configuredBackendPort);
-  const backendPort = backendPortSelection.port;
+  const backendPortSelection = Option.match(attachOwner, {
+    onSome: (owner) =>
+      Effect.succeed({
+        port: owner.port,
+        selectedByScan: false,
+      } as const),
+    onNone: () => resolveDesktopBackendPort(environment.configuredBackendPort),
+  });
+  const resolvedPort = yield* backendPortSelection;
+  const backendPort = resolvedPort.port;
+  if (Option.isSome(attachOwner)) {
+    yield* logBootstrapInfo("attaching desktop shell to live local T3 daemon", {
+      pid: attachOwner.value.pid,
+      port: attachOwner.value.port,
+      serviceManaged: attachOwner.value.serviceManaged ?? false,
+    });
+  }
   yield* logBootstrapInfo(
-    backendPortSelection.selectedByScan
+    resolvedPort.selectedByScan
       ? "selected backend port via sequential scan"
       : "using configured backend port",
     {
       port: backendPort,
-      ...(backendPortSelection.selectedByScan ? { startPort: DEFAULT_DESKTOP_BACKEND_PORT } : {}),
+      ...(resolvedPort.selectedByScan ? { startPort: DEFAULT_DESKTOP_BACKEND_PORT } : {}),
     },
   );
 

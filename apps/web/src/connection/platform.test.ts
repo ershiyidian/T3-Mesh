@@ -19,6 +19,7 @@ import {
 import {
   canRetainCachedPlatformRegistrationAfterRefreshFailure,
   canReuseCachedPlatformRegistration,
+  meshGatewayRegistration,
   layer,
   isRejectedBootstrapCredentialError,
   isRejectedSecondaryBootstrap,
@@ -57,6 +58,29 @@ function pendingSetup() {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe("mesh gateway registrations", () => {
+  it("keeps every remote environment behind the current entry origin", () => {
+    const registration = meshGatewayRegistration(
+      "https://entry.example.test/",
+      "wss://entry.example.test/",
+      {
+        environmentId: EnvironmentId.make("remote-node"),
+        label: "Remote node",
+        online: true,
+      },
+    );
+
+    expect(registration.target.connectionId).toBe("mesh-gateway:remote-node");
+    expect(registration.profile.authorization).toBe("mesh-gateway");
+    expect(registration.profile.httpBaseUrl).toBe(
+      "https://entry.example.test/api/mesh/proxy/remote-node/",
+    );
+    expect(registration.profile.wsBaseUrl).toBe(
+      "wss://entry.example.test/ws/env/remote-node",
+    );
+  });
 });
 
 function makeBridge(

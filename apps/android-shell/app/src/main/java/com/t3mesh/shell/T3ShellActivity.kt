@@ -1,6 +1,7 @@
 package com.t3mesh.shell
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
@@ -14,15 +15,35 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.appcompat.app.AppCompatActivity
 import androidx.webkit.WebViewAssetLoader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.Executors
 
 class T3ShellActivity : AppCompatActivity() {
 
+    private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private var activeApprovalId: String? = null
+    private val approvalFilePicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val id = activeApprovalId ?: return@registerForActivityResult
+        activeApprovalId = null
+        if (uri == null) AndroidCommandApproval.resolve(id, AndroidCommandDecision("denied", error = "File selection cancelled"))
+        else {
+            runCatching { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            AndroidCommandApproval.resolve(id, AndroidCommandDecision("completed", AndroidCommandApproval.fileMetadata(this, uri)))
+        }
+    }
+
     private lateinit var webView: WebView
     private lateinit var bridge: T3AndroidBridge
-    private lateinit var heartbeatManager: MeshEdgeHeartbeatManager
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private val uiProbe = Executors.newSingleThreadExecutor()
+    private var loadingRemoteUi = false
 
     private val filePickerLauncher =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -35,7 +56,10 @@ class T3ShellActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         bridge = T3AndroidBridge(this)
-        heartbeatManager = MeshEdgeHeartbeatManager(bridge)
+        MeshEdgeForegroundService.start(this)
+        if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
 
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
@@ -94,6 +118,14 @@ class T3ShellActivity : AppCompatActivity() {
                     }
                     return bridge.openExternal(url)
                 }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                    if (request.isForMainFrame && loadingRemoteUi) {
+                        loadingRemoteUi = false
+                        view.post { view.loadUrl(OFFLINE_UI_URL) }
+                    }
+                    super.onReceivedError(view, request, error)
+                }
             }
             webChromeClient = object : WebChromeClient() {
                 override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
@@ -134,15 +166,84 @@ class T3ShellActivity : AppCompatActivity() {
             },
         )
 
-        webView.loadUrl("https://appassets.androidplatform.net/")
-        heartbeatManager.start()
+        loadBestAvailableUi()
+        AndroidCommandApproval.presentFromIntent(this, intent)
+    }
+
+    override fun onResume() { super.onResume(); AndroidCommandApproval.attach(this) }
+    override fun onPause() { AndroidCommandApproval.detach(this); super.onPause() }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        AndroidCommandApproval.presentFromIntent(this, intent)
+    }
+
+    fun presentMeshApproval(id: String, action: String, params: org.json.JSONObject) {
+        if (isFinishing || isDestroyed) return
+        activeApprovalId = id
+        val label = when (action) {
+            "device.clipboard.read" -> "Read clipboard contents?"
+            "device.file.pick" -> "Choose a file to share with this device command?"
+            "device.confirm" -> params.optString("message", "Confirm this device command?")
+            else -> "Allow $action?"
+        }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("T3 Mesh approval")
+            .setMessage(label)
+            .setNegativeButton("Deny") { _, _ ->
+                activeApprovalId = null
+                AndroidCommandApproval.resolve(id, AndroidCommandDecision("denied", error = "User denied the command"))
+            }
+            .setPositiveButton("Allow") { _, _ ->
+                when (action) {
+                    "device.clipboard.read" -> AndroidCommandApproval.resolve(id, AndroidCommandDecision("completed", org.json.JSONObject().put("text", bridge.readClipboard() ?: org.json.JSONObject.NULL)))
+                    "device.file.pick" -> approvalFilePicker.launch(arrayOf("*/*"))
+                    "device.confirm" -> AndroidCommandApproval.resolve(id, AndroidCommandDecision("completed", org.json.JSONObject().put("confirmed", true)))
+                    else -> AndroidCommandApproval.resolve(id, AndroidCommandDecision("completed", org.json.JSONObject().put("approved", true)))
+                }
+            }
+            .setOnCancelListener {
+                activeApprovalId = null
+                AndroidCommandApproval.resolve(id, AndroidCommandDecision("denied", error = "User dismissed the approval"))
+            }
+            .show()
+    }
+
+    private fun loadBestAvailableUi() {
+        val bootstrap = bridge.readBootstrapObject()
+        val remoteFirst = bootstrap?.optBoolean("preferRemoteWebUi", false) == true
+        val gateway = bridge.readNativeDeviceCredentials()?.gatewayUrl
+            ?: bootstrap?.optString("gatewayUrl")?.takeIf { it.isNotBlank() }
+        if (!remoteFirst || gateway == null) {
+            webView.loadUrl(OFFLINE_UI_URL)
+            return
+        }
+        uiProbe.execute {
+            val reachable = runCatching {
+                val connection = URL("$gateway/").openConnection() as HttpURLConnection
+                connection.connectTimeout = 1500
+                connection.readTimeout = 1500
+                connection.requestMethod = "HEAD"
+                val success = connection.responseCode in 200..399
+                connection.disconnect()
+                success
+            }.getOrDefault(false)
+            runOnUiThread {
+                loadingRemoteUi = reachable
+                webView.loadUrl(if (reachable) "$gateway/" else OFFLINE_UI_URL)
+            }
+        }
     }
 
     override fun onDestroy() {
-        heartbeatManager.stop()
+        AndroidCommandApproval.detach(this)
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
+        uiProbe.shutdownNow()
         webView.destroy()
         super.onDestroy()
     }
+
+    companion object { private const val OFFLINE_UI_URL = "https://appassets.androidplatform.net/" }
 }

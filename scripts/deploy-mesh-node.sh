@@ -17,6 +17,7 @@ Options:
   --base-dir <dir>        T3-Mesh state directory (default: $HOME/.t3-mesh)
   --install-root <dir>    Release root (default: $HOME/.local/share/t3-mesh)
   --service-name <name>   Systemd user service name (default: t3-mesh.service)
+  --system                Manage system-level /etc/systemd/system unit instead of --user
   --profile <mode>        full | hub-lite (default: full)
   --keep <n>              Number of historical releases to retain (default: 2)
   --dry-run               Validate & stage without restarting systemd
@@ -30,6 +31,7 @@ PORT="3773"
 BASE_DIR="${HOME}/.t3-mesh"
 INSTALL_ROOT="${HOME}/.local/share/t3-mesh"
 SERVICE_NAME="t3-mesh.service"
+SYSTEM_SCOPE=0
 PROFILE="full"
 KEEP_RELEASES=2
 DRY_RUN=0
@@ -43,6 +45,7 @@ while [[ $# -gt 0 ]]; do
     --base-dir) BASE_DIR="$2"; shift 2 ;;
     --install-root) INSTALL_ROOT="$2"; shift 2 ;;
     --service-name) SERVICE_NAME="$2"; shift 2 ;;
+    --system) SYSTEM_SCOPE=1; shift ;;
     --profile) PROFILE="$2"; shift 2 ;;
     --keep) KEEP_RELEASES="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -56,7 +59,15 @@ done
 RELEASES_DIR="${INSTALL_ROOT}/releases"
 TARGET_DIR="${RELEASES_DIR}/t3-${VERSION}-linux-x64"
 CURRENT_LINK="${INSTALL_ROOT}/current"
-UNIT_DIR="${HOME}/.config/systemd/user"
+if [[ "$SYSTEM_SCOPE" -eq 1 ]]; then
+  UNIT_DIR="/etc/systemd/system"
+  SYSTEMCTL=(systemctl)
+  WANTED_BY="multi-user.target"
+else
+  UNIT_DIR="${HOME}/.config/systemd/user"
+  SYSTEMCTL=(systemctl --user)
+  WANTED_BY="default.target"
+fi
 UNIT_FILE="${UNIT_DIR}/${SERVICE_NAME}"
 DROPIN_DIR="${UNIT_FILE}.d"
 
@@ -73,21 +84,48 @@ test -f "${STAGE_DIR}/server/bin.mjs"
 
 # Locate Node >= 24 runtime cleanly without duplicating tarballs.
 NODE_BIN=""
+SHARED_LIB_SOURCE=""
 for candidate in \
   "${INSTALL_ROOT}/runtime/node" \
   "${CURRENT_LINK}/runtime/bin/node" \
   "${HOME}"/.local/share/t3-mesh/releases/*/runtime/bin/node \
+  "${HOME}"/.local/share/t3-mesh/releases/*/bin/node \
   "${HOME}"/.nvm/versions/node/*/bin/node \
   /usr/local/bin/node \
   /usr/bin/node; do
-  if [[ -x "$candidate" ]] && timeout 3 "$candidate" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)' 2>/dev/null; then
+  cand_dir="$(dirname "$candidate")"
+  cand_root="$(dirname "$cand_dir")"
+  cand_ld=""
+  if [[ -d "${cand_root}/lib" ]]; then
+    cand_ld="${cand_root}/lib"
+  elif [[ -d "${INSTALL_ROOT}/runtime/lib" ]]; then
+    cand_ld="${INSTALL_ROOT}/runtime/lib"
+  fi
+  if [[ -x "$candidate" ]] && LD_LIBRARY_PATH="${cand_ld}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" timeout 3 "$candidate" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)' 2>/dev/null; then
     NODE_BIN="$(readlink -f "$candidate")"
+    SHARED_LIB_SOURCE="$cand_ld"
     break
   fi
 done
 [[ -n "$NODE_BIN" ]] || { echo "No Node >= 24 runtime found." >&2; exit 1; }
 
-"$NODE_BIN" "${STAGE_DIR}/server/bin.mjs" --version >/dev/null
+SHARED_NODE_MODULES=""
+for nm_candidate in \
+  "${INSTALL_ROOT}/shared/node_modules" \
+  "${CURRENT_LINK}/server/node_modules" \
+  "${CURRENT_LINK}/node_modules" \
+  "${RELEASES_DIR}"/*/server/node_modules \
+  "${RELEASES_DIR}"/*/node_modules; do
+  if [[ -d "$nm_candidate" ]]; then
+    SHARED_NODE_MODULES="$(readlink -f "$nm_candidate")"
+    break
+  fi
+done
+if [[ -n "$SHARED_NODE_MODULES" && ! -e "${STAGE_DIR}/server/node_modules" ]]; then
+  ln -s "$SHARED_NODE_MODULES" "${STAGE_DIR}/server/node_modules"
+fi
+
+LD_LIBRARY_PATH="${SHARED_LIB_SOURCE}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" "$NODE_BIN" "${STAGE_DIR}/server/bin.mjs" --version >/dev/null
 
 PREV_TARGET=""
 if [[ -L "$CURRENT_LINK" ]]; then
@@ -113,6 +151,22 @@ if [[ "$NODE_BIN" != "$(readlink -f "$SHARED_NODE" 2>/dev/null || true)" ]]; the
   cp -f "$NODE_BIN" "${SHARED_NODE}.tmp"
   chmod +x "${SHARED_NODE}.tmp"
   mv -f "${SHARED_NODE}.tmp" "$SHARED_NODE"
+fi
+SHARED_LIB="${INSTALL_ROOT}/runtime/lib"
+if [[ -n "$SHARED_LIB_SOURCE" && -d "$SHARED_LIB_SOURCE" && "$SHARED_LIB_SOURCE" != "$(readlink -f "$SHARED_LIB" 2>/dev/null || true)" ]]; then
+  rm -rf "${SHARED_LIB}.tmp"
+  cp -a "$SHARED_LIB_SOURCE" "${SHARED_LIB}.tmp"
+  rm -rf "$SHARED_LIB"
+  mv -f "${SHARED_LIB}.tmp" "$SHARED_LIB"
+fi
+if [[ -n "$SHARED_NODE_MODULES" && "$SHARED_NODE_MODULES" != "$(readlink -f "${INSTALL_ROOT}/shared/node_modules" 2>/dev/null || true)" ]]; then
+  mkdir -p "${INSTALL_ROOT}/shared"
+  if [[ ! -d "${INSTALL_ROOT}/shared/node_modules" ]]; then
+    cp -a "$SHARED_NODE_MODULES" "${INSTALL_ROOT}/shared/node_modules"
+  fi
+fi
+if [[ -d "${INSTALL_ROOT}/shared/node_modules" ]]; then
+  ln -sfn "${INSTALL_ROOT}/shared/node_modules" "${STAGE_DIR}/server/node_modules"
 fi
 
 # Atomically move validated staging tree into TARGET_DIR.
@@ -144,30 +198,40 @@ ln -sfn "${TARGET_DIR}" "${CURRENT_LINK}.next"
 mv -Tf "${CURRENT_LINK}.next" "${CURRENT_LINK}"
 
 # Write a single clean systemd unit and purge legacy stacked 90..99 drop-ins.
+LD_ENV=""
+if [[ -d "$SHARED_LIB" ]]; then
+  LD_ENV="Environment=LD_LIBRARY_PATH=${SHARED_LIB}"
+fi
 cat > "${UNIT_FILE}.tmp" <<EOF
 [Unit]
 Description=T3 Mesh Node (${PROFILE})
 After=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Environment=T3CODE_EASYTIER_INTERFACE=tun0
+${LD_ENV}
 ${EXTRA_ENV}
 ExecStart=${CURRENT_LINK}/runtime/bin/node ${CURRENT_LINK}/server/bin.mjs serve --host ${HOST} --port ${PORT} --base-dir ${BASE_DIR} --no-browser
 Restart=on-failure
 RestartSec=3s
 
 [Install]
-WantedBy=default.target
+WantedBy=${WANTED_BY}
 EOF
 mv -f "${UNIT_FILE}.tmp" "${UNIT_FILE}"
 
 if [[ -d "${DROPIN_DIR}" ]]; then
-  rm -f "${DROPIN_DIR}"/9*-mesh*.conf
+  rm -f "${DROPIN_DIR}"/9*-mesh*.conf "${DROPIN_DIR}"/99-current.conf "${DROPIN_DIR}"/99-z-current.conf
 fi
 
-HEALTH_URL="http://127.0.0.1:${PORT}/.well-known/t3/environment"
+PROBE_HOST="${HOST}"
+if [[ "${PROBE_HOST}" == "0.0.0.0" || "${PROBE_HOST}" == "::" ]]; then
+  PROBE_HOST="127.0.0.1"
+fi
+HEALTH_URL="http://${PROBE_HOST}:${PORT}/.well-known/t3/environment"
 HEALTHY=0
-if systemctl --user daemon-reload && systemctl --user restart "${SERVICE_NAME}"; then
+if "${SYSTEMCTL[@]}" daemon-reload && "${SYSTEMCTL[@]}" restart "${SERVICE_NAME}"; then
   for _ in $(seq 1 20); do
     if curl --noproxy '*' -fsS --max-time 2 "${HEALTH_URL}" >/dev/null 2>&1; then
       HEALTHY=1
@@ -199,8 +263,8 @@ if [[ "$HEALTHY" -ne 1 ]]; then
     rm -rf "${DROPIN_DIR}"
     cp -a "${BACKUP_DIR}/dropins.bak" "${DROPIN_DIR}"
   fi
-  systemctl --user daemon-reload || true
-  systemctl --user restart "${SERVICE_NAME}" || true
+  "${SYSTEMCTL[@]}" daemon-reload || true
+  "${SYSTEMCTL[@]}" restart "${SERVICE_NAME}" || true
   exit 1
 fi
 

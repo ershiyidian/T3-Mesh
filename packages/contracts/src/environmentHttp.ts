@@ -19,6 +19,8 @@ import {
   MeshContinuationManifest,
   MeshContinuationRestoreInput,
   MeshContinuationRestoreResult,
+  MeshOfflineThreadForkInput,
+  MeshOfflineThreadForkResult,
 } from "./meshContinuation.ts";
 
 import {
@@ -60,6 +62,7 @@ import {
 } from "./environment.ts";
 import {
   DpopFailureReason,
+  EnvironmentId,
   AuthSessionId,
   ThreadId,
   TrimmedNonEmptyString,
@@ -1139,6 +1142,26 @@ class EnvironmentMeshContinuationHttpApi extends HttpApiGroup.make("meshContinua
       success: HttpApiSchema.NoContent,
       error: [EnvironmentHttpCommonError, MeshContinuationError.pipe(HttpApiSchema.status(400))],
     }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("forkOfflineThread", "/api/mesh/continuation/fork-offline", {
+      headers: OptionalBearerHeaders,
+      payload: MeshOfflineThreadForkInput,
+      success: MeshOfflineThreadForkResult,
+      error: [EnvironmentHttpCommonError, MeshContinuationError.pipe(HttpApiSchema.status(400))],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get(
+      "replicatedThreadSnapshot",
+      "/api/mesh/replication/threads/:environmentId/:threadId",
+      {
+        headers: OptionalBearerHeaders,
+        params: Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId }),
+        success: OrchestrationV2ThreadDetailSnapshot,
+        error: EnvironmentOrchestrationThreadSnapshotErrors,
+      },
+    ).middleware(EnvironmentAuthenticatedAuth),
   ) {}
 
 export class EnvironmentHttpApi extends HttpApi.make("environment")

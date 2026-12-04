@@ -5,6 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, describe, expect, it, vi } from "@effect/vitest";
 import {
+  acknowledgeConsumedSubagentResult,
   configureGeminiPiggybackPersistence,
   drainPiggybackTextForMcpCall,
   enqueueSubagentResult,
@@ -153,6 +154,52 @@ describe("GeminiPiggybackInbox idle auto-wake & piggyback state machine", () => 
     vi.advanceTimersByTime(120);
     expect(wakeSpy).toHaveBeenCalledTimes(1);
     expect(wakeSpy.mock.calls[0]?.[0]?.promptText).toContain("Missed tool window");
+  });
+
+  it("purges queued subagent result, cancels idle wake, and suppresses late watcher duplicates when parent already consumed output", () => {
+    vi.useFakeTimers();
+    const wakeSpy = vi.fn();
+    setIdleSubagentWakeHandler(wakeSpy, { graceMs: 100 });
+
+    enqueueSubagentResult("thread-parent", {
+      taskId: "node:delegated-task:1",
+      title: "Audit",
+      status: "completed",
+      output: "Done",
+      childThreadId: "thread:delegated-task:1",
+      runId: "run-child-1",
+    });
+
+    const removed = acknowledgeConsumedSubagentResult("thread-parent", {
+      taskIds: ["node:delegated-task:1", "thread:delegated-task:1"],
+      childThreadId: "thread:delegated-task:1",
+      runId: "run-child-1",
+    });
+    expect(removed).toBe(1);
+
+    enqueueSubagentResult("thread-parent", {
+      taskId: "node:delegated-task:1",
+      title: "Audit",
+      status: "completed",
+      output: "Done",
+      childThreadId: "thread:delegated-task:1",
+      runId: "run-child-1",
+    });
+
+    vi.advanceTimersByTime(500);
+    expect(wakeSpy).not.toHaveBeenCalled();
+
+    enqueueSubagentResult("thread-parent", {
+      taskId: "node:delegated-task:1",
+      title: "Audit round 2",
+      status: "completed",
+      output: "Round 2 done",
+      childThreadId: "thread:delegated-task:1",
+      runId: "run-child-2",
+    });
+    vi.advanceTimersByTime(150);
+    expect(wakeSpy).toHaveBeenCalledTimes(1);
+    expect(wakeSpy.mock.calls[0]?.[0]?.promptText).toContain("Round 2 done");
   });
 
   it("requeues subagent items cleanly if wake handler defers or fails", () => {

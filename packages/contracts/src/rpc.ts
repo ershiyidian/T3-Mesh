@@ -570,6 +570,7 @@ export const WS_METHODS = {
   peerLinksAnswerRequest: "peerLinks.answerRequest",
   meshNodesList: "mesh.nodes.list",
   meshViewSnapshot: "mesh.view.snapshot",
+  subscribeMeshView: "mesh.view.subscribe",
   meshProviderCatalogList: "mesh.providerCatalog.list",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
@@ -992,6 +993,13 @@ const WsMeshViewSnapshotRpc = Rpc.make(WS_METHODS.meshViewSnapshot, {
   payload: MeshViewSnapshotInput,
   success: MeshViewSnapshot,
   error: Schema.Union([MeshControlPlaneError, EnvironmentAuthorizationError]),
+});
+
+const WsSubscribeMeshViewRpc = Rpc.make(WS_METHODS.subscribeMeshView, {
+  payload: MeshViewSnapshotInput,
+  success: MeshViewSnapshot,
+  error: Schema.Union([MeshControlPlaneError, EnvironmentAuthorizationError]),
+  stream: true,
 });
 
 const WsMeshProviderCatalogListRpc = Rpc.make(WS_METHODS.meshProviderCatalogList, {
@@ -2408,6 +2416,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksAnswerRequestRpc,
   WsMeshNodesListRpc,
   WsMeshViewSnapshotRpc,
+  WsSubscribeMeshViewRpc,
   WsMeshProviderCatalogListRpc,
   WsServerDiscoverSourceControlRpc,
   WsServerCheckSecretSourceRpc,

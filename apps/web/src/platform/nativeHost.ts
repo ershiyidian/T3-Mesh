@@ -23,6 +23,13 @@ export interface T3AndroidRawBridge {
   getDeviceStatusJson(): string | null;
   getTermuxStatusJson(): string | null;
   getMeshBootstrapConfigJson(): string | null;
+  getEdgeServiceStatusJson?(): string;
+  setEdgeServiceEnabled?(enabled: boolean): void;
+  getGatewayPoolJson?(): string;
+  getPushChannelStatusJson?(): string;
+  requestIgnoreBatteryOptimizations?(): boolean;
+  setPreferRemoteWebUi?(enabled: boolean): void;
+  registerUnifiedPush?(): boolean;
   consumeMeshPairingBootstrap?(): boolean;
 }
 
@@ -131,4 +138,32 @@ export function getNativeHost(): NativeHostBridge {
 
 export function resetNativeHostForTests(): void {
   cachedNativeHost = null;
+}
+
+export interface AndroidShellSettings {
+  getEdgeServiceStatus(): Record<string, unknown> | null;
+  setEdgeServiceEnabled(enabled: boolean): void;
+  getGatewayPool(): unknown[];
+  getPushChannelStatus(): Record<string, unknown> | null;
+  requestIgnoreBatteryOptimizations(): boolean;
+  setPreferRemoteWebUi(enabled: boolean): void;
+  registerUnifiedPush(): boolean;
+}
+
+export function getAndroidShellSettings(): AndroidShellSettings | null {
+  const raw = typeof window === "undefined" ? undefined : window.__T3_ANDROID_BRIDGE__;
+  if (!raw) return null;
+  return createAndroidShellSettings(raw);
+}
+
+export function createAndroidShellSettings(raw: T3AndroidRawBridge): AndroidShellSettings {
+  return {
+    getEdgeServiceStatus: () => parseJson(raw.getEdgeServiceStatusJson?.()),
+    setEdgeServiceEnabled: (enabled) => raw.setEdgeServiceEnabled?.(enabled),
+    getGatewayPool: () => parseJson<unknown[]>(raw.getGatewayPoolJson?.()) ?? [],
+    getPushChannelStatus: () => parseJson(raw.getPushChannelStatusJson?.()),
+    requestIgnoreBatteryOptimizations: () => Boolean(raw.requestIgnoreBatteryOptimizations?.()),
+    setPreferRemoteWebUi: (enabled) => raw.setPreferRemoteWebUi?.(enabled),
+    registerUnifiedPush: () => Boolean(raw.registerUnifiedPush?.()),
+  };
 }

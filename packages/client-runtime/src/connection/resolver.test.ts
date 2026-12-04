@@ -14,6 +14,7 @@ import * as ClientCapabilities from "../platform/capabilities.ts";
 import * as RemoteEnvironmentAuthorization from "../authorization/service.ts";
 import {
   BearerConnectionCredential,
+  BearerConnectionProfile,
   type ConnectionCatalogEntry,
   SshConnectionProfile,
   type ConnectionCredential,
@@ -22,6 +23,7 @@ import {
 import * as ConnectionCredentialStore from "./credentialStore.ts";
 import {
   ConnectionTransientError,
+  BearerConnectionTarget,
   PrimaryConnectionTarget,
   SshConnectionTarget,
   type ConnectionTarget,
@@ -218,6 +220,83 @@ describe("ConnectionResolver", () => {
           capabilities: { repositoryIdentity: true },
         },
       });
+    }),
+  );
+
+  it.effect("uses entry bearer auth for a mesh gateway and keeps the environment path", () =>
+    Effect.gen(function* () {
+      const requests: Array<Parameters<RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeBearer"]>[0]> = [];
+      const layerBroker = yield* makeDependencies({
+        primaryBearerToken: "entry-token",
+        authorizeBearer: (input) =>
+          Effect.sync(() => {
+            requests.push(input);
+            return {
+              environmentId: input.expectedEnvironmentId,
+              label: "Remote node",
+              httpBaseUrl: input.httpBaseUrl,
+              socketUrl: `${input.wsBaseUrl}?wsTicket=entry-ticket`,
+              httpAuthorization: { _tag: "Bearer" as const, token: input.bearerToken },
+            };
+          }),
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(layerBroker));
+      const target = new BearerConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        label: "Remote node",
+        connectionId: "mesh-gateway:environment-1",
+      });
+      const profile = new BearerConnectionProfile({
+        connectionId: target.connectionId,
+        environmentId: ENVIRONMENT_ID,
+        label: target.label,
+        httpBaseUrl: "https://entry.example.test/api/mesh/proxy/environment-1/",
+        wsBaseUrl: "wss://entry.example.test/ws/env/environment-1",
+        authorization: "mesh-gateway",
+      });
+
+      const prepared = yield* broker.prepare(catalogEntry(target, Option.some(profile)));
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0]).toMatchObject({
+        httpBaseUrl: profile.httpBaseUrl,
+        wsBaseUrl: profile.wsBaseUrl,
+        bearerToken: "entry-token",
+      });
+      expect(prepared.socketUrl).toBe(
+        "wss://entry.example.test/ws/env/environment-1?wsTicket=entry-ticket&orchestrationProtocol=2&clientCapabilities=settingsSecretReferences",
+      );
+    }),
+  );
+
+  it.effect("uses same-origin cookies for a mesh gateway when the stored token is empty", () =>
+    Effect.gen(function* () {
+      const layerBroker = yield* makeDependencies({
+        credentials: [[
+          "mesh-gateway:environment-1",
+          new BearerConnectionCredential({ token: "" }),
+        ]],
+      });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(layerBroker));
+      const target = new BearerConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        label: "Remote node",
+        connectionId: "mesh-gateway:environment-1",
+      });
+      const profile = new BearerConnectionProfile({
+        connectionId: target.connectionId,
+        environmentId: ENVIRONMENT_ID,
+        label: target.label,
+        httpBaseUrl: "https://entry.example.test/api/mesh/proxy/environment-1/",
+        wsBaseUrl: "wss://entry.example.test/ws/env/environment-1",
+        authorization: "mesh-gateway",
+      });
+
+      const prepared = yield* broker.prepare(catalogEntry(target, Option.some(profile)));
+
+      expect(prepared.httpAuthorization).toBeNull();
+      expect(prepared.socketUrl).toContain("wss://entry.example.test/ws/env/environment-1?");
+      expect(prepared.socketUrl).not.toContain("wsTicket=");
     }),
   );
 

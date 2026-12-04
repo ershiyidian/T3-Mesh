@@ -221,6 +221,7 @@ export const layer = Layer.effect(
       },
     );
 
+    let restartPrimary: Effect.Effect<void> = Effect.void;
     const primary = yield* DesktopBackendManager.makeBackendInstance({
       id: DesktopBackendManager.PRIMARY_INSTANCE_ID,
       // Resolve lazily: startup loads persisted settings after pool initialization.
@@ -247,17 +248,27 @@ export const layer = Layer.effect(
         ),
       onPreflightFailed: handlePrimaryPreflightFailure,
       onStateDirOwned: () =>
-        DesktopHomeOwner.readLiveHomeOwner().pipe(
+        DesktopHomeOwner.findAttachableLiveHomeOwner().pipe(
           Effect.flatMap((owner) =>
-            electronDialog.showErrorBox(
-              m(msg("This T3 home is unavailable")),
-              DesktopHomeOwner.homeOwnedMessage(owner),
-            ),
+            Option.isSome(owner)
+              ? logBackendPoolWarning(
+                  "T3 home acquired by local daemon during startup; re-attaching primary instance",
+                  { pid: owner.value.pid, port: owner.value.port },
+                ).pipe(Effect.andThen(Effect.suspend(() => restartPrimary)))
+              : DesktopHomeOwner.readLiveHomeOwner().pipe(
+                  Effect.flatMap((liveOwner) =>
+                    electronDialog.showErrorBox(
+                      m(msg("This T3 home is unavailable")),
+                      DesktopHomeOwner.homeOwnedMessage(liveOwner),
+                    ),
+                  ),
+                  Effect.andThen(electronApp.quit),
+                ),
           ),
           Effect.provideContext(homeOwnerContext),
-          Effect.andThen(electronApp.quit),
         ),
     });
+    restartPrimary = primary.start.pipe(Effect.ignore);
 
     const instancesRef = yield* SynchronizedRef.make<
       ReadonlyMap<BackendInstanceId, RegisteredInstance>

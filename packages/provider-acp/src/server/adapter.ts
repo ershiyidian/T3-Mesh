@@ -9535,6 +9535,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                                 : { t3EnvironmentId: turnInput.ownerEnvironmentId }),
                               t3AppRunOrdinal: turnInput.runOrdinal,
                               ...(rewindOrdinal === undefined ? {} : { t3RewindToOrdinal: rewindOrdinal }),
+                              ...(turnInput.restartContinuationOfRunId === undefined
+                                ? {}
+                                : {
+                                    t3RestartContinuation: true,
+                                    t3RestartContinuationOfRunId:
+                                      turnInput.restartContinuationOfRunId,
+                                  }),
+                              ...(turnInput.resume === true ? { t3Resume: true } : {}),
                             },
                           },
                           promptOptions,

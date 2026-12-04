@@ -4,11 +4,6 @@ import type {
   MeshViewSnapshot,
   OrchestrationV2ShellSnapshot,
 } from "@t3tools/contracts";
-import {
-  MeshViewDelta as MeshViewDeltaSchema,
-  MeshViewSnapshot as MeshViewSnapshotSchema,
-} from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
 
 export interface OwnedShellSnapshot {
   readonly environmentId: EnvironmentId;
@@ -43,6 +38,7 @@ export function mergeMeshShellSnapshots(
   sources: ReadonlyArray<OwnedShellSnapshot>,
   observedAt: number,
   unavailableEnvironments: ReadonlyArray<EnvironmentId> = [],
+  offlineCachedSnapshots: ReadonlyArray<OwnedShellSnapshot> = [],
 ): MeshViewSnapshot {
   const byOwner = new Map<EnvironmentId, OwnedShellSnapshot>();
   for (const source of sources) {
@@ -54,6 +50,13 @@ export function mergeMeshShellSnapshots(
       throw new Error(`Conflicting shell snapshots for owner ${source.environmentId}`);
     }
     byOwner.set(source.environmentId, source);
+  }
+  const unavailable = new Set(unavailableEnvironments);
+  for (const source of offlineCachedSnapshots) {
+    if (!byOwner.has(source.environmentId)) {
+      byOwner.set(source.environmentId, source);
+      unavailable.add(source.environmentId);
+    }
   }
 
   const nodes = [...byOwner.values()]
@@ -72,19 +75,19 @@ export function mergeMeshShellSnapshots(
       threadId: thread.id,
     })),
   );
-  const normalizedUnavailable = [...new Set(unavailableEnvironments)].sort();
+  const normalizedUnavailable = [...unavailable].sort();
   const revision = computeMeshViewRevision({
     nodes,
     unavailableEnvironments: normalizedUnavailable,
   });
-  return Schema.decodeSync(MeshViewSnapshotSchema)({
+  return {
     revision,
     observedAt,
     nodes,
     unavailableEnvironments: normalizedUnavailable,
     projects,
     threads,
-  });
+  };
 }
 
 export function diffMeshShellSnapshots(
@@ -93,7 +96,7 @@ export function diffMeshShellSnapshots(
 ): MeshViewDelta {
   const previousByOwner = new Map(previous.nodes.map((node) => [node.environmentId, node]));
   const nextByOwner = new Map(next.nodes.map((node) => [node.environmentId, node]));
-  return Schema.decodeSync(MeshViewDeltaSchema)({
+  return {
     baseRevision: previous.revision,
     revision: next.revision,
     upsertedNodes: next.nodes.filter((node) => {
@@ -104,5 +107,5 @@ export function diffMeshShellSnapshots(
       .filter((node) => !nextByOwner.has(node.environmentId))
       .map((node) => node.environmentId),
     unavailableEnvironments: next.unavailableEnvironments,
-  });
+  };
 }

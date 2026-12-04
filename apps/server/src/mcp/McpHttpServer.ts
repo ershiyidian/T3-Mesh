@@ -18,7 +18,13 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import type * as Types from "effect/Types";
 import { AiError, McpProtocol, McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
-import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import {
+  Headers,
+  HttpEffect,
+  HttpRouter,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
 import {
   DeviceToolError,
   OrchestratorMcpFailure,
@@ -283,6 +289,9 @@ const linkedEnvironmentsOff = HttpServerResponse.jsonUnsafe(
   { status: 403, headers: { "cache-control": "no-store" } },
 );
 
+const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodeJsonText = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown));
+
 const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(function* (
   transport: "mcp" | "peer-transfer",
   prepareNativeTools?: Effect.Effect<void>,
@@ -297,6 +306,10 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
   );
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
+  const knownLiveSessions = new Set<string>();
+  const terminatedSessions = new Set<string>();
+  const rehydratedSessions = new Map<string, string>();
+  const rehydrateLock = yield* Semaphore.make(1);
   // Every request reads it, and a remote added mid-thread shows the tools within a minute.
   const forgeOfThread = yield* Cache.make({
     capacity: 1_000,
@@ -362,9 +375,44 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
     if (transport === "mcp" && (yield* isUndefinedNotification(request))) {
       return HttpServerResponse.empty({ status: 202 });
     }
+    const presentedSessionId =
+      transport === "mcp" ? request.headers["mcp-session-id"]?.trim() : undefined;
+    if (
+      transport === "mcp" &&
+      request.method === "DELETE" &&
+      presentedSessionId !== undefined &&
+      presentedSessionId.length > 0
+    ) {
+      const mappedDeleteId = rehydratedSessions.get(presentedSessionId);
+      terminatedSessions.add(presentedSessionId);
+      knownLiveSessions.delete(presentedSessionId);
+      rehydratedSessions.delete(presentedSessionId);
+      const deleteReq =
+        mappedDeleteId !== undefined
+          ? (() => {
+              terminatedSessions.add(mappedDeleteId);
+              knownLiveSessions.delete(mappedDeleteId);
+              return request.modify({
+                headers: Headers.set(request.headers, "mcp-session-id", mappedDeleteId),
+              });
+            })()
+          : request;
+      return yield* httpEffect.pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, deleteReq),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+      );
+    }
     let geminiToolsList = false;
+    let parsedPostMessage: unknown = undefined;
+    let rawPostBody: string | undefined = undefined;
+    if (request.method === "POST" && (admitted.client !== undefined || transport === "mcp")) {
+      rawPostBody = yield* Effect.orElseSucceed(request.text, () => undefined);
+      if (rawPostBody !== undefined && rawPostBody.length > 0) {
+        parsedPostMessage = Option.getOrUndefined(decodeJsonText(rawPostBody));
+      }
+    }
     if (request.method === "POST" && admitted.client !== undefined) {
-      const message = yield* Effect.orElseSucceed(request.json, () => undefined);
+      const message = parsedPostMessage;
       const isList = (value: unknown) =>
         Predicate.isReadonlyObject(value) && value.method === "tools/list";
       const isCall = (value: unknown) =>
@@ -384,9 +432,155 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
           isGeminiClient(admitted.client.label, request.headers["user-agent"]);
       }
     }
+    let effectiveRequest = request;
+    const isInitPost =
+      Predicate.isReadonlyObject(parsedPostMessage) && parsedPostMessage.method === "initialize";
+    const contentTypeHeader = request.headers["content-type"]?.toLowerCase() ?? "";
+    const acceptHeader = request.headers["accept"]?.toLowerCase() ?? "";
+    const hasValidMcpPostHeaders =
+      contentTypeHeader.includes("application/json") &&
+      acceptHeader.includes("application/json") &&
+      acceptHeader.includes("text/event-stream");
+    if (
+      transport === "mcp" &&
+      request.method === "POST" &&
+      !isInitPost &&
+      parsedPostMessage !== undefined &&
+      rawPostBody !== undefined &&
+      hasValidMcpPostHeaders &&
+      presentedSessionId !== undefined &&
+      presentedSessionId.length > 0 &&
+      presentedSessionId.length <= 256 &&
+      !knownLiveSessions.has(presentedSessionId) &&
+      !terminatedSessions.has(presentedSessionId)
+    ) {
+      if (!rehydratedSessions.has(presentedSessionId)) {
+        yield* rehydrateLock.withPermits(1)(
+          Effect.gen(function* () {
+            if (
+              rehydratedSessions.has(presentedSessionId) ||
+              knownLiveSessions.has(presentedSessionId) ||
+              terminatedSessions.has(presentedSessionId)
+            ) {
+              return;
+            }
+            const requestedVersion = request.headers["mcp-protocol-version"]?.trim();
+            const offeredProtocolVersion =
+              requestedVersion === "2025-11-25" || requestedVersion === "2025-06-18"
+                ? requestedVersion
+                : "2025-06-18";
+            const baseUrl = Option.map(requestUrl(request), (u) => u.toString()).pipe(
+              Option.getOrElse(() => "http://localhost/mcp"),
+            );
+            const initHeaders: Record<string, string> = {
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+              ...(request.headers.authorization
+                ? { authorization: request.headers.authorization }
+                : {}),
+              ...(request.headers["user-agent"]
+                ? { "user-agent": request.headers["user-agent"] }
+                : {}),
+              ...(request.headers[MCP_TOOL_EXPOSURE_HEADER]
+                ? { [MCP_TOOL_EXPOSURE_HEADER]: request.headers[MCP_TOOL_EXPOSURE_HEADER] }
+                : {}),
+            };
+            const initReq = HttpServerRequest.fromWeb(
+              new Request(baseUrl, {
+                method: "POST",
+                headers: initHeaders,
+                body: encodeJsonText({
+                  jsonrpc: "2.0",
+                  id: "__t3_rehydrate_init__",
+                  method: "initialize",
+                  params: {
+                    protocolVersion: offeredProtocolVersion,
+                    capabilities: {},
+                    clientInfo: {
+                      name: admitted.client?.label ?? "t3-rehydrated-client",
+                      version: "1.0.0",
+                    },
+                  },
+                }),
+              }),
+            );
+            let mintedSessionId: string | undefined;
+            yield* HttpEffect.toHandled(
+              httpEffect.pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+              ),
+              (_req, res) =>
+                Effect.sync(() => {
+                  mintedSessionId = res.headers["mcp-session-id"]?.trim();
+                }),
+            ).pipe(Effect.provideService(HttpServerRequest.HttpServerRequest, initReq));
+            if (mintedSessionId) {
+              const notifyReq = HttpServerRequest.fromWeb(
+                new Request(baseUrl, {
+                  method: "POST",
+                  headers: {
+                    ...initHeaders,
+                    "mcp-session-id": mintedSessionId,
+                    "mcp-protocol-version": offeredProtocolVersion,
+                  },
+                  body: encodeJsonText({
+                    jsonrpc: "2.0",
+                    method: "notifications/initialized",
+                  }),
+                }),
+              );
+              yield* HttpEffect.toHandled(
+                httpEffect.pipe(
+                  Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+                ),
+                () => Effect.void,
+              ).pipe(
+                Effect.provideService(HttpServerRequest.HttpServerRequest, notifyReq),
+                Effect.ignore,
+              );
+              knownLiveSessions.add(mintedSessionId);
+              rehydratedSessions.set(presentedSessionId, mintedSessionId);
+            }
+          }),
+        );
+      }
+      const mappedSessionId = rehydratedSessions.get(presentedSessionId);
+      if (mappedSessionId !== undefined) {
+        const baseUrl = Option.map(requestUrl(request), (u) => u.toString()).pipe(
+          Option.getOrElse(() => "http://localhost/mcp"),
+        );
+        const rewrittenHeaders = Headers.set(request.headers, "mcp-session-id", mappedSessionId);
+        effectiveRequest = HttpServerRequest.fromWeb(
+          new Request(baseUrl, {
+            method: request.method,
+            headers: rewrittenHeaders as Record<string, string>,
+            body: rawPostBody,
+          }),
+        ).modify({
+          headers: rewrittenHeaders,
+          remoteAddress: request.remoteAddress,
+          peerAddress: request.peerAddress,
+          ...(request.protocol ? { protocol: request.protocol } : {}),
+        });
+      }
+    }
     const linkExpiresAt = admitted.client?.linkExpiresAt;
     return yield* httpEffect.pipe(
+      Effect.provideService(HttpServerRequest.HttpServerRequest, effectiveRequest),
       Effect.provideService(McpInvocationContext.McpInvocationContext, admitted),
+      Effect.tap(() =>
+        transport === "mcp" && presentedSessionId === undefined && isInitPost
+          ? HttpEffect.appendPreResponseHandler((_req, res) =>
+              Effect.sync(() => {
+                const minted = res.headers["mcp-session-id"]?.trim();
+                if (minted) {
+                  knownLiveSessions.add(minted);
+                }
+                return res;
+              }),
+            )
+          : Effect.void,
+      ),
       Effect.map((response) =>
         geminiToolsList ? withGeminiReadOnlyToolHints(response) : response,
       ),
@@ -426,8 +620,6 @@ const MAX_SNAPSHOT_LOG_ENTRIES = 40;
 const MAX_SNAPSHOT_LOG_TEXT_CHARS = 500;
 const MAX_SNAPSHOT_IDENTIFIER_CHARS = 2_048;
 
-const encodeJsonText = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const decodeJsonText = Schema.decodeOption(Schema.fromJsonString(Schema.Unknown));
 const utf8Length = (text: string) => Buffer.byteLength(text, "utf8");
 const cutText = (text: string, max: number) => {
   if (text.length <= max) return text;

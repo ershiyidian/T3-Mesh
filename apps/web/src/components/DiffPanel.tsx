@@ -276,17 +276,19 @@ export default function DiffPanel({
     activeThread?.environmentId ?? null,
     primaryWorkspace,
   );
-  const hasResolvedRemotePrimary =
-    primaryWorkspace !== null &&
-    resolvedPrimaryWorkspace.connected &&
-    resolvedPrimaryWorkspace.project !== undefined;
+  const remotePrimaryProject =
+    primaryWorkspace !== null && resolvedPrimaryWorkspace.connected
+      ? (resolvedPrimaryWorkspace.project ?? null)
+      : null;
+  const hasResolvedRemotePrimary = primaryWorkspace !== null && remotePrimaryProject !== null;
   const effectiveGitEnvironmentId = hasResolvedRemotePrimary
     ? primaryWorkspace.environmentId
     : (activeThread?.environmentId ?? null);
-  const activeCwd = hasResolvedRemotePrimary
+  const activeCwd =
+    primaryWorkspace !== null && remotePrimaryProject !== null
     ? activeThread?.worktreePath && primaryWorkspace.environmentId === activeThread.environmentId
       ? activeThread.worktreePath
-      : resolvedPrimaryWorkspace.project.workspaceRoot
+      : remotePrimaryProject.workspaceRoot
     : (activeThread?.worktreePath ?? activeProject?.workspaceRoot);
   const fileAccess = useFilesystemReadAccess(effectiveGitEnvironmentId, messages);
   const { canReadFiles } = fileAccess;

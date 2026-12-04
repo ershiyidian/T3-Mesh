@@ -24,11 +24,32 @@ describe("MeshShellAggregator", () => {
       [EnvironmentId.make("env-offline")],
     );
 
-    expect(view.nodes.map(({ environmentId, snapshotSequence }) => [environmentId, snapshotSequence])).toEqual([
+    expect(
+      view.nodes.map(({ environmentId, snapshotSequence }) => [environmentId, snapshotSequence]),
+    ).toEqual([
       [local, 7],
       [remote, 18],
     ]);
     expect(view.unavailableEnvironments).toEqual([EnvironmentId.make("env-offline")]);
+  });
+
+  it("keeps replicated shell data visible for unavailable owners while preserving offline status", () => {
+    const cachedOwner = EnvironmentId.make("env-offline");
+    const liveOwner = EnvironmentId.make("env-live");
+    const view = mergeMeshShellSnapshots(
+      [{ environmentId: liveOwner, snapshot: emptySnapshot(8) }],
+      100,
+      [cachedOwner],
+      [{ environmentId: cachedOwner, snapshot: emptySnapshot(17) }],
+    );
+
+    expect(
+      view.nodes.map(({ environmentId, snapshotSequence }) => [environmentId, snapshotSequence]),
+    ).toEqual([
+      [liveOwner, 8],
+      [cachedOwner, 17],
+    ]);
+    expect(view.unavailableEnvironments).toEqual([cachedOwner]);
   });
 
   it("rejects conflicting snapshots from one owner and reports owner-level deltas", () => {

@@ -1236,17 +1236,31 @@ export default function ChatView(props: ChatViewProps) {
   const activeEnvironment =
     activeThread == null ? null : (environmentById.get(activeThread.environmentId) ?? null);
   const activeEnvironmentUnavailable =
-    activeEnvironment !== null && activeEnvironment.connection.phase !== "connected";
-  const activeEnvironmentUnavailableLabel = activeEnvironment?.label ?? null;
+    activeEnvironment !== null
+      ? activeEnvironment.connection.phase !== "connected"
+      : Boolean(isServerThread && activeThread != null);
+  const activeEnvironmentUnavailableLabel =
+    activeEnvironment?.label ?? activeThread?.linkOrigin?.label ?? activeThread?.environmentId ?? null;
   const activeEnvironmentUnavailableState = (() => {
-    if (!activeEnvironmentUnavailable || !activeEnvironmentUnavailableLabel || !activeEnvironment) {
+    if (!activeEnvironmentUnavailable || !activeEnvironmentUnavailableLabel || !activeThread) {
       return null;
+    }
+    if (activeEnvironment) {
+      return {
+        environmentId: activeEnvironment.environmentId,
+        label: activeEnvironmentUnavailableLabel,
+        connection: activeEnvironment.connection,
+      };
     }
 
     return {
-      environmentId: activeEnvironment.environmentId,
+      environmentId: activeThread.environmentId,
       label: activeEnvironmentUnavailableLabel,
-      connection: activeEnvironment.connection,
+      connection: {
+        phase: "offline" as const,
+        error: null,
+        awaitingApproval: false,
+      },
     };
   })() as EnvironmentUnavailableState | null;
   const activeProjectIsScratch =
@@ -1377,8 +1391,7 @@ export default function ChatView(props: ChatViewProps) {
       })
     : EMPTY_AUTO_UPDATE_ENVIRONMENTS;
   const recoveryDestinations = useCheckpointEnvironments(
-    activeEnvironmentUnavailable &&
-      serverThread?.modelSelection.instanceId === MESH_CODEX.instanceId
+    activeEnvironmentUnavailable && serverThread !== null
       ? environments.filter(
           (environment) =>
             environment.environmentId !== serverThread.environmentId &&
@@ -1712,17 +1725,19 @@ export default function ChatView(props: ChatViewProps) {
     turnDiffSummaries.at(-1)?.completedAt ?? null,
   );
 
-  const hasResolvedRemotePrimary =
-    primaryWorkspace !== null &&
-    resolvedPrimaryWorkspace.connected &&
-    resolvedPrimaryWorkspace.project !== undefined;
+  const remotePrimaryProject =
+    primaryWorkspace !== null && resolvedPrimaryWorkspace.connected
+      ? (resolvedPrimaryWorkspace.project ?? null)
+      : null;
+  const hasResolvedRemotePrimary = primaryWorkspace !== null && remotePrimaryProject !== null;
   const effectiveGitEnvironmentId = hasResolvedRemotePrimary
     ? primaryWorkspace.environmentId
     : environmentId;
-  const gitStatusCwd = hasResolvedRemotePrimary
+  const gitStatusCwd =
+    primaryWorkspace !== null && remotePrimaryProject !== null
     ? activeThread?.worktreePath && primaryWorkspace.environmentId === environmentId
       ? activeThread.worktreePath
-      : resolvedPrimaryWorkspace.project.workspaceRoot
+      : remotePrimaryProject.workspaceRoot
     : (activeThread?.worktreePath ?? gitCwd);
   const gitStatusAtom =
     gitStatusCwd === null

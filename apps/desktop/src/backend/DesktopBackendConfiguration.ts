@@ -22,7 +22,9 @@ import serverPackageJson from "../../../server/package.json" with { type: "json"
 import * as DesktopBackendManager from "./DesktopBackendManager.ts";
 import * as DesktopCliShim from "../app/DesktopCliShim.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import * as DesktopHomeOwner from "./DesktopHomeOwner.ts";
 import * as DesktopState from "../app/DesktopState.ts";
+import * as Path from "effect/Path";
 import * as DesktopServerExposure from "./DesktopServerExposure.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
@@ -521,6 +523,8 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       readonly cliPath: Option.Option<string>;
       readonly shellEnvironmentPrepared: boolean;
       readonly desktopAppUpdate: boolean;
+      readonly keepBackendRunningOnClose: boolean;
+      readonly attachOwner: Option.Option<DesktopHomeOwner.HomeOwner>;
     },
   ): Effect.fn.Return<
     DesktopBackendManager.DesktopBackendStartConfig,
@@ -530,11 +534,23 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
     const backendExposure = yield* serverExposure.backendConfig;
+    const attachTarget = Option.match(input.attachOwner, {
+      onNone: () => undefined,
+      onSome: (owner) => ({
+        pid: owner.pid,
+        httpBaseUrl: new URL(`http://127.0.0.1:${owner.port}`),
+      }),
+    });
+    const effectiveHttpBaseUrl = attachTarget?.httpBaseUrl ?? backendExposure.httpBaseUrl;
+    const effectivePort = Option.match(input.attachOwner, {
+      onNone: () => backendExposure.port,
+      onSome: (owner) => owner.port,
+    });
 
     const bootstrap = {
       mode: "desktop" as const,
       noBrowser: true,
-      port: backendExposure.port,
+      port: effectivePort,
       t3Home: environment.baseDir,
       host: backendExposure.bindHost,
       desktopBootstrapToken: input.bootstrapToken,
@@ -553,6 +569,25 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       }),
       ...buildObservabilityFragment(input.observabilitySettings),
     };
+
+    const useDetachedDaemon =
+      attachTarget === undefined && input.keepBackendRunningOnClose && !environment.isDevelopment;
+    const detachedArgs = [
+      ...(environment.isPackaged ? ["--require", environment.compileCachePath] : []),
+      environment.backendEntryPath,
+      "--mode",
+      "desktop",
+      "--no-browser",
+      "--base-dir",
+      environment.baseDir,
+      "--port",
+      String(effectivePort),
+      "--host",
+      backendExposure.bindHost,
+      ...(backendExposure.tailscaleServeEnabled
+        ? ["--tailscale-serve", "--tailscale-serve-port", String(backendExposure.tailscaleServePort)]
+        : []),
+    ];
 
     return {
       executablePath: process.execPath,
@@ -575,9 +610,18 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       extendEnv: true,
       bootstrap,
       bootstrapDelivery: "fd3",
-      httpBaseUrl: backendExposure.httpBaseUrl,
+      httpBaseUrl: effectiveHttpBaseUrl,
       captureOutput: true,
       preflightFailure: Option.none(),
+      ...(attachTarget === undefined ? {} : { attachTarget }),
+      ...(useDetachedDaemon
+        ? {
+            detachedDaemon: {
+              logPath: environment.path.join(environment.logDir, "detached-backend.log"),
+              detachedArgs,
+            },
+          }
+        : {}),
     } satisfies DesktopBackendManager.DesktopBackendStartConfig;
   },
 );
@@ -760,6 +804,7 @@ export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const shellEnvironment = yield* DesktopShellEnvironment.DesktopShellEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
+  const pathService = yield* Path.Path;
   const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
   const wslEnvironment = yield* DesktopWslEnvironment.DesktopWslEnvironment;
   const wslServerTree = yield* DesktopWslServerTree.DesktopWslServerTree;
@@ -826,6 +871,13 @@ export const make = Effect.gen(function* () {
 
   const buildWindowsPrimaryConfig = Effect.gen(function* () {
     const shared = yield* sharedInputs;
+    const persistedSettings = yield* settings.get;
+    const attachOwner = yield* DesktopHomeOwner.findAttachableLiveHomeOwner().pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, pathService),
+      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+      Effect.orElseSucceed(() => Option.none<DesktopHomeOwner.HomeOwner>()),
+    );
     const resourceMonitorPath = yield* resolveResourceMonitorPath().pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
@@ -841,6 +893,8 @@ export const make = Effect.gen(function* () {
       cliPath,
       shellEnvironmentPrepared,
       desktopAppUpdate: yield* Ref.get(desktopState.canInstallUpdates),
+      keepBackendRunningOnClose: persistedSettings.keepBackendRunningOnClose !== false,
+      attachOwner,
     }).pipe(
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
       Effect.provideService(DesktopServerExposure.DesktopServerExposure, serverExposure),

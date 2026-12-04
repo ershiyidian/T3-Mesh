@@ -59,6 +59,26 @@ function parseAssetCollectionKey(
 
 export function resolveAssetUrl(httpBaseUrl: string, relativeUrl: string): string | null {
   try {
+    if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(relativeUrl)) {
+      return new URL(relativeUrl).toString();
+    }
+    if (relativeUrl.startsWith("/")) {
+      const base = new URL(httpBaseUrl);
+      const prefix = base.pathname.replace(/\/+$/, "");
+      const qIdx = relativeUrl.indexOf("?");
+      const hIdx = relativeUrl.indexOf("#");
+      const splitIdx =
+        qIdx === -1 ? hIdx : hIdx === -1 ? qIdx : Math.min(qIdx, hIdx);
+      const rawPath = splitIdx === -1 ? relativeUrl : relativeUrl.slice(0, splitIdx);
+      const suffix = splitIdx === -1 ? "" : relativeUrl.slice(splitIdx);
+      base.pathname =
+        prefix.length > 0 && rawPath !== prefix && !rawPath.startsWith(`${prefix}/`)
+          ? `${prefix}${rawPath}`
+          : rawPath;
+      base.search = "";
+      base.hash = "";
+      return `${base.toString()}${suffix}`;
+    }
     return new URL(relativeUrl, httpBaseUrl).toString();
   } catch {
     return null;
@@ -285,7 +305,12 @@ export function createAssetEnvironmentAtoms<R, E>(
     const asset = yield* registry
       .run(local.environmentId, mint(local.environmentId, input))
       .pipe(Effect.catchCause((cause) => Effect.failCause(Cause.map(cause, () => error))));
-    return { ...asset, relativeUrl: new URL(asset.relativeUrl, local.httpBaseUrl).href };
+    return {
+      ...asset,
+      relativeUrl:
+        resolveAssetUrl(local.httpBaseUrl, asset.relativeUrl) ??
+        new URL(asset.relativeUrl, local.httpBaseUrl).href,
+    };
   });
   const createUrl = createEnvironmentQueryAtomFamily(runtime, {
     label: "environment-data:assets:create-url",

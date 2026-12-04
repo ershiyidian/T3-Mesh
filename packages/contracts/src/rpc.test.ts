@@ -11,6 +11,7 @@ describe("WebSocket RPC contracts", () => {
     for (const method of [
       WS_METHODS.meshNodesList,
       WS_METHODS.meshViewSnapshot,
+      WS_METHODS.subscribeMeshView,
       WS_METHODS.meshProviderCatalogList,
     ]) {
       expect(WsRpcGroup.requests.has(method)).toBe(true);

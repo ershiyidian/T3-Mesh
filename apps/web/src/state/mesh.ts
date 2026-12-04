@@ -52,10 +52,23 @@ export const meshViewSnapshotsByEnvironmentAtom = Atom.make(
   (get): ReadonlyMap<EnvironmentId, OrchestrationV2ShellSnapshot> => {
     const entryId = get(meshEntryEnvironmentIdAtom);
     if (entryId === null) return EMPTY_VIEW_SNAPSHOT_MAP;
-    const result = get(
-      meshEnvironment.viewSnapshot({ environmentId: entryId, input: { includeArchived: true } }),
+    const streamResult = get(
+      meshEnvironment.subscribeView({ environmentId: entryId, input: { includeArchived: true } }),
     );
-    const snapshot = AsyncResult.getOrElse(result, () => null);
+    const streamedSnapshot = AsyncResult.getOrElse(streamResult, () => null);
+    const fallbackSnapshot =
+      streamedSnapshot !== null
+        ? null
+        : AsyncResult.getOrElse(
+            get(
+              meshEnvironment.viewSnapshot({
+                environmentId: entryId,
+                input: { includeArchived: true },
+              }),
+            ),
+            () => null,
+          );
+    const snapshot = streamedSnapshot ?? fallbackSnapshot;
     if (!snapshot || snapshot.nodes.length === 0) return EMPTY_VIEW_SNAPSHOT_MAP;
     return new Map(snapshot.nodes.map((node) => [node.environmentId, node.snapshot] as const));
   },
@@ -86,10 +99,23 @@ export const meshViewUnavailableEnvironmentsAtom = Atom.make(
   (get): ReadonlyArray<EnvironmentId> => {
     const entryId = get(meshEntryEnvironmentIdAtom);
     if (entryId === null) return EMPTY_ENVIRONMENT_IDS;
-    const result = get(
-      meshEnvironment.viewSnapshot({ environmentId: entryId, input: { includeArchived: true } }),
+    const streamResult = get(
+      meshEnvironment.subscribeView({ environmentId: entryId, input: { includeArchived: true } }),
     );
-    const snapshot = AsyncResult.getOrElse(result, () => null);
+    const streamedSnapshot = AsyncResult.getOrElse(streamResult, () => null);
+    const fallbackSnapshot =
+      streamedSnapshot !== null
+        ? null
+        : AsyncResult.getOrElse(
+            get(
+              meshEnvironment.viewSnapshot({
+                environmentId: entryId,
+                input: { includeArchived: true },
+              }),
+            ),
+            () => null,
+          );
+    const snapshot = streamedSnapshot ?? fallbackSnapshot;
     const next = snapshot?.unavailableEnvironments ?? EMPTY_ENVIRONMENT_IDS;
     if (
       next.length === previousUnavailableEnvironments.length &&

@@ -66,7 +66,10 @@ export interface NatsMeshStatusSnapshot {
   readonly kvBuckets: ReadonlyArray<string>;
   readonly onlineNodes: ReadonlyArray<NatsMeshNodeRecord>;
   readonly lastError: string | null;
+  readonly meshRelease: string;
 }
+
+export const MESH_RELEASE_VERSION = "0.1.14-mesh.9";
 
 const sc = StringCodec();
 const ACTIVITY_STREAM = "T3_ACTIVITY";
@@ -75,17 +78,36 @@ const KV_NODES = "t3_nodes";
 const KV_CONFIG = "t3_config";
 const KV_DEVICES = "t3_devices";
 const KV_DEVICE_COMMANDS = "t3_device_commands";
+const KV_TRUST = "t3_trust";
+const KV_THREAD_LEASES = "t3_thread_leases";
+const KV_SCHEDULE_LEASES = "t3_schedule_leases";
 const HEARTBEAT_INTERVAL_MS = 10_000;
 const NODE_TTL_MS = 30_000;
 const TURN_BINDING_TTL_MS = 4 * 60 * 60 * 1000;
 
 let activeNc: NatsConnection | null = null;
 let activeJs: JetStreamClient | null = null;
+let activeJsm: JetStreamManager | null = null;
+let activeReplicas = 1;
 let kvTurnBindings: KV | null = null;
 let kvNodes: KV | null = null;
 let kvConfig: KV | null = null;
 let kvDevices: KV | null = null;
 let kvDeviceCommands: KV | null = null;
+let kvTrust: KV | null = null;
+let kvThreadLeases: KV | null = null;
+let kvScheduleLeases: KV | null = null;
+const codexRecipientsMap = new Map<string, { readonly environmentId: string; readonly publicKey: string; readonly updatedAt: number }>();
+let codexEnvelopeInstallHandler: ((sealed: string | null) => void) | null = null;
+let lastAppliedCodexEnvelopeRev = 0;
+
+const connectionReadyListeners = new Set<(ctx: {
+  readonly nc: NatsConnection;
+  readonly js: JetStreamClient;
+  readonly jsm: JetStreamManager;
+  readonly nodeId: string;
+  readonly replicas: number;
+}) => void>();
 let deviceReplicationHandler: ((kind: "device" | "command", value: unknown) => void) | null = null;
 let deviceReplicationSnapshot:
   | (() => ReadonlyArray<{ kind: "device" | "command"; id: string; value: unknown }>)
@@ -161,17 +183,33 @@ function readEnvironmentIdFromStateDir(stateDir: string): string {
 }
 
 async function ensureStream(jsm: JetStreamManager, replicas: number): Promise<void> {
+  const maxMsgs = 500;
+  const maxBytes = 2 * 1024 * 1024;
+  const maxAgeNs = 24 * 60 * 60 * 1_000_000_000; // 24 hours in ns
   const cfg = {
     name: ACTIVITY_STREAM,
     subjects: ["t3.activity.>"],
     retention: RetentionPolicy.Limits,
     storage: StorageType.File,
     num_replicas: replicas,
-    max_msgs: 50_000,
-    max_age: 7 * 24 * 60 * 60 * 1_000_000_000, // 7 days in ns
+    max_msgs: maxMsgs,
+    max_bytes: maxBytes,
+    max_age: maxAgeNs,
   };
   try {
-    await jsm.streams.info(ACTIVITY_STREAM);
+    const existing = await jsm.streams.info(ACTIVITY_STREAM);
+    if (
+      existing.config.max_msgs !== maxMsgs ||
+      existing.config.max_bytes !== maxBytes ||
+      existing.config.max_age !== maxAgeNs
+    ) {
+      await jsm.streams.update(ACTIVITY_STREAM, {
+        ...existing.config,
+        max_msgs: maxMsgs,
+        max_bytes: maxBytes,
+        max_age: maxAgeNs,
+      }).catch(() => {});
+    }
   } catch {
     try {
       await jsm.streams.add(cfg);
@@ -291,6 +329,40 @@ function startKvWatchers(nc: NatsConnection): void {
           if (nc.isClosed()) break;
           if (entry.operation === "DEL" || entry.operation === "PURGE") continue;
           try {
+            const rawKey = entry.key;
+            if (rawKey.startsWith("codex_recipient.")) {
+              const rec = JSON.parse(sc.decode(entry.value)) as {
+                readonly environmentId?: string;
+                readonly publicKey?: string;
+                readonly updatedAt?: number;
+              };
+              if (typeof rec.environmentId === "string" && typeof rec.publicKey === "string") {
+                codexRecipientsMap.set(rec.environmentId, {
+                  environmentId: rec.environmentId,
+                  publicKey: rec.publicKey,
+                  updatedAt: typeof rec.updatedAt === "number" ? rec.updatedAt : Date.now(),
+                });
+              }
+              continue;
+            }
+            if (rawKey === "codex_envelopes") {
+              const envPayload = JSON.parse(sc.decode(entry.value)) as {
+                readonly originNodeId?: string;
+                readonly rev?: number;
+                readonly envelopes?: Readonly<Record<string, string>> | null;
+              };
+              const rev = typeof envPayload.rev === "number" ? envPayload.rev : 0;
+              if (envPayload.originNodeId === selfNodeId || rev <= lastAppliedCodexEnvelopeRev) continue;
+              lastAppliedCodexEnvelopeRev = rev;
+              if (codexEnvelopeInstallHandler) {
+                if (envPayload.envelopes === null) {
+                  codexEnvelopeInstallHandler(null);
+                } else if (selfNodeId && envPayload.envelopes && typeof envPayload.envelopes[selfNodeId] === "string") {
+                  codexEnvelopeInstallHandler(envPayload.envelopes[selfNodeId]!);
+                }
+              }
+              continue;
+            }
             const payload = JSON.parse(sc.decode(entry.value)) as {
               readonly originNodeId?: string;
               readonly state?: ClusterFieldSyncState;
@@ -411,6 +483,8 @@ export function configureNatsMeshPlane(stateDir: string): void {
       const jsm = await nc.jetstreamManager();
       const js = nc.jetstream();
       activeJs = js;
+      activeJsm = jsm;
+      activeReplicas = replicas;
 
       await ensureStream(jsm, replicas);
       kvTurnBindings = await ensureKv(js, KV_TURN_BINDINGS, TURN_BINDING_TTL_MS, replicas);
@@ -418,7 +492,19 @@ export function configureNatsMeshPlane(stateDir: string): void {
       kvConfig = await ensureKv(js, KV_CONFIG, 0, replicas);
       kvDevices = await ensureKv(js, KV_DEVICES, 0, replicas);
       kvDeviceCommands = await ensureKv(js, KV_DEVICE_COMMANDS, 24 * 60 * 60 * 1000, replicas);
-      initializedBuckets = [KV_TURN_BINDINGS, KV_NODES, KV_CONFIG, KV_DEVICES, KV_DEVICE_COMMANDS];
+      kvTrust = await ensureKv(js, KV_TRUST, 0, replicas);
+      kvThreadLeases = await ensureKv(js, KV_THREAD_LEASES, 0, replicas);
+      kvScheduleLeases = await ensureKv(js, KV_SCHEDULE_LEASES, 10 * 60 * 1000, replicas);
+      initializedBuckets = [
+        KV_TURN_BINDINGS,
+        KV_NODES,
+        KV_CONFIG,
+        KV_DEVICES,
+        KV_DEVICE_COMMANDS,
+        KV_TRUST,
+        KV_THREAD_LEASES,
+        KV_SCHEDULE_LEASES,
+      ];
       for (const item of deviceReplicationSnapshot?.() ?? []) {
         const bucket = item.kind === "device" ? kvDevices : kvDeviceCommands;
         if (bucket)
@@ -459,6 +545,13 @@ export function configureNatsMeshPlane(stateDir: string): void {
       });
 
       startKvWatchers(nc);
+      if (selfNodeId) {
+        for (const listener of connectionReadyListeners) {
+          try {
+            listener({ nc, js, jsm, nodeId: selfNodeId, replicas });
+          } catch {}
+        }
+      }
       await publishHeartbeat();
       heartbeatTimer = setInterval(() => {
         void publishHeartbeat();
@@ -515,6 +608,53 @@ export function getNatsMeshStatus(): NatsMeshStatusSnapshot {
     kvBuckets: initializedBuckets,
     onlineNodes: freshNodes,
     lastError: lastErrorMessage,
+    meshRelease: MESH_RELEASE_VERSION,
+  };
+}
+
+export function getActiveNatsRuntime(): {
+  readonly nc: NatsConnection;
+  readonly js: JetStreamClient;
+  readonly jsm: JetStreamManager;
+  readonly nodeId: string;
+  readonly replicas: number;
+  readonly kvTrust: KV | null;
+  readonly kvThreadLeases: KV | null;
+  readonly kvScheduleLeases: KV | null;
+} | null {
+  if (!activeNc || activeNc.isClosed() || !activeJs || !activeJsm || !selfNodeId) {
+    return null;
+  }
+  return {
+    nc: activeNc,
+    js: activeJs,
+    jsm: activeJsm,
+    nodeId: selfNodeId,
+    replicas: activeReplicas,
+    kvTrust,
+    kvThreadLeases,
+    kvScheduleLeases,
+  };
+}
+
+export function onNatsMeshReady(
+  listener: (ctx: {
+    readonly nc: NatsConnection;
+    readonly js: JetStreamClient;
+    readonly jsm: JetStreamManager;
+    readonly nodeId: string;
+    readonly replicas: number;
+  }) => void,
+): () => void {
+  connectionReadyListeners.add(listener);
+  const current = getActiveNatsRuntime();
+  if (current) {
+    try {
+      listener(current);
+    } catch {}
+  }
+  return () => {
+    connectionReadyListeners.delete(listener);
   };
 }
 
@@ -526,15 +666,56 @@ export async function shutdownNatsMeshPlane(): Promise<void> {
   setMcpActivityRemotePublisher(null);
   setGeminiTurnBindingReplicationHooks(null);
   setClusterConfigReplicationHook(null);
+  if (kvNodes && selfNodeId && activeNc && !activeNc.isClosed()) {
+    await kvNodes.delete(sanitizeKvKey(selfNodeId)).catch(() => {});
+  }
   if (activeNc && !activeNc.isClosed()) {
     await activeNc.drain().catch(() => {});
   }
   activeNc = null;
   activeJs = null;
+  activeJsm = null;
   kvTurnBindings = null;
   kvNodes = null;
   kvConfig = null;
   kvDevices = null;
   kvDeviceCommands = null;
+  kvTrust = null;
+  kvThreadLeases = null;
+  kvScheduleLeases = null;
   onlineNodesMap.clear();
+}
+
+export function publishMeshCodexRecipient(environmentId: string, publicKey: string): void {
+  codexRecipientsMap.set(environmentId, { environmentId, publicKey, updatedAt: Date.now() });
+  if (!kvConfig) return;
+  const body = sc.encode(JSON.stringify({ environmentId, publicKey, updatedAt: Date.now() }));
+  void kvConfig.put(`codex_recipient.${sanitizeKvKey(environmentId)}`, body).catch(() => {});
+}
+
+export function listKnownMeshCodexRecipients(): ReadonlyArray<{
+  readonly environmentId: string;
+  readonly publicKey: string;
+}> {
+  return [...codexRecipientsMap.values()].map(({ environmentId, publicKey }) => ({
+    environmentId,
+    publicKey,
+  }));
+}
+
+export function publishSealedCodexEnvelopes(
+  originNodeId: string,
+  envelopes: Readonly<Record<string, string>> | null,
+): void {
+  if (!kvConfig) return;
+  const rev = Math.max(Date.now(), lastAppliedCodexEnvelopeRev + 1);
+  lastAppliedCodexEnvelopeRev = rev;
+  const body = sc.encode(JSON.stringify({ originNodeId, rev, envelopes }));
+  void kvConfig.put("codex_envelopes", body).catch(() => {});
+}
+
+export function setMeshCodexEnvelopeInstallHandler(
+  handler: ((sealed: string | null) => void) | null,
+): void {
+  codexEnvelopeInstallHandler = handler;
 }

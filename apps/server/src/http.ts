@@ -50,6 +50,7 @@ import {
   configureNatsMeshPlane,
   getNatsMeshStatus,
   setMeshDeviceReplicationHandler,
+  shutdownNatsMeshPlane,
 } from "./mesh/NatsMeshPlane.ts";
 import * as MeshDevicePlane from "./mesh/MeshDevicePlane.ts";
 import * as MeshMediaPlane from "./mesh/MeshMediaPlane.ts";
@@ -316,10 +317,12 @@ export const layerBrowserApiCors = Layer.unwrap(
     configureGeminiTurnBindingsPersistence(path.join(config.stateDir, "gemini-turn-bindings.json"));
     configureMcpActivityPersistence(path.join(config.stateDir, "mcp-activity-log.ndjson"));
     configureNatsMeshPlane(config.stateDir);
+    yield* Effect.addFinalizer(() => Effect.promise(() => shutdownNatsMeshPlane()));
     MeshDevicePlane.configureMeshDevicePlane(config.stateDir);
     MeshMediaPlane.configureMeshMediaPlane(config.stateDir);
     setMeshDeviceReplicationHandler(MeshDevicePlane.applyReplicatedMeshDevice);
     configureGeminiPiggybackPersistence(path.join(config.stateDir, "gemini-piggyback-inbox.json"));
+
     const devOrigin = config.devUrl?.origin;
     // Credentialed dev requests need explicit Vite/Electron origins; packaged desktop uses the default wildcard.
     const cors = HttpMiddleware.cors({

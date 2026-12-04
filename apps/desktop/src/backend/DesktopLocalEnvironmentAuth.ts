@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import { bootstrapRemoteBearerSession } from "@t3tools/client-runtime/authorization";
 import type { RemoteEnvironmentRequestError } from "@t3tools/client-runtime/rpc";
 import { PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts";
@@ -16,11 +19,14 @@ import * as Semaphore from "effect/Semaphore";
 import * as HttpClient from "effect/http/HttpClient";
 
 import * as DesktopBackendPool from "./DesktopBackendPool.ts";
+import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 
 // Each /oauth/token attempt may take 10 s, so a backend busy after ready needs several attempts.
 const BOOTSTRAP_TRANSIENT_RETRY_TIMEOUT = Duration.seconds(60);
 const BOOTSTRAP_TRANSIENT_RETRY_INTERVAL = Duration.millis(500);
 const TRANSIENT_BOOTSTRAP_STATUS_CODES = new Set([502, 503, 504]);
+const LOCAL_ATTACH_SECRET_FILE = "local-attach-secret";
+const LOCAL_ATTACH_SECRET_PATTERN = /^[0-9a-f]{64}$/i;
 
 const isTransientBearerBootstrapError = (error: RemoteEnvironmentRequestError): boolean => {
   switch (error._tag) {
@@ -68,10 +74,30 @@ export class DesktopLocalEnvironmentAuth extends Context.Service<
 /** @public */
 export const make = Effect.gen(function* () {
   const pool = yield* DesktopBackendPool.DesktopBackendPool;
+  const environmentOption = yield* Effect.serviceOption(DesktopEnvironment.DesktopEnvironment);
   const httpClient = yield* HttpClient.HttpClient;
   const mac = yield* Mac.Mac;
   const tokenRef = yield* Ref.make(Option.none<string>());
   const mutex = yield* Semaphore.make(1);
+
+  const readPersistedLocalAttachSecret = Effect.gen(function* () {
+    if (Option.isNone(environmentOption)) return undefined;
+    const secretPath = NodePath.join(environmentOption.value.stateDir, LOCAL_ATTACH_SECRET_FILE);
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const raw = yield* Effect.sync(() => {
+        try {
+          return NodeFS.existsSync(secretPath) ? NodeFS.readFileSync(secretPath, "utf8").trim() : "";
+        } catch {
+          return "";
+        }
+      });
+      if (LOCAL_ATTACH_SECRET_PATTERN.test(raw)) {
+        return raw.toLowerCase();
+      }
+      yield* Effect.sleep(Duration.millis(150));
+    }
+    return undefined;
+  });
 
   const getBearerToken = mutex
     .withPermits(1)(
@@ -91,8 +117,12 @@ export const make = Effect.gen(function* () {
           return yield* new DesktopLocalEnvironmentAuthBackendNotConfiguredError();
         }
         const config = configOption.value;
-        // Secret-authenticated backends accept the current window token; the launch token may be stale.
-        const secret = config.bootstrap.desktopBootstrapSecret;
+        const usesExternalOrDetachedDaemon =
+          config.attachTarget !== undefined || config.detachedDaemon !== undefined;
+        // External (`bootService`) and detached daemons authenticate same-user Desktop shells via `stateDir/local-attach-secret`.
+        const secret = usesExternalOrDetachedDaemon
+          ? yield* readPersistedLocalAttachSecret
+          : config.bootstrap.desktopBootstrapSecret;
         const credential =
           secret === undefined
             ? config.bootstrap.desktopBootstrapToken

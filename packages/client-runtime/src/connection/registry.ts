@@ -638,8 +638,21 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           let applied = true;
           const previous = (yield* SubscriptionRef.get(entries)).get(target.environmentId);
+          const gatewayProfile =
+            registration._tag === "BearerConnectionRegistration" &&
+            registration.profile.authorization === "mesh-gateway";
           const entry: ConnectionCatalogEntry =
-            previous?.unsupportedReason !== undefined &&
+            gatewayProfile && previous !== undefined
+              ? entryWithRoutes(
+                  registered,
+                  [
+                    { target: registered.target, profile: registered.profile },
+                    ...connectionRoutes(previous).filter(
+                      (route) => connectionRouteId(route.target) !== connectionRouteId(registered.target),
+                    ),
+                  ],
+                )
+              : previous?.unsupportedReason !== undefined &&
             pullRequestRoutingConnectionKey(previous) ===
               pullRequestRoutingConnectionKey(registered)
               ? { ...registered, ...unsupportedState(previous) }

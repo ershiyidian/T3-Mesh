@@ -163,3 +163,6 @@ vp run eas:android:dev
 vp run eas:android:preview:dev
 vp run eas:android:preview
 ```
+# Mobile architecture status
+
+`apps/mobile` is the archived Expo/React Native interface and is frozen for new product features. The mobile experience is converging on the responsive, installable `apps/web` interface, with `apps/android-shell` providing Android's native background edge service. Keep this project as a historical component reference and direct new mobile UI work to the shared web client.

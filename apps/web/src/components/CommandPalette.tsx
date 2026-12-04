@@ -205,6 +205,7 @@ import {
 } from "../wslPaths";
 import {
   resolveCommandPaletteProject,
+  shouldUseNativeFolderPicker,
   ADDON_ICON_CLASS,
   browseInputEndPaddingClass,
   buildBrowseGroups,
@@ -2993,11 +2994,13 @@ function OpenCommandPaletteDialog(props: {
   const fileManagerName = getLocalFileManagerName(navigator.platform, messages);
   const canOpenProjectFromFileManager =
     isBrowsing &&
-    browseEnvironmentId !== null &&
-    (browseEnvironmentId === primaryEnvironmentId ||
-      (browseEnvironmentIsDesktopLocal && browseDesktopInstanceId !== null)) &&
-    typeof window !== "undefined" &&
-    window.desktopBridge !== undefined;
+    browseEnvironmentId !== null;
+  const canUseNativeFolderPicker = shouldUseNativeFolderPicker({
+    hasNativePicker:
+      typeof window !== "undefined" && typeof window.desktopBridge?.pickFolder === "function",
+    isSelectedEnvironment: browseEnvironmentId === primaryEnvironmentId,
+    isDesktopLocalEnvironment: browseEnvironmentIsDesktopLocal,
+  });
   const fileManagerInitialPath = (() => {
     if (!canOpenProjectFromFileManager) {
       return undefined;
@@ -3266,9 +3269,11 @@ function OpenCommandPaletteDialog(props: {
         ...(fileManagerInitialPath ? { initialPath: fileManagerInitialPath } : {}),
         ...(pickerTargetEnvironmentId ? { targetEnvironmentId: pickerTargetEnvironmentId } : {}),
       };
-      pickedPath = await api.dialogs.pickFolder(
-        Object.keys(pickerOptions).length > 0 ? pickerOptions : undefined,
-      );
+      pickedPath = canUseNativeFolderPicker
+        ? await api.dialogs.pickFolder(
+            Object.keys(pickerOptions).length > 0 ? pickerOptions : undefined,
+          )
+        : browseDirectoryPath;
     } catch {
       setIsPickingProjectFolder(false);
       return;
@@ -3444,7 +3449,9 @@ function OpenCommandPaletteDialog(props: {
         void handleOpenProjectFromFileManager();
       }}
     >
-      {gt("Open in {app}", { app: fileManagerName })}
+      {canUseNativeFolderPicker
+        ? gt("Open in {app}", { app: fileManagerName })
+        : gt("Use this folder")}
     </CommandFooterAction>
   ) : isThreadSearchPending && !isLinkedThreadSearch && !isBrowsing ? (
     // In the footer, so the list keeps its height while message results may

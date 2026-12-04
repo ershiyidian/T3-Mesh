@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import {
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
@@ -18,6 +21,7 @@ import {
   isValidDesktopBootstrapToken,
 } from "@t3tools/shared/desktopBootstrapToken";
 import * as Context from "effect/Context";
+import * as Hex from "effect/encoding/Hex";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -33,6 +37,31 @@ import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import * as AuthConnectDevices from "../persistence/AuthConnectDevices.ts";
 import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
+
+export const LOCAL_ATTACH_SECRET_FILE = "local-attach-secret";
+const LOCAL_ATTACH_SECRET_PATTERN = /^[0-9a-f]{64}$/i;
+
+function ensurePersistedLocalAttachSecret(
+  stateDir: string,
+  generatedHex: string,
+): string | undefined {
+  try {
+    const filePath = NodePath.join(stateDir, LOCAL_ATTACH_SECRET_FILE);
+    if (NodeFS.existsSync(filePath)) {
+      const existing = NodeFS.readFileSync(filePath, "utf8").trim();
+      if (LOCAL_ATTACH_SECRET_PATTERN.test(existing)) {
+        return existing.toLowerCase();
+      }
+    }
+    NodeFS.mkdirSync(stateDir, { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.tmp`;
+    NodeFS.writeFileSync(tmpPath, `${generatedHex}\n`, { mode: 0o600 });
+    NodeFS.renameSync(tmpPath, filePath);
+    return generatedHex.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
 
 export interface BootstrapGrant {
   readonly method: ServerAuthBootstrapMethod;
@@ -404,13 +433,28 @@ const make = Effect.gen(function* () {
 
   // Accept tokens derived from the rotating desktop secret; older desktops send only a token.
   const desktopBootstrapSecret = config.desktopBootstrapSecret;
+  const generatedAttachSecretHex = Hex.encode(yield* random.randomBytes(32).pipe(Effect.orDie));
+  const localAttachSecret = yield* Effect.sync(() =>
+    ensurePersistedLocalAttachSecret(config.stateDir, generatedAttachSecretHex),
+  );
   const mac = yield* Mac.Mac;
-  const consumeRotatingDesktopToken = (credential: string, nowMs: number) =>
-    desktopBootstrapSecret === undefined
-      ? Effect.succeed(false)
-      : isValidDesktopBootstrapToken(desktopBootstrapSecret, credential, nowMs).pipe(
-          Effect.provideService(Mac.Mac, mac),
-        );
+  const consumeRotatingDesktopToken = (credential: string, nowMs: number) => {
+    const checkPrimary =
+      desktopBootstrapSecret === undefined
+        ? Effect.succeed(false)
+        : isValidDesktopBootstrapToken(desktopBootstrapSecret, credential, nowMs).pipe(
+            Effect.provideService(Mac.Mac, mac),
+          );
+    const checkAttach =
+      localAttachSecret === undefined
+        ? Effect.succeed(false)
+        : isValidDesktopBootstrapToken(localAttachSecret, credential, nowMs).pipe(
+            Effect.provideService(Mac.Mac, mac),
+          );
+    return checkPrimary.pipe(
+      Effect.flatMap((matched) => (matched ? Effect.succeed(true) : checkAttach)),
+    );
+  };
 
   if (config.desktopBootstrapToken && desktopBootstrapSecret === undefined) {
     const now = yield* DateTime.now;

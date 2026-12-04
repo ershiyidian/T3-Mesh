@@ -56,6 +56,15 @@ const LAN = direct("lan", "http://192.168.1.10:3773/");
 const TAILNET = direct("tailnet", "https://desk.tail1234.ts.net/");
 const PUBLIC = direct("public", "https://desk.example.com/");
 
+function gateway(id: string, httpBaseUrl: string): ConnectionRoute {
+  const route = direct(id, httpBaseUrl);
+  const profile = Option.getOrThrow(route.profile) as BearerConnectionProfile;
+  return {
+    target: route.target,
+    profile: Option.some(new BearerConnectionProfile({ ...profile, authorization: "mesh-gateway" })),
+  };
+}
+
 function learned(id: string, httpBaseUrl: string): ConnectionRoute {
   const route = direct(id, httpBaseUrl);
   const profile = Option.getOrThrow(route.profile) as BearerConnectionProfile;
@@ -97,6 +106,15 @@ describe("connection routes", () => {
     expect(routeKeepsItsHost(LAN)).toBe(false);
     expect(routeKeepsItsHost(direct("http", "http://desk.example.com/"))).toBe(false);
     expect(routeKeepsItsHost(RELAY)).toBe(false);
+    expect(routeKeepsItsHost(gateway("gateway-public", "https://entry.example.com/api/mesh/proxy/id/"))).toBe(true);
+    expect(routeKeepsItsHost(gateway("gateway-http", "http://entry.example.com/api/mesh/proxy/id/"))).toBe(false);
+    expect(routeKeepsItsHost(gateway("gateway-loopback", "http://127.0.0.1:3773/api/mesh/proxy/id/"))).toBe(true);
+  });
+
+  it("labels gateway routes and never blocks them as cleartext token routes", () => {
+    const route = gateway("gateway", "http://entry.example.com/api/mesh/proxy/id/");
+    expect(connectionRouteLabel(route)).toBe("Mesh gateway");
+    expect(sendsTokenInClear([route], route)).toBe(false);
   });
 
   it("treats only loopback and LAN addresses as nearby", () => {

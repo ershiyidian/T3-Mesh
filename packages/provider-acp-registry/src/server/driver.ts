@@ -10,9 +10,6 @@ import {
   type ServerProviderModel,
   ServerProviderUsageLimits,
 } from "@t3tools/contracts";
-import * as nodeFs from "node:fs/promises";
-import * as nodeOs from "node:os";
-import * as nodePath from "node:path";
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
@@ -22,7 +19,9 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -641,6 +640,11 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const hostEnvironment = yield* HostProcess.Environment;
     const host = yield* ProviderHost.ProviderHost;
+    const fileSystemOpt = yield* Effect.serviceOption(FileSystem.FileSystem);
+    const pathOpt = yield* Effect.serviceOption(Path.Path);
+    const decodeExternalUsageLimits = Schema.decodeUnknownEffect(
+      Schema.fromJsonString(ServerProviderUsageLimits),
+    );
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -919,28 +923,40 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         const readExternalUsageLimits = (
           targetInstanceId: string,
         ): Effect.Effect<ServerProviderUsageLimits | undefined> =>
-          Effect.tryPromise(async () => {
+          Effect.gen(function* () {
+            if (Option.isNone(fileSystemOpt) || Option.isNone(pathOpt)) {
+              return undefined;
+            }
+            const configuredDir = hostEnvironment["T3_USAGE_LIMITS_DIR"]?.trim();
+            const homeDir =
+              hostEnvironment["HOME"]?.trim() || hostEnvironment["USERPROFILE"]?.trim();
             const dir =
-              process.env.T3_USAGE_LIMITS_DIR?.trim() ||
-              nodePath.join(nodeOs.homedir(), ".t3-mesh", "provider-usage");
-            const file = nodePath.join(dir, `${targetInstanceId}.json`);
-            const raw = await nodeFs.readFile(file, "utf8");
-            const parsed = JSON.parse(raw);
-            return Schema.decodeUnknownSync(ServerProviderUsageLimits)(parsed);
-          }).pipe(Effect.catch(() => Effect.succeed(undefined)));
+              configuredDir && configuredDir.length > 0
+                ? configuredDir
+                : homeDir
+                  ? pathOpt.value.join(homeDir, ".t3-mesh", "provider-usage")
+                  : undefined;
+            if (!dir) return undefined;
+            const file = pathOpt.value.join(dir, `${targetInstanceId}.json`);
+            const raw = yield* fileSystemOpt.value.readFileString(file);
+            return yield* decodeExternalUsageLimits(raw);
+          }).pipe(Effect.orElseSucceed(() => undefined));
         const publishExternalUsageLimits = Effect.gen(function* () {
-          let lastSerialized = "";
+          let lastLimits: ServerProviderUsageLimits | undefined;
           const syncOnce = Effect.gen(function* () {
             const limits = yield* readExternalUsageLimits(instanceId);
             if (!limits) return;
-            const serialized = JSON.stringify(limits);
             yield* liveSnapshotSemaphore.withPermit(
               getSnapshot.pipe(
                 Effect.flatMap((current) => {
-                  if (serialized === lastSerialized && current.usageLimits !== undefined) {
+                  if (
+                    lastLimits !== undefined &&
+                    Equal.equals(limits, lastLimits) &&
+                    current.usageLimits !== undefined
+                  ) {
                     return Effect.void;
                   }
-                  lastSerialized = serialized;
+                  lastLimits = limits;
                   return publishSnapshot({
                     ...current,
                     usageLimits: limits,

@@ -37,6 +37,7 @@ class T3AndroidBridge(private val context: Context) {
         private const val KEY_DEVICE_ID = "deviceId"
         private const val KEY_DEVICE_TOKEN = "deviceToken"
         private const val KEY_DEVICE_LABEL = "deviceLabel"
+        private const val KEY_PUSH_ENDPOINT = "pushEndpoint"
     }
 
     data class NativeDeviceCredentials(
@@ -186,30 +187,83 @@ class T3AndroidBridge(private val context: Context) {
             put("memoryTotalMb", totalMb ?: JSONObject.NULL)
             put("screenAwake", screenAwake)
             put("timestamp", System.currentTimeMillis())
+            put("termux", JSONObject(getTermuxStatusJson()))
         }.toString()
     }
 
+    fun readManagerToken(): String? = readBootstrapObject()?.optString("authToken")?.takeIf { it.isNotBlank() }
+
+    fun savePushEndpoint(endpoint: String?) {
+        credentialPrefs.edit().putString(KEY_PUSH_ENDPOINT, endpoint?.takeIf { it.isNotBlank() }).apply()
+    }
+
+    fun readPushEndpoint(): String? = credentialPrefs.getString(KEY_PUSH_ENDPOINT, null)
+
+    @JavascriptInterface
+    fun getEdgeServiceStatusJson(): String = getEdgeServiceStatusJsonInternal()
+
+    private fun getEdgeServiceStatusJsonInternal(): String {
+        val bootstrap = readBootstrapObject()
+        return JSONObject()
+            .put("enabled", context.getSharedPreferences(MeshEdgeForegroundService.PREFS, Context.MODE_PRIVATE).getBoolean(MeshEdgeForegroundService.KEY_ENABLED, true))
+            .put("running", isServiceRunning())
+            .put("gatewayUrl", readNativeDeviceCredentials()?.gatewayUrl ?: JSONObject.NULL)
+            .put("preferRemoteWebUi", bootstrap?.optBoolean("preferRemoteWebUi", false) == true)
+            .toString()
+    }
+
+    @JavascriptInterface
+    fun getPushChannelStatusJson(): String = UnifiedPushRegistrar(context).status()
+
+    @JavascriptInterface
+    fun registerUnifiedPush(): Boolean = UnifiedPushRegistrar(context).register()
+
+    @JavascriptInterface
+    fun setPreferRemoteWebUi(enabled: Boolean) {
+        val file = File(context.filesDir, "mesh-bootstrap.json")
+        runCatching {
+            val obj = if (file.exists()) JSONObject(file.readText(Charsets.UTF_8)) else JSONObject()
+            obj.put("preferRemoteWebUi", enabled)
+            file.writeText(obj.toString(2), Charsets.UTF_8)
+        }
+    }
+
+    @JavascriptInterface
+    fun setEdgeServiceEnabled(enabled: Boolean) {
+        context.getSharedPreferences(MeshEdgeForegroundService.PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(MeshEdgeForegroundService.KEY_ENABLED, enabled).apply()
+        if (enabled) MeshEdgeForegroundService.start(context)
+        else context.stopService(Intent(context, MeshEdgeForegroundService::class.java).setAction(MeshEdgeForegroundService.ACTION_STOP))
+    }
+
+    @JavascriptInterface
+    fun getGatewayPoolJson(): String = NativeGatewayFailoverPool(context, this).json()
+
+    @JavascriptInterface
+    fun requestIgnoreBatteryOptimizations(): Boolean {
+        val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        if (Build.VERSION.SDK_INT < 23 || power.isIgnoringBatteryOptimizations(context.packageName)) return true
+        return runCatching {
+            context.startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}" )).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        }.getOrDefault(false)
+    }
+
+    fun executeMeshCommand(action: String, params: JSONObject): Pair<Boolean, JSONObject> = when (action) {
+        "device.status" -> true to JSONObject().put("status", JSONObject(getDeviceStatusJson()))
+        "device.notify" -> notify(params.optString("title", "T3 Mesh"), params.optString("body"), params.optString("tag", "mesh-command")).let { it to JSONObject().put("shown", it) }
+        "device.confirm" -> false to JSONObject().put("error", "User confirmation requires an active interactive prompt")
+        "device.clipboard.read" -> readClipboard().let { (it != null) to JSONObject().put("text", it ?: JSONObject.NULL) }
+        "device.photo.capture", "device.file.pick" -> false to JSONObject().put("error", "This action requires an interactive activity")
+        else -> false to JSONObject().put("error", "Unsupported capability")
+    }
+
+    private fun isServiceRunning(): Boolean = (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager)
+        .getRunningServices(Int.MAX_VALUE).any { it.service.className == MeshEdgeForegroundService::class.java.name }
+
     @JavascriptInterface
     fun getTermuxStatusJson(): String {
-        val installed = isPackageInstalled(TERMUX_PACKAGE)
-        var reachablePort: Int? = null
-        if (installed) {
-            for (port in TERMUX_LOCAL_PORTS) {
-                if (isLocalPortOpen(port)) {
-                    reachablePort = port
-                    break
-                }
-            }
-        }
-        return JSONObject().apply {
-            put("installed", installed)
-            put("daemonReachable", reachablePort != null)
-            put(
-                "localServerUrl",
-                if (reachablePort != null) "http://127.0.0.1:$reachablePort" else JSONObject.NULL,
-            )
-            put("codexAvailable", false)
-        }.toString()
+        return TermuxComputeDetector(context).status().json()
     }
 
     @JavascriptInterface
@@ -313,11 +367,16 @@ class T3AndroidBridge(private val context: Context) {
                 put("capabilities", JSONArray().apply {
                     put("device.status")
                     put("device.notify")
+                    put("device.confirm")
                     put("device.clipboard.read")
+                    put("device.file.pick")
                 })
                 put("grantedScopes", JSONArray().apply {
                     put("device.status")
                     put("device.notify")
+                    put("device.confirm")
+                    put("device.clipboard.read")
+                    put("device.file.pick")
                 })
             }.toString()
             val conn = (URL("$gatewayUrl/api/mesh/devices/register").openConnection() as HttpURLConnection).apply {
@@ -337,6 +396,7 @@ class T3AndroidBridge(private val context: Context) {
             conn.disconnect()
             if (code !in 200..299) return null
             val json = JSONObject(responseBody)
+            NativeGatewayFailoverPool(context, this).updateFromJson(json.optJSONArray("gateways"))
             val token = json.optString("deviceToken").trim()
             val registeredId = json.optJSONObject("device")?.optString("deviceId")?.trim()
                 ?.takeIf { it.isNotEmpty() }

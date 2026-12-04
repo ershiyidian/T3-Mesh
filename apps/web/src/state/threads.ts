@@ -1,12 +1,13 @@
 import { createChildThreadApprovalsAtom } from "@t3tools/client-runtime/state/thread-requests";
 import { useAtomValue } from "@effect/atom-react";
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
-import { arrayElementsEqual } from "@t3tools/client-runtime/state/entities";
+import { arrayElementsEqual, parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   createEnvironmentThreadDetailAtoms,
   createEnvironmentThreadShellAtoms,
   createEnvironmentThreadStateAtoms,
   EMPTY_ENVIRONMENT_THREAD_STATE,
+  EMPTY_THREAD_HISTORY_META,
   type EnvironmentThreadState,
   createOlderSettledThreadAtoms,
   createThreadEnvironmentAtoms,
@@ -18,7 +19,12 @@ import { AsyncResult, Atom } from "effect/reactivity";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
-import { meshViewEnvironmentIdsAtom, meshViewSnapshotForEnvironmentAtom } from "./mesh";
+import {
+  meshEntryEnvironmentIdAtom,
+  meshViewEnvironmentIdsAtom,
+  meshViewSnapshotForEnvironmentAtom,
+} from "./mesh";
+import { meshCheckpointEnvironment } from "./meshCheckpoints";
 import { serverEnvironment } from "./server";
 import { environmentShell } from "./shell";
 
@@ -35,8 +41,44 @@ export const threadEnvironment = createThreadEnvironmentAtoms(
   threadFamilies.snapshotAtom,
 );
 const environmentThreads = createEnvironmentThreadStateAtoms(connectionAtomRuntime);
+
+const unifiedEnvironmentThreadStateFamily = Atom.family((key: string) => {
+  const { environmentId, threadId } = parseThreadKey(key);
+  return Atom.make((get) => {
+    const liveResult = get(environmentThreads.stateAtom(environmentId, threadId));
+    const liveState = AsyncResult.getOrElse(liveResult, () => EMPTY_ENVIRONMENT_THREAD_STATE);
+    if (Option.isSome(liveState.data) || liveState.status === "deleted") {
+      return liveResult;
+    }
+    const entryId = get(meshEntryEnvironmentIdAtom);
+    if (entryId === null || entryId === environmentId) {
+      return liveResult;
+    }
+    const replicatedResult = get(
+      meshCheckpointEnvironment.replicatedThread({
+        environmentId: entryId,
+        input: { originEnvironmentId: environmentId, threadId },
+      }),
+    );
+    const replicated = AsyncResult.getOrElse(replicatedResult, () => null);
+    if (replicated === null) {
+      return liveResult;
+    }
+    return AsyncResult.success({
+      data: Option.some(replicated.projection),
+      status: "cached" as const,
+      error: Option.none(),
+      history: EMPTY_THREAD_HISTORY_META,
+      sequence: replicated.snapshotSequence,
+    } satisfies EnvironmentThreadState);
+  }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`web-unified-thread-state:${key}`));
+});
+
+const unifiedEnvironmentThreadStateAtom = (environmentId: EnvironmentId, threadId: ThreadId) =>
+  unifiedEnvironmentThreadStateFamily(threadKey({ environmentId, threadId }));
+
 export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
-  environmentThreads.stateAtom,
+  unifiedEnvironmentThreadStateAtom,
 );
 const unifiedThreadSnapshotAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make(
@@ -66,7 +108,7 @@ export function useEnvironmentThread(
 ): EnvironmentThreadState {
   const result = useAtomValue(
     environmentId !== null && threadId !== null
-      ? environmentThreads.stateAtom(environmentId, threadId)
+      ? unifiedEnvironmentThreadStateAtom(environmentId, threadId)
       : EMPTY_THREAD_STATE_ATOM,
   );
   const state = AsyncResult.getOrElse(result, () => EMPTY_ENVIRONMENT_THREAD_STATE);

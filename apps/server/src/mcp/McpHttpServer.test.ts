@@ -1470,6 +1470,10 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
     Layer.provideMerge(
       Layer.mock(ServerEnvironment.ServerEnvironment)({
         getEnvironmentId: Effect.succeed(environmentId),
+        getDescriptor: Effect.succeed({
+          environmentId,
+          label: "MCP header test",
+        } as never),
       }),
     ),
     Layer.provideMerge(Sqlite.layerMemory),
@@ -2397,3 +2401,99 @@ it.effect(
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
+
+it.effect("transparently rehydrates authenticated pre-restart mcp-session-id and honors DELETE termination", () => {
+  const layerAuth = Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer).pipe(
+    Layer.provideMerge(
+      Layer.mock(ServerEnvironment.ServerEnvironment)({
+        getEnvironmentId: Effect.succeed(environmentId),
+        getDescriptor: Effect.succeed({
+          environmentId,
+          label: "MCP session rehydrate test",
+        } as never),
+      }),
+    ),
+    Layer.provideMerge(Sqlite.layerMemory),
+    Layer.provide(ServerSecretStore.layer),
+    Layer.provide(ManagedPolicy.layerTest()),
+    Layer.provideMerge(ServerEnvironment.layerIdentity),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-rehydrate-test-" })),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+  return Effect.scoped(
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const oauth = yield* auth.issueMcpClientSession({
+        label: "Google",
+        access: "full-access",
+        peerLink: false,
+        client: { deviceType: "bot" },
+      });
+      // Simulate a fresh server boot (empty in-memory McpStatefulRuntime) receiving a pre-restart session ID.
+      yield* HttpRouter.serve(
+        McpHttpServer.layerMcpTransport(McpHttpServer.makeLayerToolSearch()).pipe(
+          Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+          Layer.provide(ServerSettings.layerTest()),
+        ),
+        { disableListenLog: true, disableLogger: true },
+      ).pipe(Layer.build);
+      const httpClient = yield* HttpClient.HttpClient;
+      const staleSessionId = "pre-restart-session-9c1f2e3a-7788-44aa-bbcc-ddeeff001122";
+
+      // 1. Unauthenticated request with stale session ID must still be rejected with 401.
+      const unauthRes = yield* httpClient.post("/mcp", {
+        headers: {
+          accept: "application/json, text/event-stream",
+          "mcp-session-id": staleSessionId,
+          "mcp-protocol-version": "2025-06-18",
+        },
+        body: HttpBody.text(
+          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+          "application/json",
+        ),
+      });
+      expect(unauthRes.status).toBe(401);
+
+      // 2. Authenticated POST with unknown pre-restart session ID transparently rehydrates and returns 200.
+      const postToolsList = (reqId: number) =>
+        httpClient.post("/mcp", {
+          headers: {
+            authorization: `Bearer ${oauth.token}`,
+            accept: "application/json, text/event-stream",
+            "user-agent": "Google-Gemini-MCP/1.0",
+            "mcp-session-id": staleSessionId,
+            "mcp-protocol-version": "2025-06-18",
+          },
+          body: HttpBody.text(
+            JSON.stringify({ jsonrpc: "2.0", id: reqId, method: "tools/list", params: {} }),
+            "application/json",
+          ),
+        });
+      const firstRes = yield* postToolsList(10);
+      expect(firstRes.status).toBe(200);
+      const firstText = yield* firstRes.text;
+      expect(JSON.parse(firstText.trim())).toMatchObject({
+        jsonrpc: "2.0",
+        id: 10,
+        result: { tools: expect.any(Array) },
+      });
+
+      // 3. Subsequent POST with the same stale session ID uses the mapped live session cleanly.
+      const secondRes = yield* postToolsList(11);
+      expect(secondRes.status).toBe(200);
+
+      // 4. Explicit DELETE terminates the rehydrated session, and later POSTs return 404.
+      const delRes = yield* httpClient.del("/mcp", {
+        headers: {
+          authorization: `Bearer ${oauth.token}`,
+          "mcp-session-id": staleSessionId,
+          "mcp-protocol-version": "2025-06-18",
+        },
+      });
+      expect([200, 202, 204]).toContain(delRes.status);
+
+      const afterDeleteRes = yield* postToolsList(12);
+      expect(afterDeleteRes.status).toBe(404);
+    }),
+  ).pipe(Effect.provide(layerAuth.pipe(Layer.provideMerge(NodeHttpServer.layerTest))));
+});

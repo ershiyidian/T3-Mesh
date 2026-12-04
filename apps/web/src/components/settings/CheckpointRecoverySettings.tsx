@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { T, useGT } from "gt-react";
+import { T, Var, useGT } from "gt-react";
 import { AsyncResult } from "effect/reactivity";
 import type {
   EnvironmentId,
@@ -11,7 +11,7 @@ import type {
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import { useProjects } from "../../state/entities";
+import { useProjects, useQuietThreadShell } from "../../state/entities";
 import { useEnvironments } from "../../state/environments";
 import { meshCheckpointEnvironment, useCheckpointEnvironments } from "../../state/meshCheckpoints";
 import { useEnvironmentQuery } from "../../state/query";
@@ -94,6 +94,8 @@ function CheckpointRecoveryList({
     environmentId: EnvironmentId;
     backup: MeshCheckpointBackup;
   } | null>(null);
+  const [forkOpen, setForkOpen] = useState(false);
+  const sourceShell = useQuietThreadShell(source ?? null);
   const dateFormat = new Intl.DateTimeFormat(undefined, {
     dateStyle: "medium",
     timeStyle: "short",
@@ -124,6 +126,23 @@ function CheckpointRecoveryList({
           ) : null
         }
       />
+      {source && environmentId !== null ? (
+        <SettingsRow
+          title={sourceShell?.title ?? gt("Replicated Mesh conversation")}
+          description={
+            <T>
+              Fork and continue this offline node&apos;s replicated conversation on{" "}
+              <Var>{environment?.label ?? gt("this environment")}</Var> with automatic split-brain
+              epoch fencing.
+            </T>
+          }
+          control={
+            <Button size="sm" onClick={() => setForkOpen(true)}>
+              <T>Take over session</T>
+            </Button>
+          }
+        />
+      ) : null}
       {list.error ? (
         <div className="px-4 py-3 text-sm text-destructive" role="alert">
           {list.error}
@@ -167,7 +186,122 @@ function CheckpointRecoveryList({
           onDiscarded={list.refresh}
         />
       ) : null}
+      {forkOpen && source && environmentId !== null ? (
+        <ForkOfflineThreadDialog
+          environmentId={environmentId}
+          source={source}
+          title={sourceShell?.title ?? gt("Offline conversation")}
+          onClose={() => setForkOpen(false)}
+        />
+      ) : null}
     </>
+  );
+}
+
+function ForkOfflineThreadDialog({
+  environmentId,
+  source,
+  title,
+  onClose,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly source: ScopedThreadRef;
+  readonly title: string;
+  readonly onClose: () => void;
+}) {
+  const gt = useGT();
+  const navigate = useNavigate();
+  const projects = useProjects().filter((project) => project.environmentId === environmentId);
+  const [projectId, setProjectId] = useState<ProjectId | null>(() => projects[0]?.id ?? null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const project = projects.find((item) => item.id === projectId) ?? projects[0];
+  const forkOffline = useAtomCommand(meshCheckpointEnvironment.forkOffline, {
+    reportFailure: false,
+  });
+
+  async function handleFork() {
+    if (!project || pending) return;
+    setPending(true);
+    setError(null);
+    const result = await forkOffline({
+      environmentId,
+      input: {
+        originEnvironmentId: source.environmentId,
+        sourceThreadId: source.threadId,
+        projectId: project.id,
+        fenceSourceThread: true,
+      },
+    });
+    setPending(false);
+    if (AsyncResult.isFailure(result)) {
+      const cause = squashAtomCommandFailure(result);
+      setError(cause instanceof Error ? cause.message : gt("Could not take over the offline session."));
+      return;
+    }
+    await navigate({
+      to: "/$environmentId/$threadId",
+      params: buildThreadRouteParams({ environmentId, threadId: result.value.threadId }),
+    });
+    onClose();
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => !open && !pending && onClose()}>
+      <DialogPopup>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>
+            <T>
+              Choose the project on this online environment where the replicated conversation should
+              continue.
+            </T>
+          </DialogDescription>
+        </DialogHeader>
+        <DialogPanel>
+          <div className="space-y-2">
+            <Select
+              value={project?.id ?? null}
+              onValueChange={setProjectId}
+              disabled={pending || projects.length === 0}
+            >
+              <SelectTrigger aria-label={gt("Target project")}>
+                <SelectValue>{project?.title ?? gt("Choose a project")}</SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                {projects.map((item) => (
+                  <SelectItem key={item.id} value={item.id} label={item.title}>
+                    <span className="block">{item.title}</span>
+                    <span className="block truncate text-xs text-muted-foreground">
+                      {item.workspaceRoot}
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+            {projects.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                <T>Add a project on this environment to continue.</T>
+              </p>
+            ) : null}
+            {error ? (
+              <p role="alert" className="text-sm text-destructive">
+                {error}
+              </p>
+            ) : null}
+          </div>
+        </DialogPanel>
+        <DialogFooter>
+          <DialogClose render={<Button variant="outline" disabled={pending} />}>
+            <T>Cancel</T>
+          </DialogClose>
+          <Button disabled={!project || pending} onClick={() => void handleFork()}>
+            {pending ? <Spinner aria-hidden /> : null}
+            <T>Take over session</T>
+          </Button>
+        </DialogFooter>
+      </DialogPopup>
+    </Dialog>
   );
 }
 

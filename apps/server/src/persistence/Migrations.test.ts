@@ -84,6 +84,36 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
+  it.effect("creates the mesh replication cache and lease tables on upgrade", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations();
+      const rows = yield* sql<{ readonly name: string }>`
+        SELECT name FROM sqlite_master
+        WHERE type = 'table' AND name IN (
+          'mesh_replication_state', 'mesh_remote_cursors', 'mesh_remote_events',
+          'mesh_remote_project_shells', 'mesh_remote_thread_shells',
+          'mesh_remote_thread_projections', 'mesh_thread_ownership_leases',
+          'mesh_scheduled_task_leases'
+        ) ORDER BY name
+      `;
+      assert.deepStrictEqual(
+        rows.map((row) => row.name),
+        [
+          "mesh_remote_cursors",
+          "mesh_remote_events",
+          "mesh_remote_project_shells",
+          "mesh_remote_thread_projections",
+          "mesh_remote_thread_shells",
+          "mesh_replication_state",
+          "mesh_scheduled_task_leases",
+          "mesh_thread_ownership_leases",
+        ],
+      );
+      assert.deepStrictEqual(yield* history, migrationManifest);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("drops the unused correlation index and keeps correlation values", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;

@@ -107,7 +107,8 @@ export const layerRemoteHttpClient = (
 
 const remoteApiBaseUrl = (httpBaseUrl: string): string => {
   const url = new URL(httpBaseUrl);
-  url.pathname = "/";
+  const trimmed = url.pathname.replace(/\/+$/, "");
+  url.pathname = trimmed.length > 0 ? trimmed : "/";
   url.search = "";
   url.hash = "";
   return url.toString();

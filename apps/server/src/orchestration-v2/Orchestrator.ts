@@ -217,6 +217,11 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ServerConfig from "../config.ts";
 import { promotedWorkspace } from "./AutoWorkspaceSelection.ts";
 import { isAutomaticProjectRoot } from "../project/ManagedProjectFolders.ts";
+import {
+  checkFencedOutThreadOwner,
+  getFencedOutThreadOwner,
+  isCommandAllowedWhenThreadFenced,
+} from "../mesh/MeshThreadOwnershipFence.ts";
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -2470,6 +2475,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly userStarted?: boolean;
       },
     ) {
+      if (getFencedOutThreadOwner(threadId) !== null) return;
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
       let projection = yield* readCommandProjection(threadId);
       if (
@@ -16143,6 +16149,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     if (Option.isSome(existingReceipt)) {
       return yield* replayCommandReceipt(command, existingReceipt.value);
+    }
+
+    if (!isCommandAllowedWhenThreadFenced(command.type)) {
+      const targetThreadId = commandThreadId(command);
+      const fencedOwner =
+        getFencedOutThreadOwner(targetThreadId) ??
+        (yield* Effect.promise(() => checkFencedOutThreadOwner(targetThreadId)));
+      if (fencedOwner !== null) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: `Thread ${targetThreadId} ownership moved to environment ${fencedOwner.ownerEnvironmentId} (epoch ${fencedOwner.ownerEpoch}); old owner is fenced.`,
+        });
+      }
     }
 
     // Recheck under the lock; the user may have raised modes since sender preflight.

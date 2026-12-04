@@ -74,13 +74,31 @@ function sendResponse(
   );
 }
 
+const DEFAULT_CODEX_RELAY_MAX_BODY_BYTES = 64 * 1024 * 1024;
+
+function resolveMaxRelayBodyBytes(): number {
+  const raw = process.env.T3_CODEX_RELAY_MAX_BODY_BYTES?.trim();
+  if (!raw) return DEFAULT_CODEX_RELAY_MAX_BODY_BYTES;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 1024 * 1024
+    ? parsed
+    : DEFAULT_CODEX_RELAY_MAX_BODY_BYTES;
+}
+
 async function requestBody(request: NodeHttp.IncomingMessage): Promise<RelayRequest> {
+  const maxBytes = resolveMaxRelayBodyBytes();
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of request) {
     chunks.push(chunk);
     bytes += chunk.length;
-    if (bytes > 8 * 1024 * 1024) throw new Error("The Codex tool request is too large.");
+    if (bytes > maxBytes) {
+      const limitMiB = (maxBytes / (1024 * 1024)).toFixed(1);
+      const seenMiB = (bytes / (1024 * 1024)).toFixed(2);
+      throw new Error(
+        `The Codex tool request is too large (${seenMiB} MiB exceeded ${limitMiB} MiB relay ceiling; configurable via T3_CODEX_RELAY_MAX_BODY_BYTES).`,
+      );
+    }
   }
   const value = decodeRequest(Buffer.concat(chunks).toString("utf8"));
   if (value === null || typeof value !== "object" || Array.isArray(value)) {

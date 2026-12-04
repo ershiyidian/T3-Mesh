@@ -1,6 +1,12 @@
+// @effect-diagnostics nodeBuiltinImport:off
 import { describe, expect, it, vi } from "@effect/vitest";
+import * as NodeFs from "node:fs/promises";
+import * as NodeOs from "node:os";
+import * as NodePath from "node:path";
 import {
+  CheckpointId,
   EnvironmentId,
+  MessageId,
   NodeId,
   ProjectId,
   ProviderDriverKind,
@@ -9,6 +15,8 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
+  RunId,
+  RuntimeRequestId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "@t3tools/contracts";
@@ -135,6 +143,10 @@ const fakeServices = (input: { readonly workspaceExists?: boolean } = {}) =>
     let startTurnNativeThreadId: string | null = null;
     let interruptTurnNativeThreadId: string | null = null;
     let openedSession: Parameters<ProviderSessionManager.ProviderSessionManagerV2["Service"]["open"]>[0] | undefined;
+    const steeredMessages: string[] = [];
+    const runtimeRequestResponses: Array<ProviderAdapter.ProviderAdapterV2RuntimeRequestResponseInput> = [];
+    let rollbackCount = 0;
+    let forkCount = 0;
 
     const workerThread = {
       id: workerProviderThreadId,
@@ -199,6 +211,47 @@ const fakeServices = (input: { readonly workspaceExists?: boolean } = {}) =>
         yield* Queue.offer(executionQueue, interruptedTurnEvent);
         yield* Queue.end(executionQueue);
       }),
+      steerTurn: Effect.fn("remoteRoutingTest.steerTurn")(function* (
+        steerInput: ProviderAdapter.ProviderAdapterV2SteerInput,
+      ) {
+        steeredMessages.push(steerInput.message.text);
+      }),
+      respondToRuntimeRequest: Effect.fn("remoteRoutingTest.respondToRuntimeRequest")(function* (
+        responseInput: ProviderAdapter.ProviderAdapterV2RuntimeRequestResponseInput,
+      ) {
+        runtimeRequestResponses.push(responseInput);
+      }),
+      readThreadSnapshot: Effect.fn("remoteRoutingTest.readThreadSnapshot")(function* (
+        snapshotInput: ProviderAdapter.ProviderAdapterV2ReadThreadSnapshotInput,
+      ) {
+        return {
+          providerThread: snapshotInput.providerThread,
+          providerTurns: [],
+          messages: [],
+          runtimeRequests: [],
+        };
+      }),
+      rollbackThread: Effect.fn("remoteRoutingTest.rollbackThread")(function* (
+        rollbackInput: ProviderAdapter.ProviderAdapterV2RollbackThreadInput,
+      ) {
+        rollbackCount += 1;
+        return {
+          providerThread: rollbackInput.providerThread,
+          providerTurns: [],
+          messages: [],
+          runtimeRequests: [],
+        };
+      }),
+      forkThread: Effect.fn("remoteRoutingTest.forkThread")(function* (
+        forkInput: ProviderAdapter.ProviderAdapterV2ForkThreadInput,
+      ) {
+        forkCount += 1;
+        return {
+          ...workerThread,
+          id: ProviderThreadId.make(`forked-${forkCount}`),
+          appThreadId: forkInput.targetThreadId,
+        };
+      }),
     } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
 
     let activeWorkerSessionId: ProviderSessionId = providerSessionId;
@@ -244,6 +297,18 @@ const fakeServices = (input: { readonly workspaceExists?: boolean } = {}) =>
       get openedSession() {
         return openedSession;
       },
+      get steeredMessages() {
+        return steeredMessages;
+      },
+      get runtimeRequestResponses() {
+        return runtimeRequestResponses;
+      },
+      get rollbackCount() {
+        return rollbackCount;
+      },
+      get forkCount() {
+        return forkCount;
+      },
       emitWorkerSessionAndThreadUpdates: () =>
         Effect.gen(function* () {
           yield* Queue.offer(executionQueue, {
@@ -275,7 +340,15 @@ const fakeServices = (input: { readonly workspaceExists?: boolean } = {}) =>
     };
   });
 
-async function makeHarness(options: { workspaceExists?: boolean } = {}) {
+async function makeHarness(
+  options: {
+    workspaceExists?: boolean;
+    detachedLeaseGraceMs?: number;
+    completedLeaseRetentionMs?: number;
+    leaseStoreDir?: string;
+    reattachBaseDelayMs?: number;
+  } = {},
+) {
   const fake = await Effect.runPromise(fakeServices(options));
   const environmentIdentity = ServerEnvironment.ServerEnvironmentIdentity.of({
     getEnvironmentId: Effect.succeed(workerEnvironmentId),
@@ -296,7 +369,15 @@ async function makeHarness(options: { workspaceExists?: boolean } = {}) {
     Layer.succeed(ProviderSessionManager.ProviderSessionManagerV2, fake.sessionManager),
     Layer.succeed(EnvironmentAuth.EnvironmentAuth, auth),
   );
-  const app = MeshProviderRemoteHost.layer.pipe(Layer.provide(deps));
+  const app = MeshProviderRemoteHost.makeLayer({
+    ...(options.detachedLeaseGraceMs === undefined
+      ? {}
+      : { detachedLeaseGraceMs: options.detachedLeaseGraceMs }),
+    ...(options.completedLeaseRetentionMs === undefined
+      ? {}
+      : { completedLeaseRetentionMs: options.completedLeaseRetentionMs }),
+    ...(options.leaseStoreDir === undefined ? {} : { leaseStoreDir: options.leaseStoreDir }),
+  }).pipe(Layer.provide(deps));
   const { handler, dispose } = HttpRouter.toWebHandler(app, { disableLogger: true });
   const fetchPeer = vi.fn((request: string | URL | Request, init?: RequestInit) =>
     handler(request instanceof Request ? request : new Request(request, init)),
@@ -312,13 +393,16 @@ async function makeHarness(options: { workspaceExists?: boolean } = {}) {
   } as unknown as PeerLinks.PeerLinks["Service"]);
   const services = await Effect.runPromise(
     Layer.build(
-      MeshProviderRemoteClient.layer.pipe(
+      MeshProviderRemoteClient.makeLayer({
+        reattachBaseDelayMs: options.reattachBaseDelayMs ?? 15,
+      }).pipe(
         Layer.provide(Layer.succeed(PeerLinks.PeerLinks, links)),
       ),
     ).pipe(Effect.scoped),
   );
   return {
     client: Context.get(services, MeshProviderRemoteClient.MeshProviderRemoteClient),
+    handler,
     dispose: async () => {
       vi.unstubAllGlobals();
       await dispose();
@@ -426,7 +510,7 @@ describe("MeshProviderRemoteRouting", () => {
 
   it.live("releases the worker session when the owner disconnects mid-stream", () =>
     Effect.gen(function* () {
-      const harness = yield* Effect.promise(() => makeHarness());
+      const harness = yield* Effect.promise(() => makeHarness({ detachedLeaseGraceMs: 40 }));
       const lease = yield* Queue.unbounded<{ leaseId: string }>();
       const event = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
       const streamFiber = yield* Stream.runForEach(
@@ -436,6 +520,181 @@ describe("MeshProviderRemoteRouting", () => {
       yield* Queue.take(lease);
       expect(yield* Queue.take(event)).toEqual(expectedOwnerRunningTurnEvent);
       yield* Fiber.interrupt(streamFiber);
+      yield* Deferred.await(harness.fake.releaseSignal);
+      yield* Effect.promise(() => harness.dispose());
+    }),
+  );
+
+  it.live("keeps worker execution alive across transient SSE drops and replays missed events via reattach", () =>
+    Effect.gen(function* () {
+      const tempDir = yield* Effect.promise(() =>
+        NodeFs.mkdtemp(NodePath.join(NodeOs.tmpdir(), "t3-mesh-remote-leases-")),
+      );
+      const harness = yield* Effect.promise(() =>
+        makeHarness({ leaseStoreDir: tempDir, reattachBaseDelayMs: 10 }),
+      );
+      let executeCut = false;
+      harness.fetchPeer.mockImplementation(async (request: string | URL | Request, init?: RequestInit) => {
+        const req = request instanceof Request ? request : new Request(request, init);
+        const response = await harness.handler(req);
+        if (req.url.endsWith("/api/mesh/provider/execute") && !executeCut && response.body !== null) {
+          executeCut = true;
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let seenProviderFrame = false;
+          const truncated = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              const next = await reader.read();
+              if (next.done) {
+                controller.close();
+                return;
+              }
+              controller.enqueue(next.value);
+              const text = decoder.decode(next.value, { stream: true });
+              if (text.includes("event: provider")) {
+                seenProviderFrame = true;
+              }
+              if (seenProviderFrame) {
+                await reader.cancel().catch(() => undefined);
+                controller.close();
+              }
+            },
+          });
+          return new Response(truncated, {
+            status: response.status,
+            headers: response.headers,
+          });
+        }
+        return response;
+      });
+
+      const leases = yield* Queue.unbounded<{ leaseId: string }>();
+      const received = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const streamFiber = yield* Stream.runForEach(
+        harness.client.execute(executeInput((lease) => Queue.offerUnsafe(leases, lease))),
+        (event) => Queue.offer(received, event),
+      ).pipe(Effect.forkChild);
+
+      const lease = yield* Queue.take(leases);
+      expect(yield* Queue.take(received)).toEqual(expectedOwnerRunningTurnEvent);
+      // Emit updates while the execute SSE stream was dropped and client is reattaching!
+      yield* harness.fake.emitWorkerSessionAndThreadUpdates();
+      yield* Deferred.succeed(harness.fake.terminalGate, undefined);
+
+      const e1 = yield* Queue.take(received);
+      const e2 = yield* Queue.take(received);
+      const e3 = yield* Queue.take(received);
+      expect([e1.type, e2.type, e3.type]).toEqual([
+        "provider_session.updated",
+        "provider_thread.updated",
+        "turn.terminal",
+      ]);
+      yield* Fiber.join(streamFiber);
+      expect(harness.fake.interruptCount).toBe(0);
+      expect(
+        harness.fetchPeer.mock.calls.some(([req]) =>
+          (req instanceof Request ? req.url : String(req)).endsWith("/api/mesh/provider/reattach"),
+        ),
+      ).toBe(true);
+      expect(lease.leaseId.length).toBeGreaterThan(0);
+      yield* Deferred.await(harness.fake.releaseSignal);
+      yield* Effect.promise(() => harness.dispose());
+      yield* Effect.promise(() => NodeFs.rm(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+    }),
+  );
+
+  it.live("forwards steerTurn, respondToRuntimeRequest, rollbackThread, forkThread, and readThreadSnapshot to worker", () =>
+    Effect.gen(function* () {
+      const harness = yield* Effect.promise(() => makeHarness());
+      const received = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const remoteRuntime = yield* createRemoteSessionRuntime({
+            ownerEnvironmentId,
+            workerEnvironmentId,
+            route: route(),
+            projectId,
+            openInput: {
+              threadId,
+              providerSessionId,
+              modelSelection,
+              runtimePolicy: { runtimeMode: "auto", interactionMode: "default", cwd: "/owner" },
+            },
+            remoteClient: harness.client,
+          });
+          const providerThread = yield* remoteRuntime.ensureThread({
+            threadId,
+            modelSelection,
+            runtimePolicy: { runtimeMode: "auto", interactionMode: "default", cwd: "/owner" },
+          } as unknown as ProviderAdapter.ProviderAdapterV2EnsureThreadInput);
+          expect(providerThread.nativeThreadRef?.strength).toBe("strong");
+
+          const pump = yield* Stream.runForEach(remoteRuntime.events, (event) =>
+            Queue.offer(received, event),
+          ).pipe(Effect.forkChild);
+
+          yield* remoteRuntime.startTurn({
+            threadId,
+            runId: RunId.make("run-1"),
+            runOrdinal: 1,
+            attemptId: RunAttemptId.make("owner-attempt"),
+            rootNodeId: NodeId.make("owner-root-node"),
+            providerThread,
+          } as unknown as ProviderAdapter.ProviderAdapterV2TurnInput);
+          expect((yield* Queue.take(received)).type).toBe("provider_turn.updated");
+
+          yield* remoteRuntime.steerTurn({
+            threadId,
+            runId: RunId.make("run-1"),
+            providerThread,
+            providerTurnId,
+            message: {
+              messageId: MessageId.make("steer-msg-1"),
+              text: "Focus on edge cases",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          });
+          expect(harness.fake.steeredMessages).toEqual(["Focus on edge cases"]);
+
+          yield* remoteRuntime.respondToRuntimeRequest({
+            requestId: RuntimeRequestId.make("req-approval-1"),
+            decision: "accept",
+          });
+          expect(harness.fake.runtimeRequestResponses).toEqual([
+            { requestId: RuntimeRequestId.make("req-approval-1"), decision: "accept" },
+          ]);
+
+          yield* Deferred.succeed(harness.fake.terminalGate, undefined);
+          expect((yield* Queue.take(received)).type).toBe("turn.terminal");
+
+          const snapshot = yield* remoteRuntime.readThreadSnapshot({ providerThread });
+          expect(snapshot.providerThread.id).toBe(providerThread.id);
+
+          const rolledBack = yield* remoteRuntime.rollbackThread({
+            providerThread,
+            target: {
+              type: "thread_start",
+              checkpointId: CheckpointId.make("ckpt-1"),
+              appRunOrdinal: 0,
+            },
+            providerThreadTurns: [],
+          });
+          expect(rolledBack.providerThread.id).toBe(providerThread.id);
+          expect(harness.fake.rollbackCount).toBe(1);
+
+          const forked = yield* remoteRuntime.forkThread({
+            sourceProviderThread: providerThread,
+            targetThreadId: ThreadId.make("forked-owner-thread"),
+          });
+          expect(forked.appThreadId).toBe("forked-owner-thread");
+          expect(forked.providerSessionId).toBe(providerSessionId);
+          expect(harness.fake.forkCount).toBe(1);
+
+          yield* Fiber.interrupt(pump);
+        }),
+      );
       yield* Deferred.await(harness.fake.releaseSignal);
       yield* Effect.promise(() => harness.dispose());
     }),

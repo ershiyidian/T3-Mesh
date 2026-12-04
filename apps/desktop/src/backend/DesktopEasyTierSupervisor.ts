@@ -1,11 +1,12 @@
+// @effect-diagnostics nodeBuiltinImport:off tryCatchInEffectGen:off globalDateInEffect:off
 import * as ChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
-import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -182,13 +183,9 @@ function runEasyTierCli(
  * to keep configured TCP/UDP connectors alive and recover zombie tunnels after
  * sleep/wake or campus NAT drops without requiring UAC or manual PowerShell commands.
  */
-export const listen: Effect.Effect<
-  void,
-  never,
-  ElectronPowerMonitor.ElectronPowerMonitor | HostProcess.HomeDirectory | Scope.Scope
-> = Effect.gen(function* () {
+export const listen = Effect.gen(function* () {
   const homeDir = yield* HostProcess.HomeDirectory;
-  const powerMonitor = yield* ElectronPowerMonitor.ElectronPowerMonitor;
+  const powerMonitor = yield* Effect.serviceOption(ElectronPowerMonitor.ElectronPowerMonitor);
 
   const easyTierDir = NodePath.join(homeDir, ".t3-mesh", "easytier");
   const cliName = process.platform === "win32" ? "easytier-cli.exe" : "easytier-cli";
@@ -322,6 +319,8 @@ export const listen: Effect.Effect<
       ),
     );
   };
-  yield* powerMonitor.onSimpleEvent("resume", triggerPowerResume);
-  yield* powerMonitor.onSimpleEvent("unlock-screen", triggerPowerResume);
+  if (Option.isSome(powerMonitor)) {
+    yield* powerMonitor.value.onSimpleEvent("resume", triggerPowerResume);
+    yield* powerMonitor.value.onSimpleEvent("unlock-screen", triggerPowerResume);
+  }
 });

@@ -103,6 +103,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.peerLinksList]: AuthAccessReadScope,
   [WS_METHODS.meshNodesList]: AuthOrchestrationReadScope,
   [WS_METHODS.meshViewSnapshot]: AuthOrchestrationReadScope,
+  [WS_METHODS.subscribeMeshView]: AuthOrchestrationReadScope,
   [WS_METHODS.meshProviderCatalogList]: AuthOrchestrationReadScope,
   [WS_METHODS.peerProjectsBrowse]: AuthFilesystemReadScope,
   [WS_METHODS.peerProjectsRead]: AuthOrchestrationReadScope,

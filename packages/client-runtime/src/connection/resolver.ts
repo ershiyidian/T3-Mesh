@@ -122,6 +122,8 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
 const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")(function* () {
   const credentials = yield* ConnectionCredentialStore.ConnectionCredentialStore;
   const remote = yield* RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization;
+  const primaryAuth = yield* ClientCapabilities.PrimaryEnvironmentAuth;
+  const presentation = yield* ClientCapabilities.ClientPresentation;
 
   return Effect.fn("clientRuntime.connection.broker.bearer")(function* (
     entry: ConnectionCatalogEntry & { readonly target: BearerConnectionTarget },
@@ -150,6 +152,39 @@ const makeBearerBroker = Effect.fn("clientRuntime.connection.broker.makeBearer")
       const authorized = yield* remote.authorizeDpop({
         expectedEnvironmentId: target.environmentId,
         directEndpoint: { httpBaseUrl: profile.httpBaseUrl, wsBaseUrl: profile.wsBaseUrl },
+      });
+      return { ...authorized, target } satisfies PreparedConnection;
+    }
+    if (profile.authorization === "mesh-gateway") {
+      const primaryToken = yield* primaryAuth.bearerToken;
+      const stored = Option.getOrUndefined(
+        yield* credentials.get(credentialConnectionId(target.connectionId)),
+      );
+      const bearerToken = Option.isSome(primaryToken)
+        ? primaryToken.value
+        : stored !== undefined &&
+            isBearerCredential(stored) &&
+            stored.token.trim().length > 0
+          ? stored.token
+          : undefined;
+      if (bearerToken === undefined) {
+        const url = new URL(profile.wsBaseUrl);
+        appendClientConnectionParams(url, presentation.metadata, "direct");
+        return {
+          environmentId: target.environmentId,
+          label: target.label,
+          httpBaseUrl: profile.httpBaseUrl,
+          socketUrl: url.toString(),
+          httpAuthorization: null,
+          target,
+        } satisfies PreparedConnection;
+      }
+      const authorized = yield* remote.authorizeBearer({
+        expectedEnvironmentId: target.environmentId,
+        httpBaseUrl: profile.httpBaseUrl,
+        wsBaseUrl: profile.wsBaseUrl,
+        bearerToken,
+        connectionMethod: "direct",
       });
       return { ...authorized, target } satisfies PreparedConnection;
     }

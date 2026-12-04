@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import * as Brand from "effect/Brand";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
@@ -33,6 +37,16 @@ import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopTelemetryPublisher from "../telemetry/DesktopTelemetryPublisher.ts";
 import * as DesktopBrowserHost from "../preview/DesktopBrowserHost.ts";
 import * as DesktopWslEnvironment from "../wsl/DesktopWslEnvironment.ts";
+
+const isProcessAlive = (pid: number): boolean => {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "EPERM";
+  }
+};
 
 const INITIAL_RESTART_DELAY = Duration.millis(500);
 const MAX_RESTART_DELAY = Duration.seconds(10);
@@ -84,6 +98,16 @@ export interface DesktopBackendStartConfig extends BackendProcessContext {
   readonly preflightFailure: Option.Option<PreflightFailure>;
   readonly runningDistro?: string;
   readonly wslRuntimeId?: string;
+  /** Attach to an already-running local daemon (`bootService` or prior detached daemon) without owning/killing its PID. */
+  readonly attachTarget?: {
+    readonly pid: number;
+    readonly httpBaseUrl: URL;
+  };
+  /** Spawn the local server detached (`unref`) so closing Electron UI windows never terminates the daemon, PTYs, or Provider runs. */
+  readonly detachedDaemon?: {
+    readonly logPath: string;
+    readonly detachedArgs: ReadonlyArray<string>;
+  };
 }
 
 export interface PreflightFailure {
@@ -429,9 +453,163 @@ const decodeDesktopTelemetryControlLine = Schema.decodeUnknownEffect(
   Schema.fromJsonString(DesktopTelemetryControlMessage),
 );
 
+const ATTACHED_HEALTH_POLL_INTERVAL = Duration.seconds(2);
+
+const monitorExternalDaemonProcess = Effect.fn("monitorExternalDaemonProcess")(function* (options: {
+  readonly context: BackendProcessContext;
+  readonly pid: number;
+  readonly readinessTimeout?: Duration.Duration;
+  readonly onStarted?: (pid: number) => Effect.Effect<void>;
+  readonly onReady?: (pid: number) => Effect.Effect<void>;
+  readonly onReadinessFailure?: (error: BackendReadinessTimeoutError) => Effect.Effect<void>;
+  readonly onExitObserved?: () => Effect.Effect<void>;
+}): Effect.fn.Return<BackendProcessExit, BackendProcessError, HttpClient.HttpClient | Scope.Scope> {
+  const detachRequested = yield* Deferred.make<void>();
+  yield* Effect.addFinalizer(() =>
+    Deferred.succeed(detachRequested, undefined).pipe(Effect.asVoid),
+  );
+  yield* options.onStarted?.(options.pid) ?? Effect.void;
+
+  const probeReadiness = () =>
+    waitForHttpReady({
+      ...options.context,
+      timeout: options.readinessTimeout ?? DEFAULT_BACKEND_READINESS_TIMEOUT,
+    }).pipe(
+      Effect.flatMap(() => options.onReady?.(options.pid) ?? Effect.void),
+      Effect.as(true),
+      Effect.catchTags({
+        BackendReadinessTimeoutError: (error) =>
+          (options.onReadinessFailure?.(error) ?? Effect.void).pipe(Effect.as(false)),
+      }),
+    );
+
+  yield* probeReadiness().pipe(
+    Effect.repeat({ while: (ready) => !ready && isProcessAlive(options.pid) }),
+    Effect.forkScoped,
+  );
+
+  const detached = yield* Effect.raceFirst(
+    Deferred.await(detachRequested).pipe(Effect.as(true)),
+    Effect.gen(function* () {
+      while (isProcessAlive(options.pid)) {
+        yield* Effect.sleep(ATTACHED_HEALTH_POLL_INTERVAL);
+      }
+      return false;
+    }),
+  );
+  if (detached) {
+    return {
+      code: Option.none(),
+      reason: `detached-from-daemon(pid=${options.pid})`,
+    } satisfies BackendProcessExit;
+  }
+
+  yield* options.onExitObserved?.() ?? Effect.void;
+  return {
+    code: Option.none(),
+    reason: `external-daemon-exited(pid=${options.pid})`,
+  } satisfies BackendProcessExit;
+});
+
+const runDetachedDaemonProcess = Effect.fn("runDetachedDaemonProcess")(function* (
+  options: RunBackendProcessOptions & {
+    readonly detachedDaemon: NonNullable<DesktopBackendStartConfig["detachedDaemon"]>;
+  },
+): Effect.fn.Return<BackendProcessExit, BackendProcessError, HttpClient.HttpClient | Scope.Scope> {
+  const spawnedPid = yield* Effect.try({
+    try: () => {
+      NodeFS.mkdirSync(NodePath.dirname(options.detachedDaemon.logPath), { recursive: true });
+      const logFd = NodeFS.openSync(options.detachedDaemon.logPath, "a", 0o600);
+      const childEnv: NodeJS.ProcessEnv = options.extendEnv ? { ...process.env } : {};
+      for (const [key, value] of Object.entries(options.env)) {
+        if (value === undefined) {
+          delete childEnv[key];
+        } else {
+          childEnv[key] = value;
+        }
+      }
+      try {
+        const child = NodeChildProcess.spawn(
+          options.executablePath,
+          [...options.detachedDaemon.detachedArgs],
+          {
+            cwd: options.cwd,
+            env: childEnv,
+            detached: true,
+            stdio: ["ignore", logFd, logFd],
+            windowsHide: true,
+          },
+        );
+        child.unref();
+        if (!child.pid) {
+          throw new Error("Detached backend child did not report a PID.");
+        }
+        return child.pid;
+      } finally {
+        try {
+          NodeFS.closeSync(logFd);
+        } catch {
+          // Ignore fd close errors in parent.
+        }
+      }
+    },
+    catch: (cause) =>
+      new BackendProcessSpawnError({
+        executablePath: options.executablePath,
+        entryPath: options.entryPath,
+        cwd: options.cwd,
+        httpBaseUrl: options.httpBaseUrl,
+        cause,
+      }),
+  });
+
+  return yield* monitorExternalDaemonProcess({
+    context: {
+      executablePath: options.executablePath,
+      entryPath: options.entryPath,
+      cwd: options.cwd,
+      httpBaseUrl: options.httpBaseUrl,
+    },
+    pid: spawnedPid,
+    ...(options.readinessTimeout === undefined ? {} : { readinessTimeout: options.readinessTimeout }),
+    ...(options.onStarted === undefined ? {} : { onStarted: options.onStarted }),
+    ...(options.onReady === undefined ? {} : { onReady: options.onReady }),
+    ...(options.onReadinessFailure === undefined
+      ? {}
+      : { onReadinessFailure: options.onReadinessFailure }),
+    ...(options.onExitObserved === undefined ? {} : { onExitObserved: options.onExitObserved }),
+  });
+});
+
 export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
   options: RunBackendProcessOptions,
 ): Effect.fn.Return<BackendProcessExit, BackendProcessError, BackendProcessRunRequirements> {
+  if (options.attachTarget !== undefined) {
+    return yield* monitorExternalDaemonProcess({
+      context: {
+        executablePath: options.executablePath,
+        entryPath: options.entryPath,
+        cwd: options.cwd,
+        httpBaseUrl: options.attachTarget.httpBaseUrl,
+      },
+      pid: options.attachTarget.pid,
+      ...(options.readinessTimeout === undefined
+        ? {}
+        : { readinessTimeout: options.readinessTimeout }),
+      ...(options.onStarted === undefined ? {} : { onStarted: options.onStarted }),
+      ...(options.onReady === undefined ? {} : { onReady: options.onReady }),
+      ...(options.onReadinessFailure === undefined
+        ? {}
+        : { onReadinessFailure: options.onReadinessFailure }),
+      ...(options.onExitObserved === undefined ? {} : { onExitObserved: options.onExitObserved }),
+    });
+  }
+  if (options.detachedDaemon !== undefined) {
+    return yield* runDetachedDaemonProcess({
+      ...options,
+      detachedDaemon: options.detachedDaemon,
+    });
+  }
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const bootstrapJson = yield* encodeBootstrapJson(options.bootstrap).pipe(
     Effect.mapError(
@@ -831,7 +1009,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           latest.preflightFailureAttempt === 0 ? latest : { ...latest, preflightFailureAttempt: 0 },
         );
 
-        if (!entryExists) {
+        if (!entryExists && config.value.attachTarget === undefined) {
           yield* scheduleRestart(`missing server entry at ${config.value.entryPath}`);
           return;
         }

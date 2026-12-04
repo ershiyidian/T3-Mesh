@@ -4,6 +4,7 @@ import {
   authScopeResponse,
   AuthAdministrativeClientScopes,
   connectDeviceVerificationCode,
+  EnvironmentId,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -21,6 +22,12 @@ import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import {
+  encodeDelegatedAssertionHeader,
+  getClusterTrustState,
+  signPeerHmacDelegatedAssertion,
+  MESH_DELEGATED_ASSERTION_HEADER,
+} from "../mesh/ClusterTrust.ts";
 
 const TEST_SERVER_PORT = 13_773;
 
@@ -957,6 +964,122 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           }),
         ),
       ),
+    );
+
+    it.effect("authenticates a peer-HMAC mesh assertion and applies the peer's access ceiling", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const targetEnvironmentId = getClusterTrustState()?.selfEnvironmentId;
+        if (targetEnvironmentId === null || targetEnvironmentId === undefined) {
+          throw new Error("EnvironmentAuth did not initialize the cluster trust identity.");
+        }
+        const peer = yield* serverAuth.issueMcpClientSession({
+          label: "Gateway peer",
+          access: "read-only",
+          peerLink: true,
+          client: requestMetadata,
+        });
+        const assertion = signPeerHmacDelegatedAssertion({
+          originEnvironmentId: EnvironmentId.make("mesh-origin"),
+          targetEnvironmentId,
+          peerBearerToken: peer.token,
+          principalSessionId: "origin-session",
+          principalSubject: "user@example.test",
+          delegatedScopes: AuthAdministrativeClientScopes,
+        });
+
+        const delegated = yield* serverAuth.authenticateHttpRequest({
+          cookies: {},
+          headers: {
+            authorization: `Bearer ${peer.token}`,
+            [MESH_DELEGATED_ASSERTION_HEADER]: encodeDelegatedAssertionHeader(assertion),
+          },
+        } as never);
+
+        expect(delegated.subject).toBe("mesh-delegated:user@example.test");
+        expect(delegated.scopes).toEqual(
+          AuthAdministrativeClientScopes.filter((scope) => scope.endsWith(":read")),
+        );
+        const malformed = yield* Effect.flip(
+          serverAuth.authenticateHttpRequest({
+            cookies: {},
+            headers: { [MESH_DELEGATED_ASSERTION_HEADER]: "invalid" },
+          } as never),
+        );
+        expect(malformed._tag).toBe("ServerAuthInvalidCredentialError");
+      }).pipe(
+        Effect.provide(layerEnvironmentAuth({ mode: "web" })),
+      ),
+    );
+
+    it.effect(
+      "keeps delegated mesh WebSocket sessions and local-loopback WS tickets alive in SessionStore",
+      () =>
+        Effect.gen(function* () {
+          const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+
+          // 1. Local-loopback WebSocket tickets verify cleanly without an auth_sessions row.
+          const loopbackTicket = yield* serverAuth.issueWebSocketTicket(
+            { sessionId: AuthAdministrativeClientScopes[0] ? ("local-loopback-session" as never) : ("local-loopback-session" as never) },
+            { use: "rpc" },
+          );
+          const verifiedLoopback = yield* serverAuth.authenticateWebSocketUpgrade(
+            {
+              method: "GET",
+              url: `/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(Redacted.value(loopbackTicket.ticket))}`,
+              cookies: {},
+              headers: { host: "127.0.0.1:13773" },
+            } as never,
+            "rpc",
+          );
+          expect(verifiedLoopback.sessionId).toBe("local-loopback-session");
+          expect(verifiedLoopback.scopes).toEqual(AuthAdministrativeClientScopes);
+
+          // 2. Delegated mesh WebSocket upgrades do NOT resolve awaitInvalidation at 0ms.
+          const targetEnvironmentId = getClusterTrustState()?.selfEnvironmentId;
+          if (!targetEnvironmentId) {
+            throw new Error("Missing cluster trust selfEnvironmentId");
+          }
+          const peer = yield* serverAuth.issueMcpClientSession({
+            label: "Gateway peer",
+            access: "full-access",
+            peerLink: true,
+            client: requestMetadata,
+          });
+          const assertion = signPeerHmacDelegatedAssertion({
+            originEnvironmentId: EnvironmentId.make("mesh-origin"),
+            targetEnvironmentId,
+            peerBearerToken: peer.token,
+            principalSessionId: "origin-session-rpc",
+            principalSubject: "desktop-bootstrap",
+            delegatedScopes: AuthAdministrativeClientScopes,
+          });
+          const delegatedWs = yield* serverAuth.authenticateWebSocketUpgrade(
+            {
+              method: "GET",
+              url: "/ws?orchestrationProtocol=2",
+              cookies: {},
+              headers: {
+                host: "10.144.144.3:13773",
+                authorization: `Bearer ${peer.token}`,
+                [MESH_DELEGATED_ASSERTION_HEADER]: encodeDelegatedAssertionHeader(assertion),
+              },
+            } as never,
+            "rpc",
+          );
+          expect(delegatedWs.sessionId).toBe("mesh-delegated:mesh-origin:origin-session-rpc");
+
+          yield* sessions.markConnected(delegatedWs.sessionId);
+          const stayedOpen = yield* Effect.raceFirst(
+            TestClock.adjust("5 minutes").pipe(Effect.as("stayed-open" as const)),
+            sessions
+              .awaitInvalidation(delegatedWs.sessionId, delegatedWs.proofKeyThumbprint)
+              .pipe(Effect.as("prematurely-invalidated" as const)),
+          );
+          yield* sessions.markDisconnected(delegatedWs.sessionId);
+          expect(stayedOpen).toBe("stayed-open");
+        }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web" }))),
     );
 
     it.effect("accepts cookie sessions on HTTP requests only from the app's own origins", () =>

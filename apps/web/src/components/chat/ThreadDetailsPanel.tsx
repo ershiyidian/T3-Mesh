@@ -113,12 +113,16 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const serverConfig = serverConfigs.get(props.environmentId);
   const serverConfigForPrimary =
     primaryRef === null ? undefined : serverConfigs.get(primaryRef.environmentId);
-  const useRemotePrimary =
-    primaryRef !== null && primary.connected && primary.project !== null;
+  const remotePrimaryProject =
+    primaryRef !== null && primary.connected ? (primary.project ?? null) : null;
+  const useRemotePrimary = primaryRef !== null && remotePrimaryProject !== null;
   const effectiveEnvironmentId = useRemotePrimary ? primaryRef.environmentId : props.environmentId;
-  const effectiveProjectId = useRemotePrimary ? primary.project.id : props.projectId;
-  const effectiveGitCwd = useRemotePrimary ? primary.project.workspaceRoot : props.gitCwd;
-  const effectiveProjectName = useRemotePrimary ? primary.project.title : props.activeProjectName;
+  const effectiveProjectId =
+    remotePrimaryProject !== null ? remotePrimaryProject.id : props.projectId;
+  const effectiveGitCwd =
+    remotePrimaryProject !== null ? remotePrimaryProject.workspaceRoot : props.gitCwd;
+  const effectiveProjectName =
+    remotePrimaryProject !== null ? remotePrimaryProject.title : props.activeProjectName;
   const effectiveServerConfig = useRemotePrimary ? serverConfigForPrimary : serverConfig;
   const effectiveIsGitRepo = useRemotePrimary ? true : props.isGitRepo;
   // A No project thread's folder sits inside the shared scratch root, so it must never get git.
@@ -126,8 +130,8 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const offersGit =
     effectiveGitCwd !== null &&
     effectiveServerConfig !== undefined &&
-    (useRemotePrimary
-      ? !isScratchProject(primary.project, effectiveServerConfig.scratchWorkspaceRoot)
+    (remotePrimaryProject !== null
+      ? !isScratchProject(remotePrimaryProject, effectiveServerConfig.scratchWorkspaceRoot)
       : project !== null && !isScratchProject(project, effectiveServerConfig.scratchWorkspaceRoot));
   const branchToolbarProps = {
     showGitControls: effectiveIsGitRepo,

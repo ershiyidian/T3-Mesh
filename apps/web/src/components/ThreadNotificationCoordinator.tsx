@@ -492,7 +492,7 @@ export function startThreadNotifications(
             if (restored) {
               const store = useComposerDraftStore.getState();
               const ref = { environmentId, threadId };
-              const existing = store.getDraft(ref)?.prompt?.trim() ?? "";
+              const existing = store.draftsByThreadKey[threadKey(ref)]?.prompt?.trim() ?? "";
               const merged = existing ? `${restored}\n${existing}` : restored;
               store.setPrompt(ref, merged);
               toastManager.add({

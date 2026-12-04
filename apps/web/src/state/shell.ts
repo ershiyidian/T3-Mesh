@@ -22,6 +22,7 @@ import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { isHostedStaticApp } from "../hostedPairing";
 import { isLocalEnvironmentDisabled } from "../localEnvironment";
+import { meshViewSnapshotForEnvironmentAtom } from "./mesh";
 
 export const shellEnvironment = createShellEnvironmentAtoms(connectionAtomRuntime);
 export const environmentShell = createEnvironmentShellAtoms(connectionAtomRuntime);
@@ -34,11 +35,27 @@ const NO_SHELL_SNAPSHOT_ATOM = Atom.make(false).pipe(
   Atom.withLabel("web-environment-shell-has-snapshot:none"),
 );
 
+const unifiedShellStatusAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make((get): EnvironmentShellStatus => {
+    const direct = get(environmentShell.statusAtom(environmentId));
+    if (direct !== "empty") return direct;
+    return get(meshViewSnapshotForEnvironmentAtom(environmentId)) !== null ? "cached" : "empty";
+  }).pipe(Atom.withLabel(`web-unified-shell-status:${environmentId}`)),
+);
+
+const unifiedShellHasSnapshotAtom = Atom.family((environmentId: EnvironmentId) =>
+  Atom.make(
+    (get) =>
+      get(environmentShell.hasSnapshotAtom(environmentId)) ||
+      get(meshViewSnapshotForEnvironmentAtom(environmentId)) !== null,
+  ).pipe(Atom.withLabel(`web-unified-shell-has-snapshot:${environmentId}`)),
+);
+
 export function useEnvironmentShellStatus(
   environmentId: EnvironmentId | null,
 ): EnvironmentShellStatus | null {
   return useAtomValue(
-    environmentId === null ? NO_SHELL_STATUS_ATOM : environmentShell.statusAtom(environmentId),
+    environmentId === null ? NO_SHELL_STATUS_ATOM : unifiedShellStatusAtom(environmentId),
   );
 }
 
@@ -46,7 +63,7 @@ export function useEnvironmentShellHasSnapshot(environmentId: EnvironmentId | nu
   return useAtomValue(
     environmentId === null
       ? NO_SHELL_SNAPSHOT_ATOM
-      : environmentShell.hasSnapshotAtom(environmentId),
+      : unifiedShellHasSnapshotAtom(environmentId),
   );
 }
 

@@ -25,6 +25,22 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
+it.effect("uses a stable per-occurrence lease key and distinguishes later runs", () =>
+  Effect.sync(() => {
+    const first = ScheduledTaskService.scheduledOccurrenceLeaseKey({
+      id: "task:one",
+      nextRunAt: "2026-12-03T12:00:00.000Z",
+    });
+    expect(first).toBe("task_one.2026-12-03T12_00_00_000Z");
+    expect(
+      ScheduledTaskService.scheduledOccurrenceLeaseKey({
+        id: "task:one",
+        nextRunAt: "2026-12-03T12:01:00.000Z",
+      }),
+    ).not.toBe(first);
+  }),
+);
+
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
 
 it.effect("rejects a stale form save after deletion while preserving explicit-id creates", () =>

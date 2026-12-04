@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { AuthMcpClientAccess } from "./auth.ts";
+import { AuthEnvironmentScope, AuthMcpClientAccess } from "./auth.ts";
 import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 export const LamportClock = Schema.Struct({
@@ -80,3 +80,25 @@ export const RelayTicket = Schema.Struct({
   signature: TrimmedNonEmptyString,
 });
 export type RelayTicket = typeof RelayTicket.Type;
+
+export const MeshDelegatedPrincipalPayload = Schema.Struct({
+  version: Schema.Literal(1),
+  clusterId: TrimmedNonEmptyString,
+  originEnvironmentId: EnvironmentId,
+  targetEnvironmentId: EnvironmentId,
+  principalSessionId: TrimmedNonEmptyString,
+  principalSubject: TrimmedNonEmptyString,
+  delegatedScopes: Schema.Array(AuthEnvironmentScope),
+  issuedAt: Schema.Int,
+  expiresAt: Schema.Int,
+  nonce: TrimmedNonEmptyString,
+});
+export type MeshDelegatedPrincipalPayload = typeof MeshDelegatedPrincipalPayload.Type;
+
+export const MeshDelegatedPrincipalAssertion = Schema.Struct({
+  scheme: Schema.Literals(["ed25519-cert", "peer-hmac-sha256"]),
+  payload: MeshDelegatedPrincipalPayload,
+  originCertificate: Schema.optionalKey(ClusterNodeCertificate),
+  signature: TrimmedNonEmptyString,
+});
+export type MeshDelegatedPrincipalAssertion = typeof MeshDelegatedPrincipalAssertion.Type;

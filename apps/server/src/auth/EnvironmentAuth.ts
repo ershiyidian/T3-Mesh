@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Reads network interfaces to advertise private mesh HTTP endpoints in ClusterTrust.
+import * as NodeOS from "node:os";
 import {
   AuthAccessTokenType,
   AuthAccessWriteScope,
@@ -55,6 +57,14 @@ import {
   MCP_APPROVAL_SUBJECT_PREFIX,
   PEER_LINK_PAIRING_SUBJECT_PREFIX,
 } from "../persistence/AuthPairingLinks.ts";
+import {
+  MESH_DELEGATED_ASSERTION_HEADER,
+  MESH_GATEWAY_ORIGIN_HEADER,
+  configureClusterTrustRuntime,
+  decodeDelegatedAssertionHeader,
+  getClusterTrustState,
+  verifyDelegatedPrincipalAssertion,
+} from "../mesh/ClusterTrust.ts";
 import { requestUrl } from "../requestUrl.ts";
 
 const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
@@ -98,6 +108,57 @@ const PERMANENT_BROWSER_SESSION_TTL = Duration.days(3650);
 const PERMANENT_SESSION_EXPIRES_AT = DateTime.makeUnsafe("2099-12-31T23:59:59.999Z");
 const STATIC_PASSPHRASE = (process.env.T3CODE_STATIC_PASSPHRASE ?? "overthegreatwall").trim();
 
+function deriveAdvertisedClusterHttpEndpoints(config: {
+  readonly host?: string | undefined;
+  readonly port: number;
+}): ReadonlyArray<string> {
+  const out: Array<string> = [];
+  const pushOrigin = (ipOrHost: string) => {
+    const formatted = ipOrHost.includes(":") && !ipOrHost.startsWith("[") ? `[${ipOrHost}]` : ipOrHost;
+    const url = `http://${formatted}:${config.port}`;
+    if (!out.includes(url)) out.push(url);
+  };
+  const host = config.host?.trim();
+  if (
+    host &&
+    host !== "0.0.0.0" &&
+    host !== "::" &&
+    host !== "[::]" &&
+    !isLocalLoopbackHost(host)
+  ) {
+    pushOrigin(host);
+    return out;
+  }
+  if (host && isLocalLoopbackHost(host)) {
+    return out;
+  }
+  try {
+    const interfaces = NodeOS.networkInterfaces();
+    const meshIps: Array<string> = [];
+    const vpnIps: Array<string> = [];
+    const lanIps: Array<string> = [];
+    for (const entries of Object.values(interfaces)) {
+      for (const entry of entries ?? []) {
+        if (entry.internal || entry.family !== "IPv4") continue;
+        const addr = entry.address;
+        if (addr.startsWith("10.144.")) meshIps.push(addr);
+        else if (addr.startsWith("100.")) vpnIps.push(addr);
+        else if (
+          addr.startsWith("10.") ||
+          addr.startsWith("192.168.") ||
+          /^172\.(1[6-9]|2\d|3[0-1])\./.test(addr)
+        ) {
+          lanIps.push(addr);
+        }
+      }
+    }
+    for (const ip of [...meshIps, ...vpnIps, ...lanIps]) {
+      pushOrigin(ip);
+    }
+  } catch {}
+  return out;
+}
+
 function matchesStaticPassphrase(credential: string): boolean {
   if (STATIC_PASSPHRASE.length === 0) return false;
   const trimmed = credential.trim();
@@ -109,7 +170,9 @@ function isDirectLocalLoopbackRequest(request: HttpServerRequest.HttpServerReque
     request.headers["x-forwarded-for"] !== undefined ||
     request.headers["x-forwarded-host"] !== undefined ||
     request.headers["x-forwarded-proto"] !== undefined ||
-    request.headers.forwarded !== undefined
+    request.headers.forwarded !== undefined ||
+    request.headers[MESH_DELEGATED_ASSERTION_HEADER] !== undefined ||
+    request.headers[MESH_GATEWAY_ORIGIN_HEADER] !== undefined
   ) {
     return false;
   }
@@ -852,6 +915,19 @@ export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
   const devAuth = resolveReusableDevAuth(config);
+  const serverEnvironmentOpt = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const selfEnvironmentDescriptor = Option.isSome(serverEnvironmentOpt)
+    ? yield* serverEnvironmentOpt.value.getDescriptor
+    : undefined;
+  configureClusterTrustRuntime(config.stateDir, {
+    ...(selfEnvironmentDescriptor
+      ? {
+          environmentId: selfEnvironmentDescriptor.environmentId,
+          label: selfEnvironmentDescriptor.label,
+        }
+      : {}),
+    endpoints: deriveAdvertisedClusterHttpEndpoints(config),
+  });
 
   const authenticateToken = (
     token: string,
@@ -904,9 +980,97 @@ export const make = Effect.gen(function* () {
     ...config.devAllowedOrigins,
   ]);
 
+  const authenticateDelegatedMeshAssertion = Effect.fnUntraced(function* (
+    request: HttpServerRequest.HttpServerRequest,
+  ): Effect.fn.Return<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError> {
+    const rawAssertion = request.headers[MESH_DELEGATED_ASSERTION_HEADER];
+    if (typeof rawAssertion !== "string" || rawAssertion.trim().length === 0) {
+      return yield* new ServerAuthMissingCredentialError({});
+    }
+    const assertion = decodeDelegatedAssertionHeader(rawAssertion);
+    if (!assertion) {
+      return yield* new ServerAuthInvalidCredentialError({
+        diagnostic: "Malformed x-t3-mesh-delegated-assertion header.",
+      });
+    }
+    const trustState = getClusterTrustState(config.stateDir);
+    const selfEnvId = selfEnvironmentDescriptor?.environmentId ?? trustState?.selfEnvironmentId ?? null;
+    if (!selfEnvId) {
+      return yield* new ServerAuthInvalidCredentialError({
+        diagnostic: "Target environment identity is not initialized for delegated assertion verification.",
+      });
+    }
+
+    if (assertion.scheme === "ed25519-cert") {
+      const verified = verifyDelegatedPrincipalAssertion({
+        assertion,
+        selfEnvironmentId: selfEnvId,
+        caPublicKeyPem: trustState?.caPublicKeyPem ?? null,
+        clusterId: trustState?.clusterId ?? null,
+        crl: trustState?.crl ?? null,
+      });
+      if (!verified.ok || !verified.effectiveScopes) {
+        return yield* new ServerAuthInvalidCredentialError({
+          diagnostic: `Delegated cluster certificate assertion rejected (${verified.reason ?? "invalid"}).`,
+        });
+      }
+      return {
+        sessionId: AuthSessionId.make(
+          `mesh-delegated:${assertion.payload.originEnvironmentId}:${assertion.payload.principalSessionId}`,
+        ),
+        subject: `mesh-delegated:${assertion.payload.principalSubject}`,
+        method: "bearer-access-token",
+        scopes: verified.effectiveScopes,
+        expiresAt: DateTime.makeUnsafe(assertion.payload.expiresAt),
+      } satisfies AuthenticatedSession;
+    }
+
+    const peerBearerToken = parseBearerToken(request);
+    if (!peerBearerToken) {
+      return yield* new ServerAuthInvalidCredentialError({
+        diagnostic: "Peer HMAC delegated assertion requires a peer-link Bearer session.",
+      });
+    }
+    const peerSession = yield* sessions.verify(peerBearerToken).pipe(mapSessionVerificationErrors);
+    if (peerSession.subject !== MCP_CLIENT_SUBJECT || peerSession.peerLink !== true) {
+      return yield* new ServerAuthInvalidCredentialError({
+        diagnostic: "Bearer token accompanying delegated assertion is not an active peer-link session.",
+      });
+    }
+    const peerMaxAccess: AuthMcpClientAccess = peerSession.scopes.includes(
+      AuthOrchestrationOperateScope,
+    )
+      ? (peerSession.runtimeModeCeiling ?? "approval-required")
+      : "read-only";
+    const verified = verifyDelegatedPrincipalAssertion({
+      assertion,
+      selfEnvironmentId: selfEnvId,
+      crl: trustState?.crl ?? null,
+      peerBearerToken,
+      peerMaxAccess,
+    });
+    if (!verified.ok || !verified.effectiveScopes) {
+      return yield* new ServerAuthInvalidCredentialError({
+        diagnostic: `Delegated peer assertion rejected (${verified.reason ?? "invalid"}).`,
+      });
+    }
+    return {
+      sessionId: AuthSessionId.make(
+        `mesh-delegated:${assertion.payload.originEnvironmentId}:${assertion.payload.principalSessionId}`,
+      ),
+      subject: `mesh-delegated:${assertion.payload.principalSubject}`,
+      method: "bearer-access-token",
+      scopes: verified.effectiveScopes,
+      expiresAt: DateTime.makeUnsafe(assertion.payload.expiresAt),
+    } satisfies AuthenticatedSession;
+  });
+
   const authenticateRequest = (
     request: HttpServerRequest.HttpServerRequest,
   ): Effect.Effect<AuthenticatedSession, ServerAuthCredentialError | ServerAuthInternalError> => {
+    if (request.headers[MESH_DELEGATED_ASSERTION_HEADER] !== undefined) {
+      return authenticateDelegatedMeshAssertion(request);
+    }
     const dpopToken = parseDpopToken(request);
     const credential = resolveRequestCredential(request);
     if (!credential?.token) {

@@ -43,6 +43,14 @@ const NO_THREAD_KEYS: ReadonlySet<string> = new Set();
 export const ITEM_ICON_CLASS = "size-4 text-icon-muted";
 export const ADDON_ICON_CLASS = "size-4";
 
+export function shouldUseNativeFolderPicker(input: {
+  readonly hasNativePicker: boolean;
+  readonly isSelectedEnvironment: boolean;
+  readonly isDesktopLocalEnvironment: boolean;
+}): boolean {
+  return input.hasNativePicker && (input.isSelectedEnvironment || input.isDesktopLocalEnvironment);
+}
+
 export function buildLinkedThreadActionItems(
   input: CommandPaletteLinkedThreads & {
     query: string;

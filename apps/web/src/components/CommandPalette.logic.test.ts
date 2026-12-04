@@ -7,6 +7,7 @@ import {
   newThreadNoProjectIndex,
   buildNestedSearchItems,
   resolveCommandPaletteProject,
+  shouldUseNativeFolderPicker,
   buildThreadActionItems,
   buildLinkedThreadActionItems,
   filterPinnedBrowseEntries,
@@ -17,6 +18,24 @@ import {
   reduceCommandPaletteSearchState,
   type CommandPaletteUiState,
 } from "./CommandPalette.logic";
+
+describe("directory picker routing", () => {
+  it("uses the remote directory tree for selected mesh nodes", () => {
+    expect(shouldUseNativeFolderPicker({
+      hasNativePicker: true,
+      isSelectedEnvironment: false,
+      isDesktopLocalEnvironment: false,
+    })).toBe(false);
+  });
+
+  it("keeps native folder selection for the current desktop environment", () => {
+    expect(shouldUseNativeFolderPicker({
+      hasNativePicker: true,
+      isSelectedEnvironment: true,
+      isDesktopLocalEnvironment: false,
+    })).toBe(true);
+  });
+});
 
 describe("linked pull request thread navigation", () => {
   it("keeps archived relations searchable and routes them through the PR environment", async () => {

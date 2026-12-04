@@ -2,6 +2,7 @@ import {
   AuthAccessWriteScope,
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   EnvironmentHttpApi,
   MeshContinuationError,
 } from "@t3tools/contracts";
@@ -10,12 +11,20 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Multipart from "effect/http/Multipart";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
-import { annotateEnvironmentRequest, requireEnvironmentScope } from "../auth/http.ts";
+import {
+  annotateEnvironmentRequest,
+  failEnvironmentInternal,
+  failEnvironmentNotFound,
+  requireEnvironmentScope,
+} from "../auth/http.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { layerPeerTransferAuthMiddleware } from "../mcp/McpHttpServer.ts";
+import { projectThreadProjectionForWire } from "../orchestration-v2/WireProjection.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
+import * as MeshEventReplication from "./MeshEventReplication.ts";
 import * as Backups from "./MeshCheckpointBackups.ts";
 import * as Continuation from "./MeshContinuationService.ts";
 
@@ -35,6 +44,7 @@ export const layer = HttpApiBuilder.group(
     const continuation = yield* Continuation.MeshContinuationService;
     const backups = yield* Backups.MeshCheckpointBackups;
     const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+    const replication = yield* Effect.serviceOption(MeshEventReplication.MeshEventReplication);
     return handlers
       .handle(
         "exportCheckpoint",
@@ -102,6 +112,46 @@ export const layer = HttpApiBuilder.group(
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* authorize;
           yield* backups.discard(args.payload.id);
+        }),
+      )
+      .handle(
+        "forkOfflineThread",
+        Effect.fn("environment.mesh.forkOfflineThread")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.name);
+          yield* authorize;
+          return yield* startup
+            .enqueueCommand(continuation.forkContinueOfflineThread(args.payload))
+            .pipe(
+              Effect.mapError((cause) => new MeshContinuationError({ message: cause.message })),
+            );
+        }),
+      )
+      .handle(
+        "replicatedThreadSnapshot",
+        Effect.fn("environment.mesh.replicatedThreadSnapshot")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.name);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          if (Option.isNone(replication)) {
+            return yield* failEnvironmentNotFound("thread_not_found");
+          }
+          const projection = yield* replication.value.readCachedThreadProjection(
+            args.params.environmentId,
+            args.params.threadId,
+          ).pipe(
+            Effect.catch((cause) =>
+              failEnvironmentInternal("orchestration_thread_snapshot_failed", cause),
+            ),
+          );
+          if (projection === null) {
+            return yield* failEnvironmentNotFound("thread_not_found");
+          }
+          const shell = yield* replication.value
+            .readCachedShellSnapshot(args.params.environmentId)
+            .pipe(Effect.orElseSucceed(() => ({ snapshotSequence: 0 })));
+          return {
+            snapshotSequence: shell.snapshotSequence,
+            projection: projectThreadProjectionForWire(projection),
+          };
         }),
       );
   }),

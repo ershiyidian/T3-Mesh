@@ -48,6 +48,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+import { StringCodec } from "nats";
 
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -78,8 +79,20 @@ import {
 } from "./webhookDedupe.ts";
 import { describeFailedWebhookFilter, findFailedWebhookFilter } from "./webhookFilter.ts";
 import { constantTimeEquals, verifyWebhookSignature } from "./webhookVerification.ts";
+import { getActiveNatsRuntime } from "../mesh/NatsMeshPlane.ts";
 
 export const WEBHOOK_ROUTE_PREFIX = "/api/hooks";
+const scheduleLeaseCodec = StringCodec();
+const SCHEDULE_OCCURRENCE_LEASE_MS = 10 * 60 * 1_000;
+
+export function scheduledOccurrenceLeaseKey(input: {
+  readonly id: string;
+  readonly nextRunAt: string | null;
+}): string {
+  const safeTaskId = input.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const safeOccurrence = (input.nextRunAt ?? "unknown").replace(/[^a-zA-Z0-9_-]/g, "_");
+  return `${safeTaskId}.${safeOccurrence}`;
+}
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 const PROMPT_TOO_LONG = "The filled-in prompt is too long.";
@@ -194,6 +207,15 @@ const HeadersJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.St
 const MissingFieldsJson = Schema.fromJsonString(Schema.Array(Schema.String));
 const decodeHeadersJson = Schema.decodeUnknownOption(HeadersJson);
 const decodeMissingFieldsJson = Schema.decodeUnknownOption(MissingFieldsJson);
+const ScheduleLeaseJson = Schema.fromJsonString(
+  Schema.Struct({
+    holderEnvironmentId: Schema.String,
+    leaseEpoch: Schema.Number,
+    expiresAt: Schema.Number,
+  }),
+);
+const decodeScheduleLease = Schema.decodeOption(ScheduleLeaseJson);
+const encodeScheduleLease = Schema.encodeEffect(ScheduleLeaseJson);
 const encodeHeadersJson = Schema.encodeSync(HeadersJson);
 const encodeMissingFieldsJson = Schema.encodeSync(MissingFieldsJson);
 
@@ -521,6 +543,70 @@ export const layer = Layer.effect(
     const notifyChanged = dueTasks.invalidate.pipe(
       Effect.andThen(PubSub.publish(changesPubSub, undefined)),
       Effect.asVoid,
+    );
+
+    const acquireScheduledOccurrence = Effect.fn("ScheduledTaskService.acquireScheduledOccurrence")(
+      function* (task: ScheduledTask) {
+        const now = DateTime.toEpochMillis(yield* localNow);
+        const holderEnvironmentId = getActiveNatsRuntime()?.nodeId ?? "local";
+        const occurrenceKey = scheduledOccurrenceLeaseKey(task);
+        const leaseExpiresAt = now + SCHEDULE_OCCURRENCE_LEASE_MS;
+        const runtime = getActiveNatsRuntime();
+        let leaseEpoch: number;
+        if (runtime?.kvScheduleLeases !== null && runtime?.kvScheduleLeases !== undefined) {
+          const bucket = runtime.kvScheduleLeases;
+          const entry = yield* Effect.tryPromise({
+            try: () => bucket.get(occurrenceKey),
+            catch: () => "lease-missing" as const,
+          }).pipe(Effect.option);
+          const kvEntry = entry._tag === "Some" ? entry.value : null;
+          const current =
+            kvEntry !== null
+              ? decodeScheduleLease(scheduleLeaseCodec.decode(kvEntry.value))
+              : Option.none();
+          if (Option.isSome(current) && current.value.expiresAt > now) return false;
+          leaseEpoch = Option.isSome(current) ? current.value.leaseEpoch + 1 : 1;
+          const value = scheduleLeaseCodec.encode(
+            yield* encodeScheduleLease({
+              holderEnvironmentId,
+              leaseEpoch,
+              expiresAt: leaseExpiresAt,
+            }),
+          );
+          const acquired = yield* Effect.tryPromise({
+            try: () =>
+              kvEntry !== null
+                ? bucket.update(occurrenceKey, value, kvEntry.revision).then(() => true)
+                : bucket.create(occurrenceKey, value).then(() => true),
+            catch: () => "lease-held" as const,
+          }).pipe(Effect.option);
+          if (Option.isNone(acquired)) return false;
+        } else {
+          const rows = yield* sql<{ readonly lease_epoch: number }>`
+            INSERT INTO mesh_scheduled_task_leases(task_id, holder_environment_id, lease_epoch, lease_expires_at, updated_at)
+            VALUES (${occurrenceKey}, ${holderEnvironmentId}, 1, ${leaseExpiresAt}, ${now})
+            ON CONFLICT(task_id) DO UPDATE SET
+              holder_environment_id = excluded.holder_environment_id,
+              lease_epoch = mesh_scheduled_task_leases.lease_epoch + 1,
+              lease_expires_at = excluded.lease_expires_at,
+              updated_at = excluded.updated_at
+            WHERE mesh_scheduled_task_leases.lease_expires_at <= ${now}
+            RETURNING lease_epoch
+          `;
+          if (rows.length === 0) return false;
+          leaseEpoch = rows[0]!.lease_epoch;
+        }
+        yield* sql`
+          INSERT INTO mesh_scheduled_task_leases(task_id, holder_environment_id, lease_epoch, lease_expires_at, updated_at)
+          VALUES (${occurrenceKey}, ${holderEnvironmentId}, ${leaseEpoch}, ${leaseExpiresAt}, ${now})
+          ON CONFLICT(task_id) DO UPDATE SET
+            holder_environment_id = excluded.holder_environment_id,
+            lease_epoch = MAX(mesh_scheduled_task_leases.lease_epoch, excluded.lease_epoch),
+            lease_expires_at = excluded.lease_expires_at,
+            updated_at = excluded.updated_at
+        `;
+        return true;
+      },
     );
 
     const selectAllRows = () =>
@@ -1337,7 +1423,10 @@ export const layer = Layer.effect(
                   "missed",
                   "Missed a scheduled run because the server was not running at that time.",
                 )
-              : runTask(task, "scheduled"),
+              : Effect.gen(function* () {
+                  if (!(yield* acquireScheduledOccurrence(task))) return;
+                  yield* runTask(task, "scheduled");
+                }),
           ).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),

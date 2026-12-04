@@ -1737,6 +1737,49 @@ describe("EnvironmentRegistry", () => {
     }),
   );
 
+  it.effect("keeps a saved direct route when mesh gateway discovery adds its platform route", () =>
+    Effect.gen(function* () {
+      const gatewayConnectionId = `mesh-gateway:${BEARER_TARGET.environmentId}`;
+      const gatewayTarget = new BearerConnectionTarget({
+        environmentId: BEARER_TARGET.environmentId,
+        label: "Gateway environment",
+        connectionId: gatewayConnectionId,
+      });
+      const gatewayProfile = new BearerConnectionProfile({
+        connectionId: gatewayConnectionId,
+        environmentId: BEARER_TARGET.environmentId,
+        label: "Gateway environment",
+        httpBaseUrl: "https://entry.example.test/api/mesh/proxy/environment-bearer/",
+        wsBaseUrl: "wss://entry.example.test/ws/env/environment-bearer",
+        authorization: "mesh-gateway",
+      });
+      const registration = new BearerConnectionRegistration({
+        target: gatewayTarget,
+        profile: gatewayProfile,
+        credential: new BearerConnectionCredential({ token: "" }),
+      });
+      const harness = yield* makeHarness(
+        [BEARER_TARGET],
+        [BEARER_PROFILE],
+        [[BEARER_TARGET.connectionId, BEARER_CREDENTIAL]],
+      );
+
+      yield* Effect.gen(function* () {
+        const registry = yield* EnvironmentRegistry.EnvironmentRegistry;
+        yield* registry.reconcilePlatform([registration]);
+
+        const entry = (yield* SubscriptionRef.get(registry.entries)).get(
+          BEARER_TARGET.environmentId,
+        );
+        expect(entry?.target._tag).toBe("BearerConnectionTarget");
+        if (entry?.target._tag === "BearerConnectionTarget") {
+          expect(entry.target.connectionId).toBe(gatewayConnectionId);
+        }
+        expect(entry?.alternateRoutes?.map((route) => route.target)).toContainEqual(BEARER_TARGET);
+      }).pipe(Effect.provide(harness.layer), Effect.scoped);
+    }),
+  );
+
   it.effect("rechecks platform ownership after waiting for the environment lease", () =>
     Effect.gen(function* () {
       const registrationStarted = yield* Deferred.make<void>();

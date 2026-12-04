@@ -1,6 +1,8 @@
 import type {
+  EnvironmentId,
   MeshCheckpointBackupRestoreInput,
   MeshCheckpointBackupTarget,
+  MeshOfflineThreadForkInput,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -85,6 +87,42 @@ export function createMeshCheckpointEnvironmentAtoms<R, E>(
           url: (urls) => urls.discardBackup(),
           timeoutMs: metadataTimeoutMs,
           request: ({ client, headers }) => client.discardBackup({ headers, payload: { id } }),
+        }),
+    }),
+    forkOffline: createEnvironmentCommand(runtime, {
+      label: "environment-data:checkpoint:fork-offline",
+      execute: (payload: MeshOfflineThreadForkInput) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "meshContinuation",
+          method: "POST",
+          url: (urls) => urls.forkOfflineThread(),
+          timeoutMs: 60_000,
+          request: ({ client, headers }) =>
+            client.forkOfflineThread({ headers, payload }).pipe(
+              Effect.map(Result.succeed),
+              Effect.catchTags({
+                MeshContinuationError: (error) => Effect.succeed(Result.fail(error)),
+              }),
+            ),
+        }).pipe(Effect.flatMap(Effect.fromResult)),
+    }),
+    replicatedThread: createEnvironmentQueryAtomFamily(runtime, {
+      label: "environment-data:checkpoint:replicated-thread",
+      staleTimeMs: 5_000,
+      execute: (input: { readonly originEnvironmentId: EnvironmentId; readonly threadId: ThreadId }) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "meshContinuation",
+          method: "GET",
+          url: (urls) =>
+            urls.replicatedThreadSnapshot({
+              params: { environmentId: input.originEnvironmentId, threadId: input.threadId },
+            }),
+          timeoutMs: metadataTimeoutMs,
+          request: ({ client, headers }) =>
+            client.replicatedThreadSnapshot({
+              headers,
+              params: { environmentId: input.originEnvironmentId, threadId: input.threadId },
+            }),
         }),
     }),
   };

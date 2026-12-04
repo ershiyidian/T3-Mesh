@@ -556,4 +556,48 @@ describe("DesktopBackendPool", () => {
       );
     }),
   );
+
+  it.effect(
+    "attaches to an external serviceManaged daemon without spawning or killing its PID on UI stop",
+    () =>
+      Effect.gen(function* () {
+        const ready = yield* Deferred.make<void>();
+        const attachedConfig: DesktopBackendStartConfig = {
+          ...runningConfig,
+          attachTarget: {
+            pid: process.pid,
+            httpBaseUrl: new URL("http://127.0.0.1:3773"),
+          },
+        };
+        yield* Effect.gen(function* () {
+          const primary = yield* (yield* DesktopBackendPool.DesktopBackendPool).primary;
+          yield* primary.start;
+          yield* Deferred.await(ready);
+          const snapWhileAttached = yield* primary.snapshot;
+          assert.isTrue(snapWhileAttached.ready);
+          assert.deepEqual(snapWhileAttached.activePid, Option.some(process.pid));
+
+          // Simulating UI window close / stopAllPoolInstances must detach cleanly without spawning or killing process.pid.
+          yield* primary.stop();
+          const snapAfterStop = yield* primary.snapshot;
+          assert.isFalse(snapAfterStop.ready);
+          assert.isFalse(snapAfterStop.desiredRunning);
+        }).pipe(
+          Effect.provide(
+            layerPool(Ref.makeUnsafe("Windows"), {
+              config: attachedConfig,
+              spawner: ChildProcessSpawner.make(() =>
+                Effect.die("must not spawn child process when attaching to external daemon"),
+              ),
+              httpClient: HttpClient.make((request) =>
+                Effect.succeed(
+                  HttpClientResponse.fromWeb(request, new Response(null, { status: 200 })),
+                ),
+              ),
+              onReady: Deferred.succeed(ready, undefined).pipe(Effect.asVoid),
+            }),
+          ),
+        );
+      }),
+  );
 });

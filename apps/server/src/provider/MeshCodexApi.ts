@@ -11,12 +11,21 @@ import {
   type MeshCodexApiUpdate,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { CompactEncrypt, compactDecrypt } from "jose";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  listKnownMeshCodexRecipients,
+  publishMeshCodexRecipient,
+  onNatsMeshReady,
+  publishSealedCodexEnvelopes,
+  setMeshCodexEnvelopeInstallHandler,
+} from "../mesh/NatsMeshPlane.ts";
 
 const KEY_FILE = "mesh-codex-api-recipient";
 const PREFIX = "t3mesh-jwe:";
@@ -187,16 +196,58 @@ const save = Effect.fn("MeshCodexApi.save")(function* (next?: { baseUrl: string;
     .pipe(Effect.mapError(() => failure("Could not save Codex API settings on this device.")));
 });
 
+export const remove = Effect.fn("MeshCodexApi.remove")(function* () {
+  yield* save();
+});
+
+export const publishRecipientToCluster = Effect.fn("MeshCodexApi.publishRecipientToCluster")(function* (
+  environmentId: EnvironmentId,
+) {
+  const rec = yield* recipient(environmentId);
+  publishMeshCodexRecipient(rec.environmentId, rec.publicKey);
+  return rec;
+});
+
+const syncUpdatedCredentialsToCluster = Effect.fn("MeshCodexApi.syncUpdatedCredentialsToCluster")(function* (
+  environmentId: EnvironmentId,
+  baseUrl: string,
+  apiKey: string,
+) {
+  const peers = listKnownMeshCodexRecipients().filter((p) => p.environmentId !== environmentId);
+  if (peers.length === 0) return;
+  const envelopes: Record<string, string> = {};
+  for (const peer of peers) {
+    const sealed = yield* encrypt(
+      { environmentId: EnvironmentId.make(peer.environmentId), publicKey: peer.publicKey },
+      baseUrl,
+      apiKey,
+    ).pipe(Effect.option);
+    if (Option.isSome(sealed)) {
+      envelopes[peer.environmentId] = sealed.value;
+    }
+  }
+  if (Object.keys(envelopes).length > 0) {
+    publishSealedCodexEnvelopes(environmentId, envelopes);
+  }
+});
+
 export const update = Effect.fn("MeshCodexApi.update")(function* (
   environmentId: EnvironmentId,
   input: MeshCodexApiUpdate,
 ) {
-  if (input.operation === "remove") return yield* save();
+  if (input.operation === "remove") {
+    yield* save();
+    publishSealedCodexEnvelopes(environmentId, null);
+    return;
+  }
   const baseUrl = normalizeCodexApiBaseUrl(input.baseUrl);
   if (!baseUrl) return yield* failure("Enter a valid Codex API base URL.");
   const target = yield* recipient(environmentId);
-  const sealed = yield* encrypt(target, baseUrl, Redacted.value(input.apiKey));
+  const apiKey = Redacted.value(input.apiKey);
+  const sealed = yield* encrypt(target, baseUrl, apiKey);
   yield* save({ baseUrl, sealed });
+  publishMeshCodexRecipient(target.environmentId, target.publicKey);
+  yield* syncUpdatedCredentialsToCluster(environmentId, baseUrl, apiKey).pipe(Effect.ignore);
 });
 
 export const install = Effect.fn("MeshCodexApi.install")(function* (
@@ -208,3 +259,42 @@ export const install = Effect.fn("MeshCodexApi.install")(function* (
   if (!baseUrl) return yield* invalidCredential();
   yield* save({ baseUrl, sealed });
 });
+
+export const layerClusterAutoSync = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+    const services = yield* Effect.context<
+      | ServerEnvironment.ServerEnvironment
+      | ServerSecretStore.ServerSecretStore
+      | ServerSettings.ServerSettingsService
+    >();
+    const runFork = Effect.runForkWith(services);
+    const publishOwn = () => {
+      runFork(
+        serverEnvironment.getDescriptor.pipe(
+          Effect.flatMap(({ environmentId }) => publishRecipientToCluster(environmentId)),
+          Effect.ignore,
+        ),
+      );
+    };
+    const offReady = onNatsMeshReady(() => {
+      publishOwn();
+    });
+    setMeshCodexEnvelopeInstallHandler((sealed) => {
+      runFork(
+        serverEnvironment.getDescriptor.pipe(
+          Effect.flatMap(({ environmentId }) =>
+            sealed === null ? remove() : install(environmentId, { sealed }),
+          ),
+          Effect.ignore,
+        ),
+      );
+    });
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        offReady();
+        setMeshCodexEnvelopeInstallHandler(null);
+      }),
+    );
+  }),
+);

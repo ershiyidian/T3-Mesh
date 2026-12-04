@@ -25,6 +25,7 @@ export const MeshContinuationManifest = Schema.Struct({
       base: Schema.String.check(Schema.isPattern(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/u)),
     }),
   ),
+  nonGitWorkspace: Schema.optional(Schema.Boolean),
 });
 export type MeshContinuationManifest = typeof MeshContinuationManifest.Type;
 
@@ -80,6 +81,23 @@ export const MeshCheckpointBackupRestoreInput = Schema.Struct({
   projectId: ProjectId,
 });
 export type MeshCheckpointBackupRestoreInput = typeof MeshCheckpointBackupRestoreInput.Type;
+
+export const MeshOfflineThreadForkInput = Schema.Struct({
+  originEnvironmentId: EnvironmentId,
+  sourceThreadId: ThreadId,
+  projectId: ProjectId,
+  modelSelection: Schema.optional(ModelSelection),
+  prompt: Schema.optional(TrimmedNonEmptyString),
+  fenceSourceThread: Schema.optional(Schema.Boolean),
+});
+export type MeshOfflineThreadForkInput = typeof MeshOfflineThreadForkInput.Type;
+
+export const MeshOfflineThreadForkResult = Schema.Struct({
+  threadId: ThreadId,
+  ownerEpoch: Schema.Int,
+  replicatedMessageCount: Schema.Int,
+});
+export type MeshOfflineThreadForkResult = typeof MeshOfflineThreadForkResult.Type;
 
 export class MeshContinuationError extends Schema.TaggedError<MeshContinuationError>()(
   "MeshContinuationError",

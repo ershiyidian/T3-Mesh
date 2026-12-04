@@ -492,6 +492,9 @@ const SIGNING_SECRET_NAME = "server-signing-key";
 const DEFAULT_SESSION_TTL = Duration.days(30);
 const DEFAULT_WEBSOCKET_TOKEN_TTL = Duration.minutes(5);
 
+const isSyntheticEphemeralSessionId = (sessionId: AuthSessionId): boolean =>
+  sessionId === "local-loopback-session" || sessionId.startsWith("mesh-delegated:");
+
 const SessionClaims = Schema.Struct({
   v: Schema.Literals([1, 2]),
   kind: Schema.Literal("session"),
@@ -647,6 +650,9 @@ const make = Effect.gen(function* () {
   });
 
   const markConnected: SessionStore["Service"]["markConnected"] = (sessionId) =>
+    isSyntheticEphemeralSessionId(sessionId)
+      ? Effect.void
+      :
     Ref.modify(connectedSessionsRef, (current) => {
       const next = new Map(current);
       const wasDisconnected = !next.has(sessionId);
@@ -681,6 +687,9 @@ const make = Effect.gen(function* () {
     );
 
   const markDisconnected: SessionStore["Service"]["markDisconnected"] = (sessionId) =>
+    isSyntheticEphemeralSessionId(sessionId)
+      ? Effect.void
+      :
     Ref.update(connectedSessionsRef, (current) => {
       const next = new Map(current);
       const remaining = (next.get(sessionId) ?? 0) - 1;
@@ -1118,6 +1127,20 @@ const make = Effect.gen(function* () {
       });
     }
 
+    if (claims.sid === "local-loopback-session") {
+      return {
+        sessionId: claims.sid,
+        token,
+        method: "browser-session-cookie",
+        client: createDefaultClientMetadata(),
+        expiresAt: REUSABLE_DEV_SESSION_EXPIRES_AT,
+        subject: "local-loopback",
+        scopes: AuthAdministrativeClientScopes,
+        ...(claims.aud ? { audience: claims.aud } : {}),
+        ...(claims.jkt ? { proofKeyThumbprint: claims.jkt } : {}),
+      } satisfies VerifiedWebSocketTicket;
+    }
+
     const row = yield* authSessions
       .getById({ sessionId: claims.sid })
       .pipe(
@@ -1261,7 +1284,7 @@ const make = Effect.gen(function* () {
     sessionId: AuthSessionId,
     proofKeyThumbprint?: string,
   ) {
-    if (sessionId === "local-loopback-session") {
+    if (isSyntheticEphemeralSessionId(sessionId)) {
       return yield* Effect.never;
     }
     return yield* Effect.scoped(

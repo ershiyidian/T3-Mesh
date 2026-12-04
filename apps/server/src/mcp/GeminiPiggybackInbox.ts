@@ -33,6 +33,8 @@ export interface PendingSubagentUpdate {
   readonly title: string;
   readonly status: string;
   readonly output: string;
+  readonly childThreadId?: string;
+  readonly runId?: string;
   readonly createdAt: number;
 }
 
@@ -66,6 +68,37 @@ const inboxByThread = new Map<string, Array<InboxItem>>();
 const returnedSteersByThread = new Map<string, Array<PendingUserSteer>>();
 const progressNotesByThread = new Map<string, Array<UserProgressNote>>();
 const idleWakeTimersByThread = new Map<string, ReturnType<typeof setTimeout>>();
+const consumedSubagentKeysByThread = new Map<string, Set<string>>();
+
+const MAX_CONSUMED_KEYS_PER_THREAD = 256;
+
+function recordConsumedKey(parentThreadId: string, key: string): void {
+  let set = consumedSubagentKeysByThread.get(parentThreadId);
+  if (!set) {
+    set = new Set<string>();
+    consumedSubagentKeysByThread.set(parentThreadId, set);
+  }
+  set.add(key);
+  if (set.size > MAX_CONSUMED_KEYS_PER_THREAD) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+}
+
+function isSubagentUpdateConsumed(
+  parentThreadId: string,
+  entry: { readonly taskId: string; readonly childThreadId?: string; readonly runId?: string },
+): boolean {
+  const set = consumedSubagentKeysByThread.get(parentThreadId);
+  if (!set || set.size === 0) return false;
+  if (entry.runId) {
+    if (set.has(`run:${entry.runId}`)) return true;
+    if (entry.childThreadId && set.has(`thread-run:${entry.childThreadId}:${entry.runId}`)) {
+      return true;
+    }
+  }
+  return set.has(`task:${entry.taskId}`);
+}
 
 let idleWakeHandler: IdleSubagentWakeHandler | null = null;
 let idleWakeGraceMs = DEFAULT_IDLE_WAKE_GRACE_MS;
@@ -245,13 +278,84 @@ export function enqueueSubagentResult(
   parentThreadId: string,
   entry: Omit<PendingSubagentUpdate, "kind" | "createdAt">,
 ): void {
+  if (isSubagentUpdateConsumed(parentThreadId, entry)) {
+    return;
+  }
   const list = inboxByThread.get(parentThreadId) ?? [];
+  // Deduplicate identical (taskId, runId) entries already queued in the inbox.
+  const duplicate = list.some(
+    (existing) =>
+      existing.kind === "subagent" &&
+      existing.taskId === entry.taskId &&
+      (entry.runId === undefined || existing.runId === entry.runId),
+  );
+  if (duplicate) return;
   list.push({ ...entry, kind: "subagent", createdAt: Date.now() });
   inboxByThread.set(parentThreadId, list);
   persistInbox();
   if (!activeThreads.has(parentThreadId)) {
     scheduleIdleWakeIfNeeded(parentThreadId);
   }
+}
+
+/**
+ * Marks a subagent's terminal output as already consumed by the parent thread
+ * (e.g. via `t3_delegate_status` or `t3_thread_read`), purging any queued duplicate
+ * from `inboxByThread`, cancelling idle wake timers if no unconsumed subagent updates
+ * remain, and suppressing late watcher enqueues for the same run/task.
+ */
+export function acknowledgeConsumedSubagentResult(
+  parentThreadId: string,
+  input: {
+    readonly taskIds?: ReadonlyArray<string>;
+    readonly childThreadId?: string;
+    readonly runId?: string;
+  },
+): number {
+  const taskIdSet = new Set(
+    (input.taskIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
+  );
+  if (input.runId) {
+    recordConsumedKey(parentThreadId, `run:${input.runId}`);
+    if (input.childThreadId) {
+      recordConsumedKey(parentThreadId, `thread-run:${input.childThreadId}:${input.runId}`);
+    }
+  } else {
+    for (const taskId of taskIdSet) {
+      recordConsumedKey(parentThreadId, `task:${taskId}`);
+    }
+  }
+
+  const existing = inboxByThread.get(parentThreadId);
+  if (!existing || existing.length === 0) return 0;
+  let removed = 0;
+  const remaining: Array<InboxItem> = [];
+  for (const item of existing) {
+    const matches =
+      item.kind === "subagent" &&
+      ((input.runId !== undefined && item.runId !== undefined && item.runId === input.runId) ||
+        taskIdSet.has(item.taskId) ||
+        (input.childThreadId !== undefined &&
+          (item.childThreadId === input.childThreadId || item.taskId === input.childThreadId) &&
+          (input.runId === undefined || item.runId === undefined || item.runId === input.runId)));
+    if (matches) {
+      removed += 1;
+    } else {
+      remaining.push(item);
+    }
+  }
+  if (removed > 0) {
+    if (remaining.length === 0) {
+      inboxByThread.delete(parentThreadId);
+    } else {
+      inboxByThread.set(parentThreadId, remaining);
+    }
+    persistInbox();
+  }
+  if (!remaining.some((item) => item.kind === "subagent")) {
+    cancelPendingIdleWake(parentThreadId);
+  }
+  return removed;
 }
 
 export function enqueueUserSteer(
@@ -367,6 +471,7 @@ export function resetGeminiPiggybackStateForTests(): void {
   inboxByThread.clear();
   returnedSteersByThread.clear();
   progressNotesByThread.clear();
+  consumedSubagentKeysByThread.clear();
   idleWakeHandler = null;
   idleWakeGraceMs = DEFAULT_IDLE_WAKE_GRACE_MS;
   persistencePath = null;

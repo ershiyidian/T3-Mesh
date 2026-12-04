@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   createAndroidShellNativeHost,
+  createAndroidShellSettings,
+  getAndroidShellSettings,
   getNativeHost,
   resetNativeHostForTests,
   type T3AndroidRawBridge,
@@ -52,6 +54,13 @@ function makeRawAndroidBridge(overrides?: Partial<T3AndroidRawBridge>): T3Androi
         environmentId: "env-1",
         deviceId: "xiaomi-pad-6s-pro",
       }),
+    getEdgeServiceStatusJson: () => JSON.stringify({ enabled: true, running: true, gatewayUrl: "https://t3.example.com", preferRemoteWebUi: false }),
+    setEdgeServiceEnabled: vi.fn(),
+    getGatewayPoolJson: () => JSON.stringify([{ label: "Gateway A", baseUrl: "https://t3.example.com" }]),
+    getPushChannelStatusJson: () => JSON.stringify({ registered: true, endpoint: "https://push.example.com" }),
+    requestIgnoreBatteryOptimizations: vi.fn(() => true),
+    setPreferRemoteWebUi: vi.fn(),
+    registerUnifiedPush: vi.fn(() => true),
     ...overrides,
   };
 }
@@ -88,5 +97,17 @@ describe("web nativeHost adapter", () => {
   it("falls back to browser host when no native bridge is injected", () => {
     const host = getNativeHost();
     expect(host.info.hostKind).toBe("browser");
+  });
+
+  it("exposes Android background-service controls through the host adapter", () => {
+    const raw = makeRawAndroidBridge();
+    const settings = createAndroidShellSettings(raw);
+    expect(settings?.getEdgeServiceStatus()?.running).toBe(true);
+    expect(settings?.getGatewayPool()).toHaveLength(1);
+    expect(settings?.getPushChannelStatus()?.registered).toBe(true);
+    expect(settings?.requestIgnoreBatteryOptimizations()).toBe(true);
+    expect(settings?.registerUnifiedPush()).toBe(true);
+    settings?.setEdgeServiceEnabled(false);
+    expect(raw.setEdgeServiceEnabled).toHaveBeenCalledWith(false);
   });
 });

@@ -25,7 +25,7 @@ export type HomeOwner = typeof HomeOwnerRuntimeState.Type;
 const decodeHomeOwner = Schema.decodeUnknownOption(Schema.fromJsonString(HomeOwnerRuntimeState));
 
 /** Signal 0 only probes existence; EPERM still means alive. */
-const isProcessAlive = (pid: number): boolean => {
+export const isProcessAlive = (pid: number): boolean => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -39,7 +39,7 @@ const isProcessAlive = (pid: number): boolean => {
  * Whether a server holds the T3 home's ownership lock (an exclusive transaction on
  * `server-owner.sqlite`). A read-only read is refused with SQLITE_BUSY only while it is held.
  */
-const isHomeOwnershipLocked = Effect.fn("DesktopHomeOwner.isHomeOwnershipLocked")(function* () {
+export const isHomeOwnershipLocked = Effect.fn("DesktopHomeOwner.isHomeOwnershipLocked")(function* () {
   const path = yield* Path.Path;
   const { stateDir } = yield* DesktopEnvironment.DesktopEnvironment;
   const lockPath = path.join(stateDir, "server-owner.sqlite");
@@ -88,6 +88,23 @@ export const readLiveHomeOwner = Effect.fn("DesktopHomeOwner.readLiveHomeOwner")
     .pipe(Effect.option);
   return Option.flatMap(raw, decodeHomeOwner).pipe(
     Option.filter((owner) => isProcessAlive(owner.pid)),
+  );
+});
+
+/**
+ * Probes whether a live local T3 daemon (`bootService` / `serviceManaged` or detached daemon)
+ * currently holds the T3 home ownership lock AND publishes a valid `server-runtime.json` port,
+ * allowing Electron UI windows to attach seamlessly instead of failing with a lock conflict.
+ */
+export const findAttachableLiveHomeOwner = Effect.fn(
+  "DesktopHomeOwner.findAttachableLiveHomeOwner",
+)(function* () {
+  const locked = yield* isHomeOwnershipLocked();
+  if (!locked) {
+    return Option.none<HomeOwner>();
+  }
+  return yield* readLiveHomeOwner().pipe(
+    Effect.map(Option.filter((owner) => owner.port >= 1 && owner.port <= 65_535)),
   );
 });
 

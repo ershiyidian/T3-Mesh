@@ -183,6 +183,7 @@ import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErr
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import { buildMeshNodeRegistry, buildProviderRoutes } from "./mesh/MeshNodeRegistry.ts";
 import { mergeMeshShellSnapshots } from "./mesh/MeshShellAggregator.ts";
+import * as MeshEventReplication from "./mesh/MeshEventReplication.ts";
 import {
   fetchMeshPeerProviderCatalogs,
   fetchMeshPeerShellSnapshots,
@@ -1475,6 +1476,9 @@ export const layerWsRpc = (
       const secretResolver = yield* SecretResolver.SecretResolver;
       const peerLinks = yield* PeerLinks.PeerLinks;
       const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
+      const meshReplicationOption = yield* Effect.serviceOption(
+        MeshEventReplication.MeshEventReplication,
+      );
       const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
       const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
       const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
@@ -1894,6 +1898,102 @@ export const layerWsRpc = (
 
       const mutateProject = Effect.fn("ws.projects.mutate")(function* (mutation: ProjectMutation) {
         return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
+      });
+
+      const computeMeshViewSnapshot = Effect.fn("Ws.computeMeshViewSnapshot")(function* (
+        includeArchived: boolean | undefined,
+      ) {
+        const environment = yield* serverEnvironment.getDescriptor;
+        const [active, archived, projectShells] = yield* Effect.all([
+          threadManagement.getShellSnapshot({ location: "active" }),
+          threadManagement.getShellSnapshot({ location: "archive" }),
+          projectService.listShells(),
+        ]).pipe(
+          Effect.mapError(
+            (cause) =>
+              new MeshControlPlaneError({
+                reason: "unavailable",
+                message: `Could not read the local shell snapshot: ${String(cause)}`,
+                environmentId: environment.environmentId,
+              }),
+          ),
+        );
+        const localSnapshot: OrchestrationV2ShellSnapshot = {
+          ...active,
+          snapshotSequence: Math.max(active.snapshotSequence, archived.snapshotSequence),
+          projects: projectShells,
+          archivedThreads: includeArchived === false ? [] : archived.threads,
+        };
+        const links = yield* peerLinks.list.pipe(
+          Effect.mapError(
+            (cause) =>
+              new MeshControlPlaneError({ reason: "unavailable", message: cause.message }),
+          ),
+        );
+        const peer = yield* PeerMcpClient.PeerMcpClient;
+        const natsStatus = NatsMeshPlane.getNatsMeshStatus();
+        const natsOnlineIds = new Set<EnvironmentId>(
+          natsStatus.onlineNodes
+            .map((node) => EnvironmentId.make(node.nodeId))
+            .filter((id) => id !== environment.environmentId),
+        );
+        const remote = yield* fetchMeshPeerShellSnapshots({
+          links,
+          peer,
+          includeArchived: includeArchived !== false,
+          selfEnvironmentId: environment.environmentId,
+          discoveredEnvironmentIds: [...natsOnlineIds],
+        });
+        if (Option.isSome(meshReplicationOption)) {
+          yield* Effect.forEach(
+            remote.snapshots,
+            ({ environmentId: peerEnvId, snapshot }) =>
+              meshReplicationOption.value
+                .hydratePeerSnapshot({ originEnvironmentId: peerEnvId, snapshot })
+                .pipe(Effect.ignore),
+            { concurrency: 4, discard: true },
+          );
+        }
+        const directFetchedIds = [
+          environment.environmentId,
+          ...remote.snapshots.map((item) => item.environmentId),
+        ];
+        const allReplicatedSnapshots = Option.isSome(meshReplicationOption)
+          ? yield* meshReplicationOption.value
+              .readAllCachedShellSnapshots(directFetchedIds)
+              .pipe(
+                Effect.map((cached) =>
+                  includeArchived === false
+                    ? cached.map((entry) => ({
+                        ...entry,
+                        snapshot: { ...entry.snapshot, archivedThreads: [] },
+                      }))
+                    : cached,
+                ),
+                Effect.orElseSucceed(() => []),
+              )
+          : [];
+        const liveReplicatedSources = allReplicatedSnapshots.filter((entry) =>
+          natsOnlineIds.has(entry.environmentId),
+        );
+        const liveReplicatedIds = new Set<EnvironmentId>(
+          liveReplicatedSources.map((entry) => entry.environmentId),
+        );
+        const offlineCachedSnapshots = allReplicatedSnapshots.filter(
+          (entry) => !liveReplicatedIds.has(entry.environmentId),
+        );
+        const sources = [
+          { environmentId: environment.environmentId, snapshot: localSnapshot },
+          ...remote.snapshots,
+          ...liveReplicatedSources,
+        ];
+        const observedAt = yield* Clock.currentTimeMillis;
+        return mergeMeshShellSnapshots(
+          sources,
+          observedAt,
+          remote.unavailableEnvironments.filter((envId) => !liveReplicatedIds.has(envId)),
+          offlineCachedSnapshots,
+        );
       });
 
       const handlers = ServerWsRpcGroup.of({
@@ -2742,49 +2842,39 @@ export const layerWsRpc = (
         [WS_METHODS.meshViewSnapshot]: Effect.fn("Ws.meshViewSnapshot")(function* ({
           includeArchived,
         }) {
-          const environment = yield* serverEnvironment.getDescriptor;
-          const [active, archived, projectShells] = yield* Effect.all([
-            threadManagement.getShellSnapshot({ location: "active" }),
-            threadManagement.getShellSnapshot({ location: "archive" }),
-            projectService.listShells(),
-          ]).pipe(
-            Effect.mapError((cause) =>
-              new MeshControlPlaneError({
-                reason: "unavailable",
-                message: `Could not read the local shell snapshot: ${String(cause)}`,
-                environmentId: environment.environmentId,
-              }),
-            ),
-          );
-          const localSnapshot: OrchestrationV2ShellSnapshot = {
-            ...active,
-            snapshotSequence: Math.max(active.snapshotSequence, archived.snapshotSequence),
-            projects: projectShells,
-            archivedThreads: includeArchived === false ? [] : archived.threads,
-          };
-          const links = yield* peerLinks.list.pipe(
-            Effect.mapError((cause) =>
-              new MeshControlPlaneError({ reason: "unavailable", message: cause.message }),
-            ),
-          );
-          const peer = yield* PeerMcpClient.PeerMcpClient;
-          const natsStatus = NatsMeshPlane.getNatsMeshStatus();
-          const remote = yield* fetchMeshPeerShellSnapshots({
-            links,
-            peer,
-            includeArchived: includeArchived !== false,
-            selfEnvironmentId: environment.environmentId,
-            discoveredEnvironmentIds: natsStatus.onlineNodes
-              .map((node) => EnvironmentId.make(node.nodeId))
-              .filter((id) => id !== environment.environmentId),
-          });
-          const sources = [
-            { environmentId: environment.environmentId, snapshot: localSnapshot },
-            ...remote.snapshots,
-          ];
-          const observedAt = yield* Clock.currentTimeMillis;
-          return mergeMeshShellSnapshots(sources, observedAt, remote.unavailableEnvironments);
+          return yield* computeMeshViewSnapshot(includeArchived);
         }),
+        [WS_METHODS.subscribeMeshView]: ({ includeArchived }) =>
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const initial = yield* computeMeshViewSnapshot(includeArchived);
+              let lastRevision = initial.revision;
+              const localChanges = applicationEvents.streamApplicationEvents().pipe(
+                Stream.map(() => undefined),
+                Stream.catch(() => Stream.empty),
+              );
+              const remoteChanges = Option.isSome(meshReplicationOption)
+                ? meshReplicationOption.value.changes.pipe(Stream.map(() => undefined))
+                : Stream.empty;
+              const presencePulse = Stream.tick("3 seconds").pipe(
+                Stream.drop(1),
+                Stream.as(undefined),
+              );
+              const updates = Stream.mergeAll(
+                [localChanges, remoteChanges, presencePulse],
+                { concurrency: "unbounded" },
+              ).pipe(
+                Stream.debounce("50 millis"),
+                Stream.mapEffect(() => computeMeshViewSnapshot(includeArchived)),
+                Stream.filter((snapshot) => {
+                  if (snapshot.revision === lastRevision) return false;
+                  lastRevision = snapshot.revision;
+                  return true;
+                }),
+              );
+              return Stream.concat(Stream.make(initial), updates);
+            }),
+          ),
         [WS_METHODS.meshProviderCatalogList]: Effect.fn("Ws.meshProviderCatalogList")(function* ({
           project,
         }) {
@@ -3779,6 +3869,9 @@ export const layer = Layer.unwrap(
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerMcpClient = yield* PeerMcpClient.PeerMcpClient;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
+    const meshReplication = yield* Effect.serviceOption(
+      MeshEventReplication.MeshEventReplication,
+    );
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
       "GET",
@@ -3810,7 +3903,10 @@ export const layer = Layer.unwrap(
           ),
         );
         // Desktop bootstrap sessions connect to their own backend, including same-machine WSL.
-        if (session.subject === "desktop-bootstrap") {
+        if (
+          session.subject === "desktop-bootstrap" ||
+          session.subject.startsWith("mesh-delegated:")
+        ) {
           delete NodeHttpServerRequest.toIncomingMessage(request).headers[
             "sec-websocket-extensions"
           ];
@@ -3854,6 +3950,16 @@ export const layer = Layer.unwrap(
               Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
               Layer.provide(Layer.succeed(PeerMcpClient.PeerMcpClient, peerMcpClient)),
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
+              (layer) =>
+                Option.isSome(meshReplication)
+                  ? Layer.provide(
+                      layer,
+                      Layer.succeed(
+                        MeshEventReplication.MeshEventReplication,
+                        meshReplication.value,
+                      ),
+                    )
+                  : layer,
               Layer.provide(
                 SourceControlDiscovery.layer.pipe(
                   Layer.provide(

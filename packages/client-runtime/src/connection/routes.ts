@@ -116,6 +116,21 @@ export function connectionRouteKind(route: ConnectionRoute): ConnectionRouteKind
  * a network change, so an answer from it is not kept.
  */
 export function routeKeepsItsHost(route: ConnectionRoute): boolean {
+  const profile = Option.getOrNull(route.profile);
+  if (profile?._tag === "BearerConnectionProfile" && profile.authorization === "mesh-gateway") {
+    try {
+      const target = new URL(profile.httpBaseUrl);
+      const sameOrigin =
+        typeof globalThis.location !== "undefined" && target.origin === globalThis.location.origin;
+      return (
+        target.protocol === "https:" ||
+        sameOrigin ||
+        directAddressKind(target.hostname) === "loopback"
+      );
+    } catch {
+      return false;
+    }
+  }
   if (routeHttpBaseUrl(route)?.startsWith("https:") === true) return true;
   return connectionRouteKind(route) === "loopback";
 }
@@ -192,6 +207,10 @@ const T3_CONNECT_NAME = "T3 Connect";
 
 /** The route's label in English. Display sites use `connectionRouteLabelText`. */
 export function connectionRouteLabel(route: ConnectionRoute): string {
+  const profile = Option.getOrNull(route.profile);
+  if (profile?._tag === "BearerConnectionProfile" && profile.authorization === "mesh-gateway") {
+    return "Mesh gateway";
+  }
   switch (connectionRouteKind(route)) {
     case "relay":
       return T3_CONNECT_NAME;
@@ -384,7 +403,11 @@ export function sendsTokenInClear(
   tailscale?: boolean,
 ): boolean {
   const profile = Option.getOrNull(route.profile);
-  if (profile?._tag !== "BearerConnectionProfile" || profile.authorization === "t3-connect") {
+  if (
+    profile?._tag !== "BearerConnectionProfile" ||
+    profile.authorization === "t3-connect" ||
+    profile.authorization === "mesh-gateway"
+  ) {
     return false;
   }
   if ((tailscale ?? profile.network === "tailscale") || !profile.httpBaseUrl.startsWith("http:")) {

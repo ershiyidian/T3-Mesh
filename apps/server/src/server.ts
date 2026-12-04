@@ -98,6 +98,7 @@ import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as MeshProviderRemoteClient from "./mesh/MeshProviderRemoteClient.ts";
 import * as MeshProviderRouter from "./mesh/MeshProviderRouter.ts";
+import * as EasyTierSupervisor from "./mesh/EasyTierSupervisor.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as DeviceService from "./device/DeviceService.ts";
@@ -143,6 +144,8 @@ import * as WorkspaceTransferHttp from "./workspace/WorkspaceTransferHttp.ts";
 import * as MeshContinuation from "./mesh/MeshContinuationService.ts";
 import * as MeshContinuationHttp from "./mesh/http.ts";
 import * as MeshCheckpointBackups from "./mesh/MeshCheckpointBackups.ts";
+import * as MeshEventReplication from "./mesh/MeshEventReplication.ts";
+import * as MeshGatewayProxy from "./mesh/MeshGatewayProxy.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as VcsAutomaticFetchInterval from "./vcs/VcsAutomaticFetchInterval.ts";
@@ -169,6 +172,7 @@ import * as AuthHttp from "./auth/http.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as CodexManagedTokenBroker from "./provider/CodexManagedTokenBroker.ts";
+import * as MeshCodexApi from "./provider/MeshCodexApi.ts";
 import * as WebhookRoute from "./scheduledTasks/webhookRoute.ts";
 import * as RelayDeliveryProof from "./scheduledTasks/RelayDeliveryProof.ts";
 import * as HeldHooksWaker from "./relay/HeldHooksWaker.ts";
@@ -738,6 +742,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   layerProviderInstallationRefresh,
   ProviderInstallation.layer,
   ReplayMarkers.layer,
+  MeshEventReplication.layer.pipe(Layer.provide(layerServerEnvironment)),
+  MeshCodexApi.layerClusterAutoSync.pipe(
+    Layer.provide(layerServerEnvironment),
+    Layer.provide(ServerSecretStore.layer),
+    Layer.provide(layerServerSettings),
+  ),
   Layer.effectDiscard(ProjectSettingsOverrideSweep.sweep),
 ).pipe(
   Layer.provideMerge(layerOrchestrationApplication),
@@ -880,6 +890,7 @@ const layerMakeRoutes = Layer.mergeAll(
     DeviceHubProxy.layer,
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
+    MeshGatewayProxy.layer,
     ServerHttp.layerMeshProviderRemoteHost,
     ServerHttp.layerMeshMediaHost,
     ServerHttp.layerStaticAndDevRoute,
@@ -1400,6 +1411,7 @@ const layerMakeServer = Layer.unwrap(
       layerRuntimeState.pipe(Layer.provide(layerLauncher)),
       layerTailscaleServe,
       layerCloudDesiredLinkReconcile,
+      EasyTierSupervisor.layer,
       HeapSnapshot.layer,
     );
 
