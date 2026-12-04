@@ -136,6 +136,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const branchToolbarProps = {
     showGitControls: effectiveIsGitRepo,
     environmentId: effectiveEnvironmentId,
+    threadOwnerEnvironmentId: props.environmentId,
     threadId: props.threadId,
     projectId: effectiveProjectId,
     worktreePath: useRemotePrimary ? null : props.worktreePath,
@@ -319,10 +320,8 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                         showChanges={visible.changes}
                         gitCwd={effectiveGitCwd}
                         workspaceMutationId={props.workspaceMutationId}
-                        activeThreadRef={{
-                          environmentId: effectiveEnvironmentId,
-                          threadId: props.threadId,
-                        }}
+                        workspaceEnvironmentId={effectiveEnvironmentId}
+                        activeThreadRef={activeThreadRef}
                         {...(props.draftId ? { draftId: props.draftId } : {})}
                         {...(props.onOpenChanges ? { onOpenChanges: props.onOpenChanges } : {})}
                       />

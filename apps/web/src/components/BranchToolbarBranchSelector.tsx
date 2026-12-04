@@ -12,6 +12,7 @@ import {
   AuthSourceControlWriteScope,
   type ContextMenuItem,
   type EnvironmentId,
+  type ScopedProjectRef,
   type VcsRef,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -88,6 +89,8 @@ interface BranchToolbarBranchSelectorProps {
   className?: string;
   displayMode?: "toolbar" | "panel";
   environmentId: EnvironmentId;
+  threadOwnerEnvironmentId?: EnvironmentId;
+  projectOverride?: ScopedProjectRef;
   threadId: ThreadId;
   draftId?: DraftId;
   envLocked: boolean;
@@ -112,6 +115,8 @@ export function BranchToolbarBranchSelector({
   className,
   displayMode = "toolbar",
   environmentId,
+  threadOwnerEnvironmentId,
+  projectOverride,
   threadId,
   draftId,
   envLocked,
@@ -127,7 +132,9 @@ export function BranchToolbarBranchSelector({
   const messages = useMessages();
   const composerFloatingLayerProps = useComposerMenuProps();
   const canWriteSourceControl = useEnvironmentScope(environmentId, AuthSourceControlWriteScope);
-  const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
+  const ownerEnvironmentId = threadOwnerEnvironmentId ?? environmentId;
+  const isCrossEnvironmentWorkspace = ownerEnvironmentId !== environmentId;
+  const canOperateThread = useEnvironmentScope(ownerEnvironmentId, AuthOrchestrationOperateScope);
   const stopThreadSession = useAtomCommand(threadEnvironment.stopSession, "thread session stop");
   const updateThreadMetadata = useAtomCommand(
     threadEnvironment.updateMetadata,
@@ -148,7 +155,7 @@ export function BranchToolbarBranchSelector({
   const createRefMutation = useAtomCommand(vcsEnvironment.createRef, {
     reportFailure: false,
   });
-  const threadRef = scopeThreadRef(environmentId, threadId);
+  const threadRef = scopeThreadRef(ownerEnvironmentId, threadId);
   const serverThread = useQuietThreadShell(threadRef);
   const serverSession = serverThread?.runtime ?? null;
   const draftThread = useComposerDraftStore((store) =>
@@ -156,11 +163,13 @@ export function BranchToolbarBranchSelector({
   );
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
 
-  const activeProjectRef = serverThread
-    ? scopeProjectRef(serverThread.environmentId, serverThread.projectId)
-    : draftThread
-      ? scopeProjectRef(draftThread.environmentId, draftThread.projectId)
-      : null;
+  const activeProjectRef =
+    projectOverride ??
+    (serverThread
+      ? scopeProjectRef(serverThread.environmentId, serverThread.projectId)
+      : draftThread
+        ? scopeProjectRef(draftThread.environmentId, draftThread.projectId)
+        : null);
   const activeProject = useProject(activeProjectRef);
 
   const activeThreadId = serverThread?.id ?? (draftThread ? threadId : undefined);
@@ -170,6 +179,8 @@ export function BranchToolbarBranchSelector({
       : (serverThread?.branch ?? draftThread?.branch ?? null);
   const activeWorktreePath = forceNewWorktree
     ? null
+    : isCrossEnvironmentWorkspace
+      ? null
     : serverThread
       ? serverThread.worktreePath
       : (draftThread?.worktreePath ?? null);
@@ -199,7 +210,7 @@ export function BranchToolbarBranchSelector({
     if (
       !activeThreadId ||
       !activeProject ||
-      (hasServerThread && !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
+      (hasServerThread && !readEnvironmentScope(ownerEnvironmentId, AuthOrchestrationOperateScope))
     )
       return false;
     const latest = readLatestThreadState();
@@ -216,19 +227,19 @@ export function BranchToolbarBranchSelector({
       );
       return false;
     }
-    if (latest.runtime && worktreePath !== latest.worktreePath) {
+    if (!isCrossEnvironmentWorkspace && latest.runtime && worktreePath !== latest.worktreePath) {
       void stopThreadSession({
-        environmentId,
+        environmentId: ownerEnvironmentId,
         input: { threadId: activeThreadId },
       });
     }
     if (hasServerThread) {
       void (automatic ? updateEmptyThreadMetadata : updateThreadMetadata)({
-        environmentId,
+        environmentId: ownerEnvironmentId,
         input: {
           threadId: activeThreadId,
           branch,
-          worktreePath,
+          ...(isCrossEnvironmentWorkspace ? {} : { worktreePath }),
           ...(automatic ? { expectedEmpty: true } : {}),
         },
       }).then((result) => {
@@ -246,10 +257,12 @@ export function BranchToolbarBranchSelector({
     });
     setDraftThreadContext(draftId ?? threadRef, {
       branch,
-      worktreePath,
+      worktreePath: isCrossEnvironmentWorkspace ? (draftThread?.worktreePath ?? null) : worktreePath,
       envMode: nextDraftEnvMode,
       environmentSelection: automatic ? (draftThread?.environmentSelection ?? "auto") : "manual",
-      projectRef: scopeProjectRef(environmentId, activeProject.id),
+      ...(isCrossEnvironmentWorkspace
+        ? {}
+        : { projectRef: scopeProjectRef(environmentId, activeProject.id) }),
     });
     return true;
   };
@@ -428,7 +441,7 @@ export function BranchToolbarBranchSelector({
   const runBranchAction = (action: () => Promise<void>) => {
     if (
       !readEnvironmentScope(environmentId, AuthSourceControlWriteScope) ||
-      (hasServerThread && !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
+      (hasServerThread && !readEnvironmentScope(ownerEnvironmentId, AuthOrchestrationOperateScope))
     ) {
       toastManager.add(
         stackedThreadToast({

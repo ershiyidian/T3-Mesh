@@ -565,13 +565,13 @@ export function meshGatewayRegistration(
   return new BearerConnectionRegistration({
     target: new BearerConnectionTarget({
       environmentId: node.environmentId,
-      label: `${node.label} · Mesh gateway`,
+      label: node.label,
       connectionId,
     }),
     profile: new BearerConnectionProfile({
       connectionId,
       environmentId: node.environmentId,
-      label: `${node.label} · Mesh gateway`,
+      label: node.label,
       httpBaseUrl: gatewayHttpBaseUrl,
       wsBaseUrl: wsUrl.toString(),
       authorization: "mesh-gateway",
@@ -600,7 +600,7 @@ const loadMeshGatewayRegistrations = Effect.fn(
   );
   const response = yield* client.execute(request).pipe(Effect.mapError(() => authError));
   if (response.status < 200 || response.status >= 300) {
-    return [] as ReadonlyArray<PlatformConnectionRegistration>;
+    return yield* authError;
   }
   const payload: unknown = yield* response.json.pipe(Effect.mapError(() => authError));
   if (
@@ -611,7 +611,7 @@ const loadMeshGatewayRegistrations = Effect.fn(
     !("nodes" in payload) ||
     !Array.isArray(payload.nodes)
   ) {
-    return [] as ReadonlyArray<PlatformConnectionRegistration>;
+    return yield* authError;
   }
   return payload.nodes.flatMap((candidate) => {
     if (
@@ -619,7 +619,6 @@ const loadMeshGatewayRegistrations = Effect.fn(
       candidate === null ||
       typeof candidate.environmentId !== "string" ||
       typeof candidate.label !== "string" ||
-      candidate.online !== true ||
       candidate.environmentId === payload.entryEnvironmentId
     ) {
       return [];
@@ -628,7 +627,7 @@ const loadMeshGatewayRegistrations = Effect.fn(
       meshGatewayRegistration(resolved.target.httpBaseUrl, resolved.target.wsBaseUrl, {
         environmentId: candidate.environmentId as EnvironmentId,
         label: candidate.label,
-        online: candidate.online,
+        online: candidate.online === true,
       }),
     ];
   });
@@ -667,6 +666,12 @@ export function primaryRegistrationToRetainAfterTopologyRead(
   topologyRead: PrimaryEnvironmentTargetRead,
 ): CachedPlatformRegistration | undefined {
   return topologyRead._tag === "Failure" ? previous.get(PRIMARY_LOCAL_ENVIRONMENT_ID) : undefined;
+}
+
+export function meshGatewayRegistrationsToRetain(
+  previous: ReadonlyMap<string, CachedPlatformRegistration>,
+): ReadonlyMap<string, CachedPlatformRegistration> {
+  return new Map([...previous].filter(([key]) => key.startsWith("mesh-gateway:")));
 }
 
 export function canReuseCachedPlatformRegistration(
@@ -754,16 +759,35 @@ const layerPlatformConnectionSource = Layer.effect(
       });
     }
     if (isHostedStaticApp()) {
+      const hostedCacheRef = yield* Ref.make(new Map<string, CachedPlatformRegistration>());
       return PlatformConnectionSource.PlatformConnectionSource.of({
         registrations: Stream.tick(PLATFORM_POLL_INTERVAL).pipe(
           Stream.mapEffect(() =>
             Effect.gen(function* () {
+              const previous = yield* Ref.get(hostedCacheRef);
               const target = readPrimaryEnvironmentTarget();
-              return target === null
-                ? []
-                : yield* loadMeshGatewayRegistrations(target).pipe(
-                    Effect.orElseSucceed(() => [] as ReadonlyArray<PlatformConnectionRegistration>),
-                  );
+              if (target === null) {
+                yield* Ref.set(hostedCacheRef, new Map());
+                return [] as ReadonlyArray<PlatformConnectionRegistration>;
+              }
+              const loaded = yield* loadMeshGatewayRegistrations(target).pipe(Effect.option);
+              if (Option.isNone(loaded)) {
+                const retained = meshGatewayRegistrationsToRetain(previous);
+                return [...retained.values()].map((entry) => entry.registration);
+              }
+              const next = new Map<string, CachedPlatformRegistration>();
+              for (const registration of loaded.value) {
+                const id =
+                  registration._tag === "BearerConnectionRegistration"
+                    ? registration.target.connectionId
+                    : `mesh-gateway:${registration.target.environmentId}`;
+                next.set(id, {
+                  signature: `mesh-gateway|${target.target.httpBaseUrl}|${target.target.wsBaseUrl}`,
+                  registration,
+                });
+              }
+              yield* Ref.set(hostedCacheRef, next);
+              return loaded.value;
             }).pipe(Effect.provide(FetchHttpClient.layer)),
           ),
         ),
@@ -792,6 +816,10 @@ const layerPlatformConnectionSource = Layer.effect(
         yield* Effect.logWarning("Could not read the primary environment topology.", {
           cause: primaryTopologyRead.cause,
         });
+        for (const [id, cached] of meshGatewayRegistrationsToRetain(previous)) {
+          next.set(id, cached);
+          registrations.push(cached.registration);
+        }
       } else if (primaryTopologyRead.target !== null) {
         const primaryTarget = primaryTopologyRead.target;
         const signature = `primary|${primaryTarget.target.httpBaseUrl}|${primaryTarget.target.wsBaseUrl}`;
@@ -819,9 +847,26 @@ const layerPlatformConnectionSource = Layer.effect(
           Effect.tapError((error) =>
             Effect.logWarning("Could not discover mesh gateway environments.", { error }),
           ),
-          Effect.orElseSucceed(() => [] as ReadonlyArray<PlatformConnectionRegistration>),
+          Effect.option,
         );
-        registrations.push(...gateways);
+        if (Option.isSome(gateways)) {
+          for (const registration of gateways.value) {
+            const id =
+              registration._tag === "BearerConnectionRegistration"
+                ? registration.target.connectionId
+                : `mesh-gateway:${registration.target.environmentId}`;
+            next.set(id, {
+              signature: `mesh-gateway|${primaryTarget.target.httpBaseUrl}|${primaryTarget.target.wsBaseUrl}`,
+              registration,
+            });
+            registrations.push(registration);
+          }
+        } else {
+          for (const [id, cached] of meshGatewayRegistrationsToRetain(previous)) {
+            next.set(id, cached);
+            registrations.push(cached.registration);
+          }
+        }
       }
 
       const topologyRead = readDesktopSecondaryBootstrapsResult();

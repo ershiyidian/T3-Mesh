@@ -204,6 +204,17 @@ export function resolveSidebarThreadSection(input: {
   return "active";
 }
 
+export function resolveSidebarShellThreadSection(
+  thread: ThreadSnoozeShell & Pick<SidebarThreadSummary, "settledOverride" | "pinnedAt">,
+  options: { readonly now: string },
+): SidebarSection {
+  return resolveSidebarThreadSection({
+    snoozed: effectiveSnoozed(thread, options),
+    settled: thread.settledOverride === "settled",
+    pinned: thread.pinnedAt != null,
+  });
+}
+
 const SIDEBAR_MARKER_PREFIX = "sidebar-marker-";
 
 export type SidebarListMarker =

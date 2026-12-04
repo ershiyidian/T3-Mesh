@@ -17,6 +17,8 @@ const state = vi.hoisted(() => ({
   folder: "",
   pullRequests: [] as unknown[],
   configLoaded: true,
+  remoteConfigLoaded: false,
+  queriedThreadRefs: [] as Array<{ environmentId: string; threadId: string }>,
   primary: null as { title: string; workspaceRoot: string } | null,
 }));
 
@@ -37,8 +39,17 @@ vi.mock(import("~/state/entities"), async (importOriginal) => ({
             scripts: [],
           }) as never,
   useProjects: (() => []) as never,
-  useQuietThreadShell: ((ref: unknown) =>
-    ref === null
+  useQuietThreadProjection: ((ref: { environmentId: string; threadId: string } | null) => {
+    if (ref !== null) {
+      state.queriedThreadRefs.push(ref);
+    }
+    return null;
+  }) as never,
+  useQuietThreadShell: ((ref: { environmentId: string; threadId: string } | null) => {
+    if (ref !== null) {
+      state.queriedThreadRefs.push(ref);
+    }
+    return ref === null || ref.environmentId !== "environment"
       ? null
       : {
           id: "thread",
@@ -47,7 +58,8 @@ vi.mock(import("~/state/entities"), async (importOriginal) => ({
           worktreePath: state.folder,
           branch: null,
           pullRequests: state.pullRequests,
-        }) as never,
+        };
+  }) as never,
   useServerConfigs: (() =>
     new Map(
       state.configLoaded
@@ -59,10 +71,39 @@ vi.mock(import("~/state/entities"), async (importOriginal) => ({
                 environment: { capabilities: { pullRequests: true } },
               },
             ],
+            ...(state.remoteConfigLoaded
+              ? ([
+                  [
+                    EnvironmentId.make("remote"),
+                    {
+                      scratchWorkspaceRoot: "/remote-scratch",
+                      environment: { capabilities: { pullRequests: true } },
+                    },
+                  ],
+                ] as const)
+              : []),
           ]
         : [],
     )) as never,
 }));
+vi.mock(import("./usePrimaryWorkspace"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    usePrimaryWorkspace: ((_ownerId: unknown, ref: { projectId?: string } | null) =>
+      ref !== null && ref.projectId === "remote-project" && state.primary !== null
+        ? {
+            connected: true,
+            project: {
+              id: "remote-project",
+              environmentId: "remote",
+              ...state.primary,
+              scripts: [],
+            },
+          }
+        : { connected: false, project: null }) as never,
+  };
+});
 vi.mock("./OpenInPicker", () => ({
   OpenInPicker: ({ openInCwd }: { openInCwd: string }) => (
     <span data-testid="open-in-picker">{openInCwd}</span>
@@ -121,8 +162,11 @@ function setup(input: {
   folder: string;
   pullRequests?: ThreadPullRequestLink[];
   configLoaded?: boolean;
+  remoteConfigLoaded?: boolean;
 }) {
   state.configLoaded = input.configLoaded ?? true;
+  state.remoteConfigLoaded = input.remoteConfigLoaded ?? false;
+  state.queriedThreadRefs = [];
   state.primary = null;
   state.workspaceRoot = input.workspaceRoot;
   state.folder = input.folder;
@@ -275,4 +319,25 @@ it("offers no Initialize Git before the server config says where No project live
   await expect
     .element(page.getByRole("button", { name: "Initialize Git" }))
     .not.toBeInTheDocument();
+});
+
+it("queries thread shell and projection on the thread owner environment even when git operates on a remote primary workspace", async () => {
+  using fixture = setup({
+    workspaceRoot: "/auto-projects/example",
+    folder: "/auto-projects/example",
+    remoteConfigLoaded: true,
+  });
+  state.primary = { title: "Remote project", workspaceRoot: "/work/remote-project" };
+  await using _screen = await render(
+    <Panel
+      fixture={fixture}
+      primaryWorkspace={{
+        environmentId: EnvironmentId.make("remote"),
+        projectId: ProjectId.make("remote-project"),
+      }}
+    />,
+  );
+  await expect.element(page.getByRole("button", { name: "Initialize Git" })).toBeVisible();
+  expect(state.queriedThreadRefs.length).toBeGreaterThan(0);
+  expect(state.queriedThreadRefs.every((ref) => ref.environmentId === "environment")).toBe(true);
 });

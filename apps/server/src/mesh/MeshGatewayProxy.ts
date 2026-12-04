@@ -3,6 +3,7 @@ import {
   AuthOrchestrationReadScope,
   AuthPreviewOperateScope,
   EnvironmentId,
+  ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -60,6 +61,40 @@ const HOP_BY_HOP_HEADERS = new Set([
   "transfer-encoding",
 ]);
 const ENTRY_CREDENTIAL_HEADERS = new Set(["cookie", "authorization", "dpop"]);
+const knownNodeLabelsByEnvironmentId = new Map<string, string>();
+const preferredNodeLabelsByEnvironmentId = new Map<string, string>();
+const knownNodeDescriptorsByEnvironmentId = new Map<string, ExecutionEnvironmentDescriptor>();
+const decodeEnvironmentDescriptor = Schema.decodeUnknownOption(ExecutionEnvironmentDescriptor);
+const decodeEnvironmentDescriptorJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ExecutionEnvironmentDescriptor),
+);
+
+function rememberNodeLabel(
+  environmentId: string,
+  label: string | undefined,
+  options?: { readonly preferred?: boolean },
+): void {
+  const trimmed = label?.trim();
+  if (!trimmed || trimmed === environmentId) return;
+  knownNodeLabelsByEnvironmentId.set(environmentId, trimmed);
+  if (options?.preferred) {
+    preferredNodeLabelsByEnvironmentId.set(environmentId, trimmed);
+  }
+}
+
+function rememberNodeDescriptor(descriptor: ExecutionEnvironmentDescriptor | undefined): void {
+  if (!descriptor) return;
+  knownNodeDescriptorsByEnvironmentId.set(descriptor.environmentId, descriptor);
+  rememberNodeLabel(descriptor.environmentId, descriptor.label);
+}
+
+function resolveBestKnownNodeLabel(environmentId: string, fallback: string): string {
+  return (
+    preferredNodeLabelsByEnvironmentId.get(environmentId) ??
+    knownNodeLabelsByEnvironmentId.get(environmentId) ??
+    fallback
+  );
+}
 
 class MeshGatewayTunnelError extends Schema.TaggedError<MeshGatewayTunnelError>()(
   "MeshGatewayTunnelError",
@@ -112,11 +147,37 @@ const parsePortProxyRoute = (request: HttpServerRequest.HttpServerRequest) => {
 
 const resolveGatewayTarget = Effect.fn("MeshGatewayProxy.resolveGatewayTarget")(function* (
   targetEnvironmentId: EnvironmentId,
+  readNatsStatus: () => NatsMeshPlane.NatsMeshStatusSnapshot = NatsMeshPlane.getNatsMeshStatus,
 ) {
   const config = yield* ServerConfig.ServerConfig;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   if (targetEnvironmentId === (yield* environment.getEnvironmentId)) {
     return { origin: `http://127.0.0.1:${config.port}` } satisfies GatewayTarget;
+  }
+  const announced = listKnownClusterNodeAnnouncements(config.stateDir).find(
+    (node) => node.environmentId === targetEnvironmentId,
+  );
+  const natsStatus = readNatsStatus();
+  const natsNode = natsStatus.onlineNodes.find(
+    (node) => node.nodeId === targetEnvironmentId,
+  );
+  if (natsStatus.connected && natsNode === undefined) {
+    const replication = yield* Effect.serviceOption(MeshEventReplication.MeshEventReplication);
+    const cachedShell = Option.isSome(replication)
+      ? yield* replication.value
+          .readCachedShellSnapshot(targetEnvironmentId)
+          .pipe(Effect.option)
+      : Option.none();
+    const hasReplicatedData =
+      Option.isSome(cachedShell) &&
+      cachedShell.value !== null &&
+      (cachedShell.value.snapshotSequence > 0 ||
+        cachedShell.value.projects.length > 0 ||
+        cachedShell.value.threads.length > 0 ||
+        cachedShell.value.archivedThreads.length > 0);
+    if (announced !== undefined || hasReplicatedData) {
+      return null;
+    }
   }
   const links = yield* PeerLinks.PeerLinks;
   const linked = yield* links.resolve(targetEnvironmentId).pipe(Effect.option);
@@ -126,9 +187,6 @@ const resolveGatewayTarget = Effect.fn("MeshGatewayProxy.resolveGatewayTarget")(
       peerBearerToken: linked.value.token,
     } satisfies GatewayTarget;
   }
-  const announced = listKnownClusterNodeAnnouncements(config.stateDir).find(
-    (node) => node.environmentId === targetEnvironmentId,
-  );
   const origin = announced?.endpoints.find((endpoint) => {
     try {
       const url = new URL(endpoint);
@@ -138,9 +196,6 @@ const resolveGatewayTarget = Effect.fn("MeshGatewayProxy.resolveGatewayTarget")(
     }
   });
   if (origin !== undefined) return { origin } satisfies GatewayTarget;
-  const natsNode = NatsMeshPlane.getNatsMeshStatus().onlineNodes.find(
-    (node) => node.nodeId === targetEnvironmentId,
-  );
   return natsNode === undefined
     ? null
     : { origin: "http://127.0.0.1:1", natsOnly: true } satisfies GatewayTarget;
@@ -213,9 +268,25 @@ const serveOfflineCachedHttp = Effect.fn("MeshGatewayProxy.serveOfflineCachedHtt
   path: string,
 ) {
   if (request.method !== "GET") return null;
+  const parsedPath = path.replace(/\/+$/, "") || "/";
+  if (parsedPath === "/.well-known/t3/environment") {
+    const config = yield* ServerConfig.ServerConfig;
+    const announced = listKnownClusterNodeAnnouncements(config.stateDir).find(
+      (node) => node.environmentId === targetEnvironmentId,
+    );
+    if (announced) {
+      rememberNodeLabel(targetEnvironmentId, announced.label);
+      rememberNodeDescriptor(announced.descriptor);
+    }
+    const knownDescriptor =
+      announced?.descriptor ?? knownNodeDescriptorsByEnvironmentId.get(targetEnvironmentId);
+    if (knownDescriptor === undefined || knownDescriptor.environmentId !== targetEnvironmentId) {
+      return null;
+    }
+    return yield* HttpServerResponse.json(knownDescriptor);
+  }
   const replication = yield* Effect.serviceOption(MeshEventReplication.MeshEventReplication);
   if (Option.isNone(replication)) return null;
-  const parsedPath = path.replace(/\/+$/, "") || "/";
   if (parsedPath === "/api/orchestration/shell") {
     const shell = yield* replication.value
       .readCachedShellSnapshot(targetEnvironmentId)
@@ -290,6 +361,7 @@ const proxyHttp = Effect.fn("MeshGatewayProxy.proxyHttp")(function* (input: {
   readonly targetEnvironmentId: EnvironmentId;
   readonly path: string;
   readonly session?: EnvironmentAuth.AuthenticatedSession;
+  readonly readNatsStatus?: () => NatsMeshPlane.NatsMeshStatusSnapshot;
 }) {
   const { request, target, path } = input;
   if (!HttpMethod.isHttpMethod(request.method)) {
@@ -324,14 +396,40 @@ const proxyHttp = Effect.fn("MeshGatewayProxy.proxyHttp")(function* (input: {
           })(self),
   );
   const client = HttpClient.withScope(yield* HttpClient.HttpClient);
+  const natsStatus = (input.readNatsStatus ?? NatsMeshPlane.getNatsMeshStatus)();
+  const knownOnlineInNats =
+    !natsStatus.connected ||
+    natsStatus.onlineNodes.some((node) => node.nodeId === input.targetEnvironmentId);
+  const parsedPath = path.replace(/\/+$/, "") || "/";
+  const isFastOfflineFallbackGet =
+    request.method === "GET" &&
+    natsStatus.connected &&
+    !knownOnlineInNats &&
+    (parsedPath === "/.well-known/t3/environment" ||
+      parsedPath === "/api/orchestration/shell" ||
+      parsedPath === "/api/projects" ||
+      /^\/api\/orchestration\/threads\/[^/]+(\/bounded)?$/.test(parsedPath));
+  if (isFastOfflineFallbackGet) {
+    const fastCached = yield* serveOfflineCachedHttp(
+      request,
+      input.targetEnvironmentId,
+      path,
+    );
+    if (fastCached !== null) return fastCached;
+  }
+  if (natsStatus.connected && !knownOnlineInNats) {
+    const config = yield* ServerConfig.ServerConfig;
+    const isAnnouncedMeshPeer = listKnownClusterNodeAnnouncements(config.stateDir).some(
+      (node) => node.environmentId === input.targetEnvironmentId,
+    );
+    if (isAnnouncedMeshPeer) {
+      return HttpServerResponse.text("Mesh target unavailable", { status: 502 });
+    }
+  }
   const response = target.natsOnly
     ? Option.none()
     : yield* client.execute(upstreamRequest).pipe(Effect.option);
   if (Option.isNone(response)) {
-    const natsStatus = NatsMeshPlane.getNatsMeshStatus();
-    const knownOnlineInNats =
-      !natsStatus.connected ||
-      natsStatus.onlineNodes.some((node) => node.nodeId === input.targetEnvironmentId);
     const bodyStream =
       request.method === "GET" || request.method === "HEAD"
         ? undefined
@@ -365,6 +463,31 @@ const proxyHttp = Effect.fn("MeshGatewayProxy.proxyHttp")(function* (input: {
         responseHeaders[name] = value;
       }
     }
+    if (
+      request.method === "GET" &&
+      parsedPath === "/.well-known/t3/environment" &&
+      tunneled.value.status === 200
+    ) {
+      const chunks: Array<Uint8Array> = [];
+      yield* Effect.tryPromise({
+        try: async () => {
+          for await (const chunk of tunneled.value.body) {
+            chunks.push(chunk);
+          }
+        },
+        catch: (cause) => new MeshGatewayTunnelError({ cause }),
+      }).pipe(Effect.ensuring(Effect.sync(tunneled.value.cancel)), Effect.ignore);
+      const rawText = Buffer.concat(chunks).toString("utf8");
+      const decoded = decodeEnvironmentDescriptorJson(rawText);
+      if (Option.isSome(decoded) && decoded.value.environmentId === input.targetEnvironmentId) {
+        rememberNodeDescriptor(decoded.value);
+      }
+      return HttpServerResponse.text(rawText, {
+        status: 200,
+        headers: responseHeaders,
+        contentType: responseHeaders["content-type"] ?? "application/json",
+      });
+    }
     const responseStream = Stream.fromAsyncIterable(
       tunneled.value.body,
       (cause) => new MeshGatewayTunnelError({ cause }),
@@ -381,6 +504,23 @@ const proxyHttp = Effect.fn("MeshGatewayProxy.proxyHttp")(function* (input: {
   }
   const upstreamResponse = response.value;
   const headers = sanitizeUpstreamFetchHeaders(upstreamResponse.headers);
+  if (
+    request.method === "GET" &&
+    parsedPath === "/.well-known/t3/environment" &&
+    upstreamResponse.status === 200
+  ) {
+    const rawJson = yield* upstreamResponse.json.pipe(Effect.option);
+    if (Option.isSome(rawJson)) {
+      const decoded = decodeEnvironmentDescriptor(rawJson.value);
+      if (Option.isSome(decoded) && decoded.value.environmentId === input.targetEnvironmentId) {
+        rememberNodeDescriptor(decoded.value);
+      }
+      return yield* HttpServerResponse.json(rawJson.value, {
+        status: 200,
+        headers,
+      });
+    }
+  }
   return HttpServerResponse.stream(upstreamResponse.stream, {
     status: upstreamResponse.status,
     headers,
@@ -567,15 +707,26 @@ const websocketConstructorLayer = Layer.effect(
   }),
 ).pipe(Layer.provide(NodeSocket.layerWebSocketConstructor));
 
-const gatewayHandler = Effect.gen(function* () {
+const makeGatewayHandler = Effect.fn("MeshGatewayProxy.gatewayHandler")(function* (
+  readNatsStatus: () => NatsMeshPlane.NatsMeshStatusSnapshot,
+) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const route = parseGatewayRoute(request);
   if (route === null) return HttpServerResponse.text("Bad Request", { status: 400 });
   const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
   const isWebSocket = request.headers.upgrade?.toLowerCase() === "websocket";
-  const target = yield* resolveGatewayTarget(route.targetEnvironmentId);
+  const target = yield* resolveGatewayTarget(route.targetEnvironmentId, readNatsStatus);
   if (target === null) {
     if (!isWebSocket) {
+      const parsedMissingPath = route.path.replace(/\/+$/, "") || "/";
+      if (parsedMissingPath === "/.well-known/t3/environment") {
+        const cachedDescriptor = yield* serveOfflineCachedHttp(
+          request,
+          route.targetEnvironmentId,
+          route.path,
+        );
+        if (cachedDescriptor !== null) return cachedDescriptor;
+      }
       const session = yield* serverAuth.authenticateHttpRequest(request).pipe(Effect.option);
       if (
         Option.isSome(session) &&
@@ -626,6 +777,7 @@ const gatewayHandler = Effect.gen(function* () {
       target,
       targetEnvironmentId: route.targetEnvironmentId,
       path: route.path,
+      readNatsStatus,
     });
   }
   const signatureUrl =
@@ -643,11 +795,14 @@ const gatewayHandler = Effect.gen(function* () {
     target,
     targetEnvironmentId: route.targetEnvironmentId,
     path: route.path,
+    readNatsStatus,
     ...(Option.isSome(session) ? { session: session.value } : {}),
   });
 });
 
-const portProxyHandler = Effect.gen(function* () {
+const makePortProxyHandler = Effect.fn("MeshGatewayProxy.portProxyHandler")(function* (
+  readNatsStatus: () => NatsMeshPlane.NatsMeshStatusSnapshot,
+) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const route = parsePortProxyRoute(request);
   if (route === null) return HttpServerResponse.text("Bad Request", { status: 400 });
@@ -710,7 +865,7 @@ const portProxyHandler = Effect.gen(function* () {
       ...(headers["content-type"] === undefined ? {} : { contentType: headers["content-type"] }),
     });
   }
-  const target = yield* resolveGatewayTarget(route.targetEnvironmentId);
+  const target = yield* resolveGatewayTarget(route.targetEnvironmentId, readNatsStatus);
   if (target === null) return HttpServerResponse.text("Mesh target unavailable", { status: 502 });
   const hopPath = `/api/mesh/port-proxy/${encodeURIComponent(route.targetEnvironmentId)}/${route.port}${route.path}`;
   if (isWebSocket) {
@@ -728,10 +883,13 @@ const portProxyHandler = Effect.gen(function* () {
     targetEnvironmentId: route.targetEnvironmentId,
     path: hopPath,
     session: session.value,
+    readNatsStatus,
   });
 });
 
-const rpcGatewayHandler = Effect.gen(function* () {
+const makeRpcGatewayHandler = Effect.fn("MeshGatewayProxy.rpcGatewayHandler")(function* (
+  readNatsStatus: () => NatsMeshPlane.NatsMeshStatusSnapshot,
+) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const route = parseRpcGatewayRoute(request);
   if (route === null || request.headers.upgrade?.toLowerCase() !== "websocket") {
@@ -750,7 +908,7 @@ const rpcGatewayHandler = Effect.gen(function* () {
       ? {
           origin: `http://127.0.0.1:${(yield* ServerConfig.ServerConfig).port}`,
         }
-      : yield* resolveGatewayTarget(route.targetEnvironmentId);
+      : yield* resolveGatewayTarget(route.targetEnvironmentId, readNatsStatus);
   if (target === null) return HttpServerResponse.text("Mesh target unavailable", { status: 502 });
   return yield* proxyWebSocket({
     request,
@@ -761,7 +919,9 @@ const rpcGatewayHandler = Effect.gen(function* () {
   }).pipe(Effect.provide(websocketConstructorLayer));
 });
 
-const nodesHandler = Effect.gen(function* () {
+const makeNodesHandler = Effect.fn("MeshGatewayProxy.nodesHandler")(function* (
+  readNatsStatus: () => NatsMeshPlane.NatsMeshStatusSnapshot,
+) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
   const session = yield* serverAuth.authenticateHttpRequest(request).pipe(Effect.option);
@@ -775,7 +935,7 @@ const nodesHandler = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const stored = yield* links.listStored.pipe(Effect.orElseSucceed(() => []));
   const announcements = listKnownClusterNodeAnnouncements(config.stateDir);
-  const natsStatus = NatsMeshPlane.getNatsMeshStatus();
+  const natsStatus = readNatsStatus();
   const natsNodes = natsStatus.onlineNodes;
   const natsOnlineIds = new Set<string>(natsNodes.map((node) => node.nodeId));
   const replication = yield* Effect.serviceOption(MeshEventReplication.MeshEventReplication);
@@ -793,11 +953,24 @@ const nodesHandler = Effect.gen(function* () {
   for (const cached of replicatedOffline) {
     nodes.set(cached.environmentId, {
       environmentId: cached.environmentId,
-      label: cached.environmentId,
+      label: resolveBestKnownNodeLabel(cached.environmentId, cached.environmentId),
       online: natsOnlineIds.has(cached.environmentId),
     });
   }
+  for (const node of announcements) {
+    rememberNodeLabel(node.environmentId, node.label);
+    rememberNodeDescriptor(node.descriptor);
+    const existing = nodes.get(node.environmentId);
+    nodes.set(node.environmentId, {
+      environmentId: node.environmentId,
+      label: preferredNodeLabelsByEnvironmentId.get(node.environmentId) ?? node.label,
+      online: natsStatus.connected
+        ? natsOnlineIds.has(node.environmentId)
+        : (existing?.online ?? false),
+    });
+  }
   for (const link of stored) {
+    rememberNodeLabel(link.environmentId, link.label, { preferred: true });
     const participatesInNats = knownNatsParticipants.has(link.environmentId);
     nodes.set(link.environmentId, {
       environmentId: link.environmentId,
@@ -807,17 +980,8 @@ const nodesHandler = Effect.gen(function* () {
         : link.lastError === null,
     });
   }
-  for (const node of announcements) {
-    const existing = nodes.get(node.environmentId);
-    nodes.set(node.environmentId, {
-      environmentId: node.environmentId,
-      label: node.label,
-      online: natsStatus.connected
-        ? natsOnlineIds.has(node.environmentId)
-        : (existing?.online ?? false),
-    });
-  }
   for (const node of natsNodes) {
+    rememberNodeLabel(node.nodeId, node.label, { preferred: true });
     if (node.nodeId !== entryEnvironmentId) {
       nodes.set(node.nodeId, {
         environmentId: node.nodeId,
@@ -853,8 +1017,12 @@ const layerNatsResponder = Layer.effectDiscard(
   }),
 );
 
-export const layer = Layer.unwrap(
+export const makeLayer = (options?: {
+  readonly readNatsStatus?: () => NatsMeshPlane.NatsMeshStatusSnapshot;
+}) =>
+  Layer.unwrap(
   Effect.gen(function* () {
+    const readNatsStatus = options?.readNatsStatus ?? NatsMeshPlane.getNatsMeshStatus;
     const config = yield* ServerConfig.ServerConfig;
     const environment = yield* ServerEnvironment.ServerEnvironment;
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -875,10 +1043,12 @@ export const layer = Layer.unwrap(
     );
     return Layer.mergeAll(
       layerNatsResponder.pipe(Layer.provide(sharedServicesLayer)),
-      HttpRouter.add("*", "/api/mesh/proxy/*", gatewayHandler.pipe(Effect.provide(sharedServicesLayer))),
-      HttpRouter.add("*", "/api/mesh/port-proxy/*", portProxyHandler.pipe(Effect.provide(sharedServicesLayer))),
-      HttpRouter.add("GET", "/ws/env/*", rpcGatewayHandler.pipe(Effect.provide(sharedServicesLayer))),
-      HttpRouter.add("GET", "/api/mesh/gateway/nodes", nodesHandler.pipe(Effect.provide(sharedServicesLayer))),
+      HttpRouter.add("*", "/api/mesh/proxy/*", makeGatewayHandler(readNatsStatus).pipe(Effect.provide(sharedServicesLayer))),
+      HttpRouter.add("*", "/api/mesh/port-proxy/*", makePortProxyHandler(readNatsStatus).pipe(Effect.provide(sharedServicesLayer))),
+      HttpRouter.add("GET", "/ws/env/*", makeRpcGatewayHandler(readNatsStatus).pipe(Effect.provide(sharedServicesLayer))),
+      HttpRouter.add("GET", "/api/mesh/gateway/nodes", makeNodesHandler(readNatsStatus).pipe(Effect.provide(sharedServicesLayer))),
     );
   }),
 );
+
+export const layer = makeLayer();

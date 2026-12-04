@@ -33,6 +33,7 @@ import {
   type SidebarListMarker,
   type SidebarSection,
   resolveSidebarDropVerb,
+  resolveSidebarShellThreadSection,
   groupSidebarThreadsByProject,
   resolveSidebarFolderDot,
   sidebarFolderExpansionKeys,
@@ -1702,5 +1703,35 @@ describe("shouldCreateNewThreadInCurrentProject", () => {
     expect(shouldCreateNewThreadInCurrentProject(false, 1, 3)).toBe(true);
     expect(shouldCreateNewThreadInCurrentProject(false, 0, 0)).toBe(true);
     expect(shouldCreateNewThreadInCurrentProject(true, 2, 2)).toBe(true);
+  });
+});
+
+describe("resolveSidebarShellThreadSection", () => {
+  it("keeps settled and snoozed peer threads out of active even before server.getConfig loads", () => {
+    const now = "2026-12-04T03:00:00.000Z";
+    const base = {
+      pinnedAt: null,
+      settledOverride: null as "settled" | "active" | null,
+      snoozedAt: null as string | null,
+      snoozedUntil: null as string | null,
+      latestRun: null,
+      hasPendingApprovals: false,
+      hasPendingUserInput: false,
+      hasActionableProposedPlan: false,
+      runtime: null,
+    };
+    expect(
+      resolveSidebarShellThreadSection({ ...base, settledOverride: "settled" }, { now }),
+    ).toBe("settled");
+    expect(
+      resolveSidebarShellThreadSection(
+        {
+          ...base,
+          snoozedAt: "2026-12-04T02:00:00.000Z",
+          snoozedUntil: "2026-12-04T05:00:00.000Z",
+        },
+        { now },
+      ),
+    ).toBe("snoozed");
   });
 });

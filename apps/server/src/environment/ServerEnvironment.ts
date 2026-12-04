@@ -313,10 +313,21 @@ export const make = Effect.gen(function* () {
       const raw = NodeFs.readFileSync(serverConfig.settingsPath, "utf8");
       const parsed = JSON.parse(raw) as { environmentDisplayName?: unknown };
       const custom = typeof parsed.environmentDisplayName === "string" ? parsed.environmentDisplayName.trim() : "";
-      return custom.length > 0 ? custom : null;
+      if (custom.length > 0) return custom;
     } catch {
-      return null;
+      // Fall through to configured mesh label.
     }
+    const envLabel = process.env.T3_NATS_LABEL?.trim() ?? "";
+    if (envLabel.length > 0) return envLabel;
+    try {
+      const natsRaw = NodeFs.readFileSync(path.join(serverConfig.stateDir, "nats-client.json"), "utf8");
+      const natsParsed = JSON.parse(natsRaw) as { label?: unknown };
+      const natsLabel = typeof natsParsed.label === "string" ? natsParsed.label.trim() : "";
+      if (natsLabel.length > 0) return natsLabel;
+    } catch {
+      // Ignore missing or unreadable nats-client.json.
+    }
+    return null;
   };
 
   return ServerEnvironment.of({

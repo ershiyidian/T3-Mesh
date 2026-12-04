@@ -9,6 +9,7 @@ import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
   SourceControlProviderKind,
+  type EnvironmentId,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
 import {
@@ -139,6 +140,7 @@ import { useOpenLink } from "~/browser/useOpenLink";
 interface GitActionsControlProps {
   gitCwd: string | null;
   activeThreadRef: ScopedThreadRef | null;
+  workspaceEnvironmentId?: EnvironmentId | null;
   draftId?: DraftId;
   compact?: boolean;
   showActions?: boolean;
@@ -962,13 +964,18 @@ export function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
 }
 
 export default memo(function GitActionsControl(props: GitActionsControlProps) {
-  const checkoutKey = JSON.stringify([props.activeThreadRef?.environmentId ?? null, props.gitCwd]);
+  const checkoutKey = JSON.stringify([
+    props.workspaceEnvironmentId ?? props.activeThreadRef?.environmentId ?? null,
+    props.activeThreadRef?.environmentId ?? null,
+    props.gitCwd,
+  ]);
   return <CheckoutGitActionsControl key={checkoutKey} {...props} />;
 });
 
 function CheckoutGitActionsControl({
   gitCwd,
   activeThreadRef,
+  workspaceEnvironmentId,
   draftId,
   compact = false,
   showActions = true,
@@ -984,12 +991,16 @@ function CheckoutGitActionsControl({
     threadEnvironment.updateMetadata,
     "thread branch metadata update",
   );
-  const activeEnvironmentId = activeThreadRef?.environmentId ?? null;
+  const activeEnvironmentId = workspaceEnvironmentId ?? activeThreadRef?.environmentId ?? null;
+  const threadOwnerEnvironmentId = activeThreadRef?.environmentId ?? null;
   const canWriteSourceControl = useEnvironmentScope(
     activeEnvironmentId,
     AuthSourceControlWriteScope,
   );
-  const canOperateThread = useEnvironmentScope(activeEnvironmentId, AuthOrchestrationOperateScope);
+  const canOperateThread = useEnvironmentScope(
+    threadOwnerEnvironmentId,
+    AuthOrchestrationOperateScope,
+  );
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(activeEnvironmentId));
   const openInPreferredEditor = useOpenInPreferredEditor(
     activeEnvironmentId,
@@ -1274,7 +1285,8 @@ function CheckoutGitActionsControl({
       !readEnvironmentScope(activeEnvironmentId, AuthSourceControlWriteScope) ||
       (featureBranch &&
         !isLocalDraftThread &&
-        !readEnvironmentScope(activeEnvironmentId, AuthOrchestrationOperateScope))
+        (threadOwnerEnvironmentId === null ||
+          !readEnvironmentScope(threadOwnerEnvironmentId, AuthOrchestrationOperateScope)))
     )
       return false;
     const actionStatus = statusOverride ?? gitStatusForActions;

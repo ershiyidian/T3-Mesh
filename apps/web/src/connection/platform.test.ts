@@ -20,6 +20,7 @@ import {
   canRetainCachedPlatformRegistrationAfterRefreshFailure,
   canReuseCachedPlatformRegistration,
   meshGatewayRegistration,
+  meshGatewayRegistrationsToRetain,
   layer,
   isRejectedBootstrapCredentialError,
   isRejectedSecondaryBootstrap,
@@ -61,7 +62,7 @@ afterEach(() => {
 });
 
 describe("mesh gateway registrations", () => {
-  it("keeps every remote environment behind the current entry origin", () => {
+  it("keeps every peer node behind the current entry origin with first-class peer labels", () => {
     const registration = meshGatewayRegistration(
       "https://entry.example.test/",
       "wss://entry.example.test/",
@@ -73,6 +74,8 @@ describe("mesh gateway registrations", () => {
     );
 
     expect(registration.target.connectionId).toBe("mesh-gateway:remote-node");
+    expect(registration.target.label).toBe("Remote node");
+    expect(registration.profile.label).toBe("Remote node");
     expect(registration.profile.authorization).toBe("mesh-gateway");
     expect(registration.profile.httpBaseUrl).toBe(
       "https://entry.example.test/api/mesh/proxy/remote-node/",
@@ -80,6 +83,32 @@ describe("mesh gateway registrations", () => {
     expect(registration.profile.wsBaseUrl).toBe(
       "wss://entry.example.test/ws/env/remote-node",
     );
+  });
+
+  it("retains cached mesh gateway registrations across transient gateway discovery failures", () => {
+    const registration = meshGatewayRegistration(
+      "http://127.0.0.1:3773/",
+      "ws://127.0.0.1:3773/",
+      {
+        environmentId: EnvironmentId.make("s1"),
+        label: "s1",
+        online: false,
+      },
+    );
+    const previous = new Map([
+      [PRIMARY_LOCAL_ENVIRONMENT_ID, { signature: "primary", registration: {} as never }],
+      [
+        "mesh-gateway:s1",
+        {
+          signature: "mesh-gateway|http://127.0.0.1:3773/|ws://127.0.0.1:3773/",
+          registration,
+        },
+      ],
+    ]);
+
+    const retained = meshGatewayRegistrationsToRetain(previous);
+    expect([...retained.keys()]).toEqual(["mesh-gateway:s1"]);
+    expect(retained.get("mesh-gateway:s1")?.registration).toBe(registration);
   });
 });
 

@@ -92,6 +92,7 @@ interface BranchToolbarProps {
   forceNewWorktree?: boolean;
   ref?: Ref<BranchToolbarHandle>;
   environmentId: EnvironmentId;
+  threadOwnerEnvironmentId?: EnvironmentId;
   threadId: ThreadId;
   projectId: ProjectId;
   worktreePath: string | null;
@@ -626,6 +627,7 @@ export const BranchToolbar = memo(function BranchToolbar({
   forceNewWorktree = false,
   ref,
   environmentId,
+  threadOwnerEnvironmentId,
   threadId,
   projectId,
   worktreePath,
@@ -649,7 +651,8 @@ export const BranchToolbar = memo(function BranchToolbar({
 }: BranchToolbarProps) {
   const m = useMessages();
   const branchSelectorRef = useRef<BranchToolbarBranchSelectorHandle>(null);
-  const threadRef = scopeThreadRef(environmentId, threadId);
+  const ownerEnvironmentId = threadOwnerEnvironmentId ?? environmentId;
+  const threadRef = scopeThreadRef(ownerEnvironmentId, threadId);
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   // The composer retains resolved thread details while bootstrap cleanup can remove its shell.
   const activeProjectRef = scopeProjectRef(environmentId, projectId);
@@ -749,6 +752,8 @@ export const BranchToolbar = memo(function BranchToolbar({
             displayMode="panel"
             className="w-full"
             environmentId={environmentId}
+            threadOwnerEnvironmentId={ownerEnvironmentId}
+            projectOverride={activeProjectRef}
             threadId={threadId}
             {...(draftId ? { draftId } : {})}
             envLocked={envLocked}
@@ -844,6 +849,8 @@ export const BranchToolbar = memo(function BranchToolbar({
           ref={branchSelectorRef}
           className="min-w-0 flex-initial justify-end @xl/composer-surface:ml-auto"
           environmentId={environmentId}
+          threadOwnerEnvironmentId={ownerEnvironmentId}
+          projectOverride={activeProjectRef}
           threadId={threadId}
           {...(draftId ? { draftId } : {})}
           envLocked={envLocked}

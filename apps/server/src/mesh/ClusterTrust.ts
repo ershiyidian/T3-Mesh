@@ -16,6 +16,7 @@ import {
   type ClusterNodeCertificatePayload,
   type ClusterRevocationList,
   type ClusterRevocationPayload,
+  type ExecutionEnvironmentDescriptor,
   type MeshDelegatedPrincipalAssertion,
   type MeshDelegatedPrincipalPayload,
   type RelayTicket,
@@ -425,6 +426,7 @@ export interface ClusterNodeEndpointAnnouncement {
   readonly label: string;
   readonly endpoints: ReadonlyArray<string>;
   readonly updatedAt: number;
+  readonly descriptor?: ExecutionEnvironmentDescriptor;
 }
 
 export interface PersistedClusterTrustState {
@@ -447,6 +449,7 @@ interface ClusterTrustRuntimeState {
   state: PersistedClusterTrustState;
   label: string;
   endpoints: Array<string>;
+  descriptor: ExecutionEnvironmentDescriptor | undefined;
   kvTrust: KV | null;
   unsubscribeNats: (() => void) | null;
   readonly knownNodes: Map<EnvironmentId, ClusterNodeEndpointAnnouncement>;
@@ -608,6 +611,7 @@ async function syncClusterTrustWithNats(
       label: runtime.label,
       endpoints: runtime.endpoints,
       updatedAt: Date.now(),
+      ...(runtime.descriptor === undefined ? {} : { descriptor: runtime.descriptor }),
     };
     runtime.knownNodes.set(announcement.environmentId, announcement);
     await bucket
@@ -685,6 +689,7 @@ export function configureClusterTrustRuntime(
     readonly environmentId?: EnvironmentId;
     readonly label?: string;
     readonly endpoints?: ReadonlyArray<string>;
+    readonly descriptor?: ExecutionEnvironmentDescriptor;
   },
 ): PersistedClusterTrustState {
   const resolvedDir = NodePath.resolve(stateDir);
@@ -698,6 +703,7 @@ export function configureClusterTrustRuntime(
       state: loadOrInitTrustState(resolvedDir, options?.environmentId),
       label: options?.label ?? NodeOS.hostname(),
       endpoints: [...(options?.endpoints ?? [])],
+      descriptor: options?.descriptor,
       kvTrust: null,
       unsubscribeNats: null,
       knownNodes: new Map(),
@@ -714,10 +720,14 @@ export function configureClusterTrustRuntime(
     let dirty = false;
     if (options?.environmentId && runtime.state.selfEnvironmentId !== options.environmentId) {
       runtime.state = { ...runtime.state, selfEnvironmentId: options.environmentId };
+      runtime.descriptor = options.descriptor;
       dirty = true;
     }
     if (options?.label) {
       runtime.label = options.label;
+    }
+    if (options?.descriptor) {
+      runtime.descriptor = options.descriptor;
     }
     if (options?.endpoints && options.endpoints.length > 0) {
       runtime.endpoints = [...new Set([...runtime.endpoints, ...options.endpoints])];
@@ -728,6 +738,15 @@ export function configureClusterTrustRuntime(
     if (runtime.kvTrust && runtime.state.selfEnvironmentId) {
       void syncClusterTrustWithNats(runtime, runtime.kvTrust);
     }
+  }
+  if (runtime.state.selfEnvironmentId) {
+    runtime.knownNodes.set(runtime.state.selfEnvironmentId, {
+      environmentId: runtime.state.selfEnvironmentId,
+      label: runtime.label,
+      endpoints: runtime.endpoints,
+      updatedAt: Date.now(),
+      ...(runtime.descriptor === undefined ? {} : { descriptor: runtime.descriptor }),
+    });
   }
   return runtime.state;
 }

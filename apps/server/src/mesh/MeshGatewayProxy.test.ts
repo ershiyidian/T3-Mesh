@@ -27,6 +27,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
+import { configureClusterTrustRuntime } from "./ClusterTrust.ts";
 import * as MeshEventReplication from "./MeshEventReplication.ts";
 import * as MeshGatewayProxy from "./MeshGatewayProxy.ts";
 
@@ -290,6 +291,22 @@ it.effect("bridges direct RPC WebSockets in both directions and preserves text a
 it.live("serves offline replicated thread and shell snapshots when target node is unreachable", () =>
   Effect.promise(async () => {
     const offlineEnvId = EnvironmentId.make("offline-node-s2");
+    const offlineStateDir = "C:/test-state-offline-s2";
+    configureClusterTrustRuntime(offlineStateDir, {
+      environmentId: offlineEnvId,
+      label: "s2",
+      descriptor: {
+        environmentId: offlineEnvId,
+        label: "s2",
+        platform: { os: "linux", arch: "x64", machine: "cloud" },
+        serverVersion: "0.1.10",
+        orchestrationProtocolVersion: 2,
+        capabilities: {
+          repositoryIdentity: true,
+          threadSettlement: true,
+        },
+      },
+    });
     const fakeShell = {
       schemaVersion: 1 as const,
       snapshotSequence: 42,
@@ -323,12 +340,14 @@ it.live("serves offline replicated thread and shell snapshots when target node i
         Layer.provideMerge(
           Layer.succeed(PeerLinks.PeerLinks, {
             resolve: () => Effect.fail(new Error("not linked")),
+            listStored: Effect.succeed([]),
           } as unknown as PeerLinks.PeerLinks["Service"]),
         ),
         Layer.provideMerge(
           Layer.succeed(MeshEventReplication.MeshEventReplication, {
             readCachedShellSnapshot: () => Effect.succeed(fakeShell),
             readCachedThreadProjection: () => Effect.succeed(null),
+            readAllCachedShellSnapshots: () => Effect.succeed([]),
           } as unknown as MeshEventReplication.MeshEventReplication["Service"]),
         ),
         Layer.provideMerge(
@@ -336,13 +355,20 @@ it.live("serves offline replicated thread and shell snapshots when target node i
         ),
         Layer.provideMerge(
           Layer.succeed(ServerConfig.ServerConfig, {
-            stateDir: "C:/test-state",
+            stateDir: offlineStateDir,
             port: 3773,
           } as ServerConfig.ServerConfig["Service"]),
         ),
         Layer.provideMerge(
           Layer.succeed(ServerEnvironment.ServerEnvironment, {
             getEnvironmentId: Effect.succeed(entryEnvironmentId),
+            getDescriptor: Effect.succeed({
+              environmentId: entryEnvironmentId,
+              label: "laptop",
+              platform: { os: "windows", arch: "x64" },
+              serverVersion: "9.9.9-wrong-if-leaked",
+              capabilities: { repositoryIdentity: false },
+            }),
           } as ServerEnvironment.ServerEnvironment["Service"]),
         ),
       ),
@@ -357,6 +383,155 @@ it.live("serves offline replicated thread and shell snapshots when target node i
       const shellJson = (await shellRes.json()) as { snapshotSequence: number; projects: Array<{ id: string }> };
       expect(shellJson.snapshotSequence).toBe(42);
       expect(shellJson.projects[0]?.id).toBe("proj-1");
+
+      const descriptorRes = await handler(
+        new Request(
+          `https://entry.example.test/api/mesh/proxy/${offlineEnvId}/.well-known/t3/environment`,
+        ),
+        Context.empty() as never,
+      );
+      expect(descriptorRes.status).toBe(200);
+      const descriptorJson = (await descriptorRes.json()) as {
+        environmentId: string;
+        label: string;
+        platform: { os: string; arch: string };
+        serverVersion: string;
+        capabilities: { threadSettlement?: boolean };
+      };
+      expect(descriptorJson.environmentId).toBe(offlineEnvId);
+      expect(descriptorJson.label).toBe("s2");
+      expect(descriptorJson.platform.os).toBe("linux");
+      expect(descriptorJson.serverVersion).toBe("0.1.10");
+      expect(descriptorJson.capabilities.threadSettlement).toBe(true);
+
+      const unknownRes = await handler(
+        new Request(
+          "https://entry.example.test/api/mesh/proxy/unknown-unannounced-node/.well-known/t3/environment",
+        ),
+        Context.empty() as never,
+      );
+      expect(unknownRes.status).toBe(502);
+
+      const nodesRes = await handler(
+        new Request("https://entry.example.test/api/mesh/gateway/nodes"),
+        Context.empty() as never,
+      );
+      expect(nodesRes.status).toBe(200);
+      const nodesJson = (await nodesRes.json()) as {
+        ok: boolean;
+        nodes: Array<{ environmentId: string; label: string; online: boolean }>;
+      };
+      expect(nodesJson.ok).toBe(true);
+      expect(nodesJson.nodes).toContainEqual({
+        environmentId: offlineEnvId,
+        label: "s2",
+        online: false,
+      });
+    } finally {
+      dispose();
+    }
+  }),
+);
+
+it.live("bypasses slow PeerLinks probes and upstream HTTP hangs when NATS marks a cluster peer offline", () =>
+  Effect.promise(async () => {
+    const offlineWithDescId = EnvironmentId.make("offline-aliyun-with-desc");
+    const offlineWithoutDescId = EnvironmentId.make("offline-peer-no-desc");
+    const testStateDir = "C:/test-state-fast-offline-nats";
+    configureClusterTrustRuntime(testStateDir, {
+      environmentId: offlineWithDescId,
+      label: "aliyun",
+      endpoints: ["http://10.144.144.254:58182"],
+      descriptor: {
+        environmentId: offlineWithDescId,
+        label: "aliyun",
+        platform: { os: "linux", arch: "x64", machine: "cloud" },
+        serverVersion: "0.1.10",
+        orchestrationProtocolVersion: 2,
+        capabilities: { repositoryIdentity: true, threadSettlement: true },
+      },
+    });
+    configureClusterTrustRuntime(testStateDir, {
+      environmentId: offlineWithoutDescId,
+      label: "legacy-peer",
+      endpoints: ["http://10.144.144.250:58182"],
+    });
+    const { handler, dispose } = HttpRouter.toWebHandler(
+      MeshGatewayProxy.makeLayer({
+        readNatsStatus: () => ({
+          enabled: true,
+          connected: true,
+          server: "10.144.144.3:4222",
+          nodeId: entryEnvironmentId,
+          label: "laptop",
+          streamName: "T3_MESH_EVENTS",
+          kvBuckets: ["t3_trust"],
+          onlineNodes: [],
+          lastError: null,
+          meshRelease: "0.1.14-mesh.13",
+        }),
+      }).pipe(
+        Layer.provideMerge(
+          Layer.mock(SessionStore.SessionStore, {
+            cookieName: "test-cookie",
+            legacyCookieName: undefined,
+            awaitInvalidation: () => Effect.never,
+          }),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
+            authenticateHttpRequest: () => Effect.succeed(session),
+          } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(PeerLinks.PeerLinks, {
+            resolve: () => Effect.die("must not block on PeerLinks.resolve for offline NATS peer"),
+            listStored: Effect.succeed([]),
+          } as unknown as PeerLinks.PeerLinks["Service"]),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(MeshEventReplication.MeshEventReplication, {
+            readCachedShellSnapshot: () => Effect.fail(new Error("not cached")),
+            readCachedThreadProjection: () => Effect.succeed(null),
+            readAllCachedShellSnapshots: () => Effect.succeed([]),
+          } as unknown as MeshEventReplication.MeshEventReplication["Service"]),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(
+            HttpClient.HttpClient,
+            HttpClient.make(() => Effect.die("must not call upstream HTTP for offline NATS peer")),
+          ),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(ServerConfig.ServerConfig, {
+            stateDir: testStateDir,
+            port: 3773,
+          } as ServerConfig.ServerConfig["Service"]),
+        ),
+        Layer.provideMerge(
+          Layer.succeed(ServerEnvironment.ServerEnvironment, {
+            getEnvironmentId: Effect.succeed(entryEnvironmentId),
+          } as ServerEnvironment.ServerEnvironment["Service"]),
+        ),
+      ),
+      { disableLogger: true },
+    );
+    try {
+      const descRes = await handler(
+        new Request(`https://entry.example.test/api/mesh/proxy/${offlineWithDescId}/.well-known/t3/environment`),
+        Context.empty() as never,
+      );
+      expect(descRes.status).toBe(200);
+      const descJson = (await descRes.json()) as { environmentId: string; label: string; platform: { os: string } };
+      expect(descJson.environmentId).toBe(offlineWithDescId);
+      expect(descJson.label).toBe("aliyun");
+      expect(descJson.platform.os).toBe("linux");
+
+      const uncachedRes = await handler(
+        new Request(`https://entry.example.test/api/mesh/proxy/${offlineWithoutDescId}/.well-known/t3/environment`),
+        Context.empty() as never,
+      );
+      expect(uncachedRes.status).toBe(502);
     } finally {
       dispose();
     }

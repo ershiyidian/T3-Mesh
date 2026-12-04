@@ -924,6 +924,7 @@ export const make = Effect.gen(function* () {
       ? {
           environmentId: selfEnvironmentDescriptor.environmentId,
           label: selfEnvironmentDescriptor.label,
+          descriptor: selfEnvironmentDescriptor,
         }
       : {}),
     endpoints: deriveAdvertisedClusterHttpEndpoints(config),
