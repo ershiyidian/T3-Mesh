@@ -69,7 +69,7 @@ export interface NatsMeshStatusSnapshot {
   readonly meshRelease: string;
 }
 
-export const MESH_RELEASE_VERSION = "0.1.14-mesh.13";
+export const MESH_RELEASE_VERSION = "0.1.14-mesh.14";
 
 const sc = StringCodec();
 const ACTIVITY_STREAM = "T3_ACTIVITY";

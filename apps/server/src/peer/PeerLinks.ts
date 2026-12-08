@@ -38,6 +38,8 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
+import * as ServerConfig from "../config.ts";
+import * as NatsMeshPlane from "../mesh/NatsMeshPlane.ts";
 import {
   isLocalLoopbackHost,
   isPrivateNetworkHost,
@@ -268,7 +270,26 @@ const make = Effect.gen(function* () {
     Config.map((value) => Option.getOrUndefined(value)?.trim()),
     Effect.orDie,
   );
-  const resolveOrigin = (url: string) => peerOrigin(url, easyTierInterface);
+  const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const isLoopbackNatsProxyUrl = (url: string): boolean => {
+    const parsed = URL.parse(url);
+    return (
+      parsed !== null &&
+      parsed.protocol === "http:" &&
+      isLocalLoopbackHost(parsed.hostname) &&
+      parsed.pathname.startsWith("/api/mesh/nats-proxy/")
+    );
+  };
+  const resolveOrigin = (url: string) =>
+    isLoopbackNatsProxyUrl(url) ? Effect.succeed(url) : peerOrigin(url, easyTierInterface);
+  const natsProxyUrlFor = (environmentId: EnvironmentId): string | null => {
+    if (Option.isNone(serverConfigOpt)) return null;
+    const status = NatsMeshPlane.getNatsMeshStatus();
+    if (!status.connected || !status.onlineNodes.some((node) => node.nodeId === environmentId)) {
+      return null;
+    }
+    return `http://127.0.0.1:${serverConfigOpt.value.port}/api/mesh/nats-proxy/${encodeURIComponent(environmentId)}`;
+  };
   const sql = yield* SqlClient.SqlClient;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const random = yield* SecureRandom.SecureRandom;
@@ -662,10 +683,12 @@ const make = Effect.gen(function* () {
     now: DateTime.Utc,
   ): Effect.fn.Return<PeerLinkSummary> {
     if (DateTime.isLessThanOrEqualTo(link.expiresAt, now)) return { ...link, status: "expired" };
+    const natsUrl = natsProxyUrlFor(link.environmentId);
+    const candidateUrls = natsUrl === null ? link.urls : [...link.urls, natsUrl];
     // A race over no addresses never settles.
-    if (link.urls.length === 0) return { ...link, status: "unreachable" };
+    if (candidateUrls.length === 0) return { ...link, status: "unreachable" };
     const answered = yield* Effect.raceAll(
-      link.urls.map((url) =>
+      candidateUrls.map((url) =>
         answersAs(url, link.environmentId).pipe(Effect.flatMap(Effect.fromOption)),
       ),
     ).pipe(Effect.timeoutOption(LIST_PROBE_TIMEOUT), Effect.orElseSucceed(Option.none));
@@ -736,11 +759,13 @@ const make = Effect.gen(function* () {
       // The token goes only to an address that still answers as this peer,
       // so one that now answers as another machine never receives it. The
       // addresses race, so a silent one never delays one that answers.
+      const natsUrl = natsProxyUrlFor(environmentId);
+      const candidateUrls = natsUrl === null ? link.urls : [...link.urls, natsUrl];
       const answered =
-        link.urls.length === 0
+        candidateUrls.length === 0
           ? Option.none()
           : yield* Effect.raceAll(
-              link.urls.map((url) =>
+              candidateUrls.map((url) =>
                 answersAs(url, environmentId).pipe(
                   Effect.flatMap(Effect.fromOption),
                   Effect.map((peer) => ({ url, peer })),

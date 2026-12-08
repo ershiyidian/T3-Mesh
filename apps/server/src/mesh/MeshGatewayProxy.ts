@@ -182,6 +182,13 @@ const resolveGatewayTarget = Effect.fn("MeshGatewayProxy.resolveGatewayTarget")(
   const links = yield* PeerLinks.PeerLinks;
   const linked = yield* links.resolve(targetEnvironmentId).pipe(Effect.option);
   if (Option.isSome(linked)) {
+    if (linked.value.url.includes("/api/mesh/nats-proxy/")) {
+      return {
+        origin: "http://127.0.0.1:1",
+        natsOnly: true,
+        peerBearerToken: linked.value.token,
+      } satisfies GatewayTarget;
+    }
     return {
       origin: linked.value.url,
       peerBearerToken: linked.value.token,
@@ -428,7 +435,10 @@ const proxyHttp = Effect.fn("MeshGatewayProxy.proxyHttp")(function* (input: {
   }
   const response = target.natsOnly
     ? Option.none()
-    : yield* client.execute(upstreamRequest).pipe(Effect.option);
+    : yield* client.execute(upstreamRequest).pipe(
+        natsStatus.connected && knownOnlineInNats ? Effect.timeout("1500 millis") : (self) => self,
+        Effect.option,
+      );
   if (Option.isNone(response)) {
     const bodyStream =
       request.method === "GET" || request.method === "HEAD"
@@ -1017,6 +1027,114 @@ const layerNatsResponder = Layer.effectDiscard(
   }),
 );
 
+const parseNatsProxyRoute = (
+  request: HttpServerRequest.HttpServerRequest,
+): {
+  readonly url: URL;
+  readonly targetEnvironmentId: EnvironmentId;
+  readonly path: string;
+} | null => {
+  const url = requestUrl(request);
+  if (Option.isNone(url)) return null;
+  const match = /^\/api\/mesh\/nats-proxy\/([^/]+)(\/.*)?$/.exec(url.value.pathname);
+  if (match === null) return null;
+  return {
+    url: url.value,
+    targetEnvironmentId: EnvironmentId.make(decodeURIComponent(match[1]!)),
+    path: match[2] || "/",
+  };
+};
+
+const makeNatsProxyHandler = Effect.fn("MeshGatewayProxy.natsProxyHandler")(function* () {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  const remoteIp = Option.getOrElse(request.remoteAddress, () => "");
+  if (
+    remoteIp.length > 0 &&
+    remoteIp !== "127.0.0.1" &&
+    remoteIp !== "::1" &&
+    remoteIp !== "::ffff:127.0.0.1"
+  ) {
+    return HttpServerResponse.text("Forbidden", { status: 403 });
+  }
+  if (!HttpMethod.isHttpMethod(request.method)) {
+    return HttpServerResponse.text("Method Not Allowed", { status: 405 });
+  }
+  const route = parseNatsProxyRoute(request);
+  if (route === null) return HttpServerResponse.text("Bad Request", { status: 400 });
+  const config = yield* ServerConfig.ServerConfig;
+  const environment = yield* ServerEnvironment.ServerEnvironment;
+  const originEnvironmentId = yield* environment.getEnvironmentId;
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(request.headers)) {
+    const lower = name.toLowerCase();
+    if (
+      value === undefined ||
+      HOP_BY_HOP_HEADERS.has(lower) ||
+      lower === "accept-encoding" ||
+      lower === "host"
+    ) {
+      continue;
+    }
+    headers[name] = value;
+  }
+  headers["accept-encoding"] = "identity";
+  const assertion = issueGatewayDelegatedAssertion({
+    stateDir: config.stateDir,
+    originEnvironmentId,
+    targetEnvironmentId: route.targetEnvironmentId,
+    principalSessionId: "nats-peer-bridge",
+    principalSubject: "mesh-peer",
+    delegatedScopes: [
+      "orchestration:read",
+      "orchestration:operate",
+      "filesystem:read",
+      "filesystem:write",
+      "terminal:read",
+    ],
+  });
+  if (assertion !== null) {
+    headers[MESH_DELEGATED_ASSERTION_HEADER] = encodeDelegatedAssertionHeader(assertion);
+    headers[MESH_GATEWAY_ORIGIN_HEADER] = assertion.payload.originEnvironmentId;
+  }
+  const bodyStream =
+    request.method === "GET" || request.method === "HEAD"
+      ? undefined
+      : request.stream.pipe(Stream.toAsyncIterable);
+  const tunneled = yield* Effect.tryPromise({
+    try: () =>
+      executeHttpOverNatsTunnel({
+        targetEnvironmentId: route.targetEnvironmentId,
+        method: request.method,
+        pathAndQuery: `${route.path}${route.url.search ?? ""}`,
+        headers,
+        timeoutMs: 120_000,
+        ...(bodyStream === undefined ? {} : { bodyStream }),
+      }),
+    catch: (cause) => new MeshGatewayTunnelError({ cause }),
+  }).pipe(Effect.option);
+  if (Option.isNone(tunneled)) {
+    return HttpServerResponse.text("Mesh target unavailable", { status: 502 });
+  }
+  const responseHeaders: Record<string, string> = {};
+  for (const [name, value] of Object.entries(tunneled.value.headers)) {
+    const lower = name.toLowerCase();
+    if (value !== undefined && !HOP_BY_HOP_HEADERS.has(lower) && lower !== "set-cookie") {
+      responseHeaders[name] = value;
+    }
+  }
+  const responseStream = Stream.fromAsyncIterable(
+    tunneled.value.body,
+    (cause) => new MeshGatewayTunnelError({ cause }),
+  ).pipe(Stream.ensuring(Effect.sync(tunneled.value.cancel)));
+  return HttpServerResponse.stream(responseStream, {
+    status: tunneled.value.status,
+    headers: responseHeaders,
+    ...(responseHeaders["content-type"] === undefined
+      ? {}
+      : { contentType: responseHeaders["content-type"] }),
+  });
+});
+
 export const makeLayer = (options?: {
   readonly readNatsStatus?: () => NatsMeshPlane.NatsMeshStatusSnapshot;
 }) =>
@@ -1043,6 +1161,7 @@ export const makeLayer = (options?: {
     );
     return Layer.mergeAll(
       layerNatsResponder.pipe(Layer.provide(sharedServicesLayer)),
+      HttpRouter.add("*", "/api/mesh/nats-proxy/*", makeNatsProxyHandler().pipe(Effect.provide(sharedServicesLayer))),
       HttpRouter.add("*", "/api/mesh/proxy/*", makeGatewayHandler(readNatsStatus).pipe(Effect.provide(sharedServicesLayer))),
       HttpRouter.add("*", "/api/mesh/port-proxy/*", makePortProxyHandler(readNatsStatus).pipe(Effect.provide(sharedServicesLayer))),
       HttpRouter.add("GET", "/ws/env/*", makeRpcGatewayHandler(readNatsStatus).pipe(Effect.provide(sharedServicesLayer))),
