@@ -23,6 +23,10 @@ export interface MeshThreadAliasResolution {
   readonly knownLinkRefs: ReadonlyArray<ScopedThreadRef>;
 }
 
+export interface MeshThreadAliasResolutionOptions {
+  readonly knownEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
+}
+
 const EMPTY_INDEX_MAP: ReadonlyMap<string, ClusterThreadAliasIndex> = new Map();
 const EMPTY_LINK_REFS: ReadonlyArray<ScopedThreadRef> = Object.freeze([]);
 
@@ -108,8 +112,19 @@ export function extractMeshThreadAliasEntries(snapshot: unknown): ReadonlyArray<
 
 export function createMeshThreadAliasResolution(
   entries: ReadonlyArray<AliasEntry>,
+  options?: MeshThreadAliasResolutionOptions,
 ): MeshThreadAliasResolution {
-  if (entries.length === 0) return EMPTY_MESH_THREAD_ALIAS_RESOLUTION;
+  const knownEnvironmentIds = options?.knownEnvironmentIds;
+  if (entries.length === 0) {
+    if (knownEnvironmentIds === undefined) return EMPTY_MESH_THREAD_ALIAS_RESOLUTION;
+    return {
+      indexesByClusterId: EMPTY_INDEX_MAP,
+      resolveWriterRef: (ref) => (knownEnvironmentIds.has(ref.environmentId) ? ref : null),
+      resolveAlias: () => null,
+      resolveCanonicalRef: (ref) => ref,
+      knownLinkRefs: EMPTY_LINK_REFS,
+    };
+  }
 
   const entriesByCluster = new Map<string, Array<AliasEntry>>();
   for (const entry of entries) {
@@ -211,9 +226,13 @@ export function createMeshThreadAliasResolution(
   const resolveWriterRef = (ref: ScopedThreadRef) => {
     const canonical = resolveAlias(ref);
     if (canonical) return writers.get(threadKey(canonical)) ?? null;
-    return indexesByClusterId.has(ref.environmentId) || clustersByLegacyKey.has(threadKey(ref))
-      ? null
-      : ref;
+    if (indexesByClusterId.has(ref.environmentId) || clustersByLegacyKey.has(threadKey(ref))) {
+      return null;
+    }
+    if (knownEnvironmentIds !== undefined && !knownEnvironmentIds.has(ref.environmentId)) {
+      return null;
+    }
+    return ref;
   };
 
   const knownLinkRefsMap = new Map<string, ScopedThreadRef>();
@@ -236,8 +255,29 @@ export function createMeshThreadAliasResolution(
 
 export function createMeshThreadAliasResolutionFromSnapshot(
   snapshot: unknown,
+  options?: MeshThreadAliasResolutionOptions,
 ): MeshThreadAliasResolution {
-  return createMeshThreadAliasResolution(extractMeshThreadAliasEntries(snapshot));
+  return createMeshThreadAliasResolution(extractMeshThreadAliasEntries(snapshot), options);
+}
+
+export function serializeMeshThreadAliasesJson(snapshot: unknown): string | null {
+  const entries = extractMeshThreadAliasEntries(snapshot);
+  if (entries.length === 0) return null;
+  const clusterIds = new Set<string>();
+  const threadAliases = entries.map((entry) => {
+    clusterIds.add(entry.clusterId);
+    return {
+      clusterId: entry.clusterId,
+      logicalThreadId: entry.logicalThreadId,
+      legacyRefs: (entry.legacyRefs ?? []).map((ref) => ({
+        environmentId: ref.environmentId,
+        threadId: ref.threadId,
+      })),
+    };
+  });
+  return JSON.stringify(
+    clusterIds.size === 1 ? { clusterId: [...clusterIds][0], threadAliases } : { threadAliases },
+  );
 }
 
 export function resolveThreadAppPath(
@@ -250,7 +290,9 @@ export function resolveThreadAppPath(
   } catch {
     return appPath;
   }
-  const match = /^\/([^/]+)\/([^/]+)\/?$/.exec(url.pathname);
+  const prefixedMatch = /^\/threads\/([^/]+)\/([^/]+)\/?$/.exec(url.pathname);
+  const hasThreadsPrefix = prefixedMatch !== null;
+  const match = prefixedMatch ?? /^\/([^/]+)\/([^/]+)\/?$/.exec(url.pathname);
   if (match === null) return appPath;
   let environmentId: string;
   let threadId: string;
@@ -260,15 +302,21 @@ export function resolveThreadAppPath(
   } catch {
     return appPath;
   }
-  if (RESERVED_TOP_LEVEL_SEGMENTS.has(environmentId)) return appPath;
+  if (!hasThreadsPrefix && RESERVED_TOP_LEVEL_SEGMENTS.has(environmentId)) return appPath;
   const rawRef: ScopedThreadRef = {
     environmentId: EnvironmentId.make(environmentId),
     threadId: ThreadId.make(threadId),
   };
   const resolved = resolution.resolveAlias(rawRef);
+  if (resolved === null) {
+    return hasThreadsPrefix
+      ? `/${encodeURIComponent(rawRef.environmentId)}/${encodeURIComponent(rawRef.threadId)}${url.search}${url.hash}`
+      : appPath;
+  }
   if (
-    resolved === null ||
-    (resolved.environmentId === rawRef.environmentId && resolved.threadId === rawRef.threadId)
+    !hasThreadsPrefix &&
+    resolved.environmentId === rawRef.environmentId &&
+    resolved.threadId === rawRef.threadId
   ) {
     return appPath;
   }

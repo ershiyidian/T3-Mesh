@@ -2,9 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   createAndroidShellNativeHost,
   createAndroidShellSettings,
-  getAndroidShellSettings,
   getNativeHost,
   resetNativeHostForTests,
+  syncAndroidMeshThreadAliases,
   type T3AndroidRawBridge,
 } from "./nativeHost";
 
@@ -54,13 +54,25 @@ function makeRawAndroidBridge(overrides?: Partial<T3AndroidRawBridge>): T3Androi
         environmentId: "env-1",
         deviceId: "xiaomi-pad-6s-pro",
       }),
-    getEdgeServiceStatusJson: () => JSON.stringify({ enabled: true, running: true, gatewayUrl: "https://t3.example.com", preferRemoteWebUi: false }),
+    getEdgeServiceStatusJson: () =>
+      JSON.stringify({
+        enabled: true,
+        running: true,
+        gatewayUrl: "https://t3.example.com",
+        preferRemoteWebUi: false,
+      }),
     setEdgeServiceEnabled: vi.fn(),
-    getGatewayPoolJson: () => JSON.stringify([{ label: "Gateway A", baseUrl: "https://t3.example.com" }]),
-    getPushChannelStatusJson: () => JSON.stringify({ registered: true, endpoint: "https://push.example.com" }),
+    getGatewayPoolJson: () =>
+      JSON.stringify([{ label: "Gateway A", baseUrl: "https://t3.example.com" }]),
+    getPushChannelStatusJson: () =>
+      JSON.stringify({ registered: true, endpoint: "https://push.example.com" }),
     requestIgnoreBatteryOptimizations: vi.fn(() => true),
     setPreferRemoteWebUi: vi.fn(),
     registerUnifiedPush: vi.fn(() => true),
+    syncMeshThreadAliasesJson: vi.fn(() => true),
+    getMeshThreadAliasesJson: vi.fn(() =>
+      JSON.stringify({ clusterId: "cluster-1", threadAliases: [] }),
+    ),
     ...overrides,
   };
 }
@@ -68,6 +80,7 @@ function makeRawAndroidBridge(overrides?: Partial<T3AndroidRawBridge>): T3Androi
 describe("web nativeHost adapter", () => {
   afterEach(() => {
     resetNativeHostForTests();
+    vi.unstubAllGlobals();
     if (typeof window !== "undefined") {
       delete window.__T3_ANDROID_BRIDGE__;
     }
@@ -109,5 +122,11 @@ describe("web nativeHost adapter", () => {
     expect(settings?.registerUnifiedPush()).toBe(true);
     settings?.setEdgeServiceEnabled(false);
     expect(raw.setEdgeServiceEnabled).toHaveBeenCalledWith(false);
+    const aliasPayload = JSON.stringify({ clusterId: "cluster-1", threadAliases: [] });
+    expect(settings?.syncMeshThreadAliasesJson(aliasPayload)).toBe(true);
+    expect(raw.syncMeshThreadAliasesJson).toHaveBeenCalledWith(aliasPayload);
+    expect(settings?.getMeshThreadAliasesJson()).toBe(aliasPayload);
+    vi.stubGlobal("window", { __T3_ANDROID_BRIDGE__: raw });
+    expect(syncAndroidMeshThreadAliases(aliasPayload)).toBe(true);
   });
 });

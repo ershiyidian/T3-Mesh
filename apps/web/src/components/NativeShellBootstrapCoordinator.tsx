@@ -4,7 +4,8 @@ import { useEffect, useRef } from "react";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectPairing } from "../connection/onboarding";
-import { getNativeHost } from "../platform/nativeHost";
+import { getNativeHost, syncAndroidMeshThreadAliases } from "../platform/nativeHost";
+import { meshThreadAliasesJsonAtom } from "../state/mesh";
 import { useAtomCommand } from "../state/use-atom-command";
 
 /**
@@ -13,11 +14,18 @@ import { useAtomCommand } from "../state/use-atom-command";
  */
 export function NativeShellBootstrapCoordinator() {
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
+  const aliasesJson = useAtomValue(meshThreadAliasesJsonAtom);
   const runConnectPairing = useAtomCommand(connectPairing, { reportFailure: false });
   const attemptedRef = useRef(false);
+  const lastSyncedAliasesRef = useRef<string | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- one-shot native-shell bootstrap pairing once catalog loads empty
   useEffect(() => {
+    if (aliasesJson !== null && aliasesJson !== lastSyncedAliasesRef.current) {
+      if (syncAndroidMeshThreadAliases(aliasesJson)) {
+        lastSyncedAliasesRef.current = aliasesJson;
+      }
+    }
     if (attemptedRef.current) return;
     const host = getNativeHost();
     if (host.info.hostKind !== "android-shell" && host.info.hostKind !== "ios-shell") {
@@ -54,7 +62,7 @@ export function NativeShellBootstrapCoordinator() {
     })().catch((error) => {
       console.warn("NativeShellBootstrapCoordinator pairing failed:", error);
     });
-  }, [catalog.entries.size, catalog.isReady, runConnectPairing]);
+  }, [aliasesJson, catalog.entries.size, catalog.isReady, runConnectPairing]);
 
   return null;
 }

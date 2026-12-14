@@ -80,11 +80,21 @@ export function isThreadRefDifferent(left: ScopedThreadRef, right: ScopedThreadR
 /** The router keeps reserved characters encoded in location.pathname. */
 export function isThreadRoutePathname(pathname: string, ref: ScopedThreadRef): boolean {
   const parts = pathname.replace(/\/$/, "").split("/");
-  if (parts.length !== 3 || parts[0] !== "") return false;
+  let rawEnvironmentId: string;
+  let rawThreadId: string;
+  if (parts.length === 3 && parts[0] === "") {
+    rawEnvironmentId = parts[1]!;
+    rawThreadId = parts[2]!;
+  } else if (parts.length === 4 && parts[0] === "" && parts[1] === "threads") {
+    rawEnvironmentId = parts[2]!;
+    rawThreadId = parts[3]!;
+  } else {
+    return false;
+  }
   try {
     return (
-      decodeURIComponent(parts[1]!) === ref.environmentId &&
-      decodeURIComponent(parts[2]!) === ref.threadId
+      decodeURIComponent(rawEnvironmentId) === ref.environmentId &&
+      decodeURIComponent(rawThreadId) === ref.threadId
     );
   } catch {
     return false;

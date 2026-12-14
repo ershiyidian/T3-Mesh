@@ -31,6 +31,8 @@ export interface T3AndroidRawBridge {
   setPreferRemoteWebUi?(enabled: boolean): void;
   registerUnifiedPush?(): boolean;
   consumeMeshPairingBootstrap?(): boolean;
+  syncMeshThreadAliasesJson?(rawJson: string): boolean;
+  getMeshThreadAliasesJson?(): string | null;
 }
 
 declare global {
@@ -148,6 +150,8 @@ export interface AndroidShellSettings {
   requestIgnoreBatteryOptimizations(): boolean;
   setPreferRemoteWebUi(enabled: boolean): void;
   registerUnifiedPush(): boolean;
+  syncMeshThreadAliasesJson(rawJson: string): boolean;
+  getMeshThreadAliasesJson(): string | null;
 }
 
 export function getAndroidShellSettings(): AndroidShellSettings | null {
@@ -165,5 +169,17 @@ export function createAndroidShellSettings(raw: T3AndroidRawBridge): AndroidShel
     requestIgnoreBatteryOptimizations: () => Boolean(raw.requestIgnoreBatteryOptimizations?.()),
     setPreferRemoteWebUi: (enabled) => raw.setPreferRemoteWebUi?.(enabled),
     registerUnifiedPush: () => Boolean(raw.registerUnifiedPush?.()),
+    syncMeshThreadAliasesJson: (rawJson) => Boolean(raw.syncMeshThreadAliasesJson?.(rawJson)),
+    getMeshThreadAliasesJson: () => raw.getMeshThreadAliasesJson?.() ?? null,
   };
+}
+
+export function syncAndroidMeshThreadAliases(rawJson: string): boolean {
+  const raw = typeof window === "undefined" ? undefined : window.__T3_ANDROID_BRIDGE__;
+  if (!raw?.syncMeshThreadAliasesJson) return false;
+  try {
+    return Boolean(raw.syncMeshThreadAliasesJson(rawJson));
+  } catch {
+    return false;
+  }
 }

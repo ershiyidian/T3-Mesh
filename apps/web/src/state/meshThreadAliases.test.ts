@@ -10,6 +10,7 @@ import {
   createMeshThreadAliasResolutionFromSnapshot,
   EMPTY_MESH_THREAD_ALIAS_RESOLUTION,
   resolveThreadAppPath,
+  serializeMeshThreadAliasesJson,
 } from "./meshThreadAliases";
 
 describe("meshThreadAliases", () => {
@@ -216,5 +217,96 @@ describe("meshThreadAliases", () => {
     expect(resolveThreadAppPath("/new?prompt=hello", resolution)).toBe("/new?prompt=hello");
     expect(resolveThreadAppPath("/projects/proj-1", resolution)).toBe("/projects/proj-1");
     expect(resolveThreadAppPath("/draft/draft-1", resolution)).toBe("/draft/draft-1");
+  });
+
+  it("does not treat unknown canonical cluster refs as writers during cold start", () => {
+    const knownEnvironmentIds = new Set([EnvironmentId.make("env-a")]);
+    const coldStart = createMeshThreadAliasResolutionFromSnapshot(null, { knownEnvironmentIds });
+    const canonicalRef = {
+      environmentId: EnvironmentId.make("cluster-1"),
+      threadId: ThreadId.make("logical-1"),
+    };
+    const directRef = {
+      environmentId: EnvironmentId.make("env-a"),
+      threadId: ThreadId.make("thread-1"),
+    };
+
+    expect(coldStart.resolveWriterRef(canonicalRef)).toBeNull();
+    expect(coldStart.resolveWriterRef(directRef)).toEqual(directRef);
+
+    const loaded = createMeshThreadAliasResolutionFromSnapshot(
+      {
+        threadAliases: [
+          {
+            clusterId: "cluster-1",
+            logicalThreadId: "logical-1",
+            legacyRefs: [
+              { environmentId: "env-a", threadId: "thread-1" },
+              { environmentId: "env-b", threadId: "thread-2" },
+            ],
+            writerRef: { environmentId: "env-b", threadId: "thread-2" },
+          },
+        ],
+      },
+      { knownEnvironmentIds },
+    );
+    expect(loaded.resolveWriterRef(canonicalRef)).toEqual({
+      environmentId: EnvironmentId.make("env-b"),
+      threadId: ThreadId.make("thread-2"),
+    });
+  });
+
+  it("resolves /threads/env/thread paths in resolveThreadAppPath", () => {
+    const resolution = createMeshThreadAliasResolutionFromSnapshot({
+      threadAliases: [
+        {
+          clusterId: "cluster-1",
+          logicalThreadId: "legacy:5:env-a:thread-1",
+          originEnvironmentId: "env-a",
+          threadId: "thread-1",
+        },
+      ],
+    });
+
+    expect(resolveThreadAppPath("/threads/env-a/thread-1?prompt=resume#top", resolution)).toBe(
+      "/cluster-1/legacy%3A5%3Aenv-a%3Athread-1?prompt=resume#top",
+    );
+    expect(
+      resolveThreadAppPath("/threads/cluster-1/legacy%3A5%3Aenv-a%3Athread-1", resolution),
+    ).toBe("/cluster-1/legacy%3A5%3Aenv-a%3Athread-1");
+    expect(
+      resolveThreadAppPath(
+        "/threads/local-env/thread-1?prompt=hi",
+        EMPTY_MESH_THREAD_ALIAS_RESOLUTION,
+      ),
+    ).toBe("/local-env/thread-1?prompt=hi");
+    expect(resolveThreadAppPath("/threads/only-one", resolution)).toBe("/threads/only-one");
+  });
+
+  it("serializes mesh thread aliases for Android shell sync", () => {
+    expect(serializeMeshThreadAliasesJson(null)).toBeNull();
+    expect(serializeMeshThreadAliasesJson({ threadAliases: [] })).toBeNull();
+
+    const json = serializeMeshThreadAliasesJson({
+      threadAliases: [
+        {
+          clusterId: "cluster-1",
+          logicalThreadId: "logical-1",
+          legacyRefs: [{ environmentId: "env-a", threadId: "thread-1" }],
+          writerRef: { environmentId: "env-b", threadId: "thread-2" },
+        },
+      ],
+    });
+    expect(json).not.toBeNull();
+    expect(JSON.parse(json!)).toEqual({
+      clusterId: "cluster-1",
+      threadAliases: [
+        {
+          clusterId: "cluster-1",
+          logicalThreadId: "logical-1",
+          legacyRefs: [{ environmentId: "env-a", threadId: "thread-1" }],
+        },
+      ],
+    });
   });
 });

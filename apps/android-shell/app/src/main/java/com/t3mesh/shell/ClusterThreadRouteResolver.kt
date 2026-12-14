@@ -140,6 +140,11 @@ class ClusterThreadAliasIndex(
                 discoveredClusters.add(cid)
                 val legacyJson = item.optJSONArray("legacyRefs") ?: JSONArray()
                 val legacyRefs = mutableListOf<ScopedThreadRef>()
+                val originEnvId = item.optString("originEnvironmentId").trim()
+                val flatThreadId = item.optString("threadId").trim()
+                if (originEnvId.isNotEmpty() && flatThreadId.isNotEmpty()) {
+                    legacyRefs.add(ScopedThreadRef(originEnvId, flatThreadId))
+                }
                 for (j in 0 until legacyJson.length()) {
                     val refObj = legacyJson.optJSONObject(j) ?: continue
                     val envId = refObj.optString("environmentId").trim()
@@ -163,6 +168,22 @@ class ClusterThreadAliasIndex(
 object ClusterThreadRouteResolver {
     private val APP_SCHEMES = setOf("t3code", "t3code-dev", "t3code-preview")
     private val DEFAULT_ALLOWED_HOSTS = setOf("app.t3.codes", "appassets.androidplatform.net")
+    private val RESERVED_TOP_LEVEL_SEGMENTS = setOf(
+        "approve-agent",
+        "connect",
+        "connect-agent",
+        "draft",
+        "guest",
+        "issues",
+        "new",
+        "pair",
+        "projects",
+        "pull-requests",
+        "settings",
+        "threads",
+        "usage",
+        "welcome",
+    )
 
     fun resolveDeepLink(
         rawUrl: String?,
@@ -228,6 +249,18 @@ object ClusterThreadRouteResolver {
         if (normalizedPath.isEmpty()) {
             return ResolvedThreadRoute("/$suffixQueryHash", null, false)
         }
+        val directSegments = normalizedPath.trimEnd('/').split('/')
+        if (
+            directSegments.size == 2 &&
+            directSegments[0].isNotBlank() &&
+            directSegments[1].isNotBlank()
+        ) {
+            val envId = decodeSegment(directSegments[0])
+            if (envId !in RESERVED_TOP_LEVEL_SEGMENTS) {
+                val threadId = decodeSegment(directSegments[1])
+                return resolveScopedRoute(envId, threadId, suffixQueryHash, aliasIndex, pathPrefix = "")
+            }
+        }
         return ResolvedThreadRoute("/$normalizedPath$suffixQueryHash", null, false)
     }
 
@@ -253,6 +286,7 @@ object ClusterThreadRouteResolver {
         threadId: String,
         tailAndQuery: String,
         aliasIndex: ClusterThreadAliasIndex?,
+        pathPrefix: String = "/threads",
     ): ResolvedThreadRoute {
         val rawRef = ScopedThreadRef(envId, threadId)
         if (aliasIndex != null) {
@@ -266,11 +300,11 @@ object ClusterThreadRouteResolver {
                     aliasIndex.resolveScoped(decodedRef)
                 }
             if (resolved != null) {
-                val path = "/threads/${encodeSegment(resolved.environmentId)}/${encodeSegment(resolved.threadId)}$tailAndQuery"
+                val path = "$pathPrefix/${encodeSegment(resolved.environmentId)}/${encodeSegment(resolved.threadId)}$tailAndQuery"
                 return ResolvedThreadRoute(path, resolved, false)
             }
         }
-        val path = "/threads/${encodeSegment(rawRef.environmentId)}/${encodeSegment(rawRef.threadId)}$tailAndQuery"
+        val path = "$pathPrefix/${encodeSegment(rawRef.environmentId)}/${encodeSegment(rawRef.threadId)}$tailAndQuery"
         return ResolvedThreadRoute(path, rawRef, false)
     }
 

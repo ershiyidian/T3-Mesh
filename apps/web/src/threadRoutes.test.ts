@@ -37,6 +37,9 @@ describe("threadRoutes", () => {
     expect(isThreadRoutePathname("/env-2/thread-1", ref)).toBe(false);
     expect(isThreadRoutePathname("/draft/thread-1", ref)).toBe(false);
     expect(isThreadRoutePathname("/env-1/thread-1/extra", ref)).toBe(false);
+    expect(isThreadRoutePathname("/threads/env-1/thread-1", ref)).toBe(true);
+    expect(isThreadRoutePathname("/threads/env-1/thread-1/", ref)).toBe(true);
+    expect(isThreadRoutePathname("/threads/env-1/thread-1/extra", ref)).toBe(false);
 
     const encodedRef = scopeThreadRef("env space" as never, ThreadId.make("mcp:example/part"));
     expect(isThreadRoutePathname("/env%20space/mcp%3Aexample%2Fpart", encodedRef)).toBe(true);

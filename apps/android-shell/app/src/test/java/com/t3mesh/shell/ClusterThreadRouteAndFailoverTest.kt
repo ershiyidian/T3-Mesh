@@ -163,4 +163,24 @@ class ClusterThreadRouteAndFailoverTest {
         assertEquals("https://gw-a.example.com", recovered)
         assertEquals("cluster-alpha", engine.activeClusterId())
     }
+
+    @Test
+    fun directThreadRoutesResolveWithoutRedirectLoopAndParseSyncedJson() {
+        val index = sampleAliasIndex()
+        val allowedHosts = setOf("gw-a.example.com")
+        val fromDirectLegacy = ClusterThreadRouteResolver.extractPreservedRoute(
+            "https://gw-a.example.com/env-laptop/thread-shared?tab=diff#bottom",
+            index,
+            allowedHosts,
+        )
+        assertEquals("/cluster-alpha/logical-1?tab=diff#bottom", fromDirectLegacy)
+        val alreadyCanonical = ClusterThreadRouteResolver.resolveDeepLink(
+            "https://gw-a.example.com/cluster-alpha/logical-1?tab=diff#bottom",
+            index,
+            allowedHosts,
+        )
+        assertNotNull(alreadyCanonical)
+        assertEquals("/cluster-alpha/logical-1?tab=diff#bottom", alreadyCanonical!!.path)
+        assertEquals(ScopedThreadRef("cluster-alpha", "logical-1"), alreadyCanonical.threadRef)
+    }
 }

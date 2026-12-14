@@ -16,6 +16,7 @@ import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   createMeshThreadAliasResolutionFromSnapshot,
+  serializeMeshThreadAliasesJson,
   type MeshThreadAliasResolution,
 } from "./meshThreadAliases";
 import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
@@ -76,8 +77,20 @@ const meshViewSnapshotAtom = Atom.make((get): MeshViewSnapshot | null => {
 }).pipe(Atom.withLabel("web-mesh-view-snapshot"));
 
 export const meshThreadAliasResolutionAtom = Atom.make((get): MeshThreadAliasResolution => {
-  return createMeshThreadAliasResolutionFromSnapshot(get(meshViewSnapshotAtom));
+  const snapshot = get(meshViewSnapshotAtom);
+  const catalog = get(environmentCatalog.catalogValueAtom);
+  const knownEnvironmentIds = new Set<EnvironmentId>(catalog.entries.keys());
+  if (snapshot) {
+    for (const node of snapshot.nodes) {
+      knownEnvironmentIds.add(node.environmentId);
+    }
+  }
+  return createMeshThreadAliasResolutionFromSnapshot(snapshot, { knownEnvironmentIds });
 }).pipe(Atom.withLabel("web-mesh-thread-alias-resolution"));
+
+export const meshThreadAliasesJsonAtom = Atom.make((get): string | null => {
+  return serializeMeshThreadAliasesJson(get(meshViewSnapshotAtom));
+}).pipe(Atom.withLabel("web-mesh-thread-aliases-json"));
 
 export function useMeshThreadAliasResolution(): MeshThreadAliasResolution {
   return useAtomValue(meshThreadAliasResolutionAtom);
