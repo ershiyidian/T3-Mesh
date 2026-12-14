@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -8,11 +12,15 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type { ClusterRoster } from "./ClusterRoster.ts";
-import { buildMeshNodeRegistry, buildProviderRoutes } from "./MeshNodeRegistry.ts";
 import {
-  fetchMeshPeerProviderCatalogs,
-  fetchMeshPeerShellSnapshots,
-} from "./MeshPeerTransport.ts";
+  generateClusterRootCa,
+  generateNodeKeyPair,
+  issueNodeCertificate,
+  issueRevocationList,
+} from "./ClusterTrust.ts";
+import { upsertPersistedKnownNode } from "./MeshKnownNodeStore.ts";
+import { buildMeshNodeRegistry, buildProviderRoutes } from "./MeshNodeRegistry.ts";
+import { fetchMeshPeerProviderCatalogs, fetchMeshPeerShellSnapshots } from "./MeshPeerTransport.ts";
 import { isProviderLocallyReady } from "./MeshProviderRouter.ts";
 
 describe("MeshNodeRegistry", () => {
@@ -475,4 +483,127 @@ describe("MeshNodeRegistry", () => {
       expect(catalogResult.unavailableEnvironments).toEqual([envOffline]);
     }),
   );
+
+  it("keeps persisted known nodes offline on cold start and excludes revoked nodes from all sources", () => {
+    const stateDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-registry-known-"));
+    try {
+      const ca = generateClusterRootCa("cluster-reg");
+      const localEnv = EnvironmentId.make("env-local");
+      const cachedOnlyEnv = EnvironmentId.make("env-cached-only");
+      const cachedAndLiveEnv = EnvironmentId.make("env-cached-live");
+      const revokedEnv = EnvironmentId.make("env-revoked");
+      const keyPair = generateNodeKeyPair();
+      const crl = issueRevocationList({
+        ca,
+        clusterEpoch: 2,
+        revokedEnvironmentIds: [revokedEnv],
+        nowMs: 1_000,
+      });
+      NodeFS.writeFileSync(
+        NodePath.join(stateDir, "cluster-trust.json"),
+        JSON.stringify({
+          clusterId: ca.clusterId,
+          selfEnvironmentId: localEnv,
+          nodeKeyPair: keyPair,
+          caPublicKeyPem: ca.publicKeyPem,
+          caPrivateKeyPem: null,
+          certificate: issueNodeCertificate({
+            ca,
+            environmentId: localEnv,
+            nodePublicKeyPem: keyPair.publicKeyPem,
+            maxAccess: "full-access",
+            nowMs: 1_000,
+          }),
+          crl: null,
+        }),
+        "utf8",
+      );
+      upsertPersistedKnownNode(stateDir, {
+        environmentId: cachedOnlyEnv,
+        label: "S1",
+        endpoints: ["http://10.144.144.11:3773"],
+        source: "cluster-announcement",
+        updatedAt: 1_200,
+      });
+      upsertPersistedKnownNode(stateDir, {
+        environmentId: cachedAndLiveEnv,
+        label: "S2",
+        endpoints: ["http://10.144.144.12:3773"],
+        source: "cluster-announcement",
+        updatedAt: 1_200,
+      });
+      upsertPersistedKnownNode(stateDir, {
+        environmentId: revokedEnv,
+        label: "Revoked",
+        endpoints: ["http://10.144.144.99:3773"],
+        source: "cluster-announcement",
+        updatedAt: 1_200,
+      });
+      NodeFS.writeFileSync(
+        NodePath.join(stateDir, "cluster-trust.json"),
+        JSON.stringify({
+          clusterId: ca.clusterId,
+          selfEnvironmentId: localEnv,
+          nodeKeyPair: keyPair,
+          caPublicKeyPem: ca.publicKeyPem,
+          caPrivateKeyPem: null,
+          certificate: issueNodeCertificate({
+            ca,
+            environmentId: localEnv,
+            nodePublicKeyPem: keyPair.publicKeyPem,
+            maxAccess: "full-access",
+            nowMs: 1_000,
+          }),
+          crl,
+        }),
+        "utf8",
+      );
+
+      const nodes = buildMeshNodeRegistry({
+        local: {
+          environmentId: localEnv,
+          label: "Local",
+          capabilities: [],
+          lastSeenAt: 1_000,
+          leaseExpiresAt: 2_000,
+        },
+        stateDir,
+        peers: [
+          {
+            environmentId: cachedAndLiveEnv,
+            label: "S2",
+            urls: ["http://10.144.144.12:3773"],
+            access: "full-access",
+            linkedAt: DateTime.makeUnsafe(0),
+            expiresAt: DateTime.makeUnsafe(5_000),
+            lastReachedAt: DateTime.makeUnsafe(1_400),
+            lastError: null,
+            status: "reachable",
+          },
+          {
+            environmentId: revokedEnv,
+            label: "Revoked",
+            urls: ["http://10.144.144.99:3773"],
+            access: "full-access",
+            linkedAt: DateTime.makeUnsafe(0),
+            expiresAt: DateTime.makeUnsafe(5_000),
+            lastReachedAt: DateTime.makeUnsafe(1_400),
+            lastError: null,
+            status: "reachable",
+          },
+        ],
+        nowMs: 1_500,
+      });
+
+      const cachedOnly = nodes.find((node) => node.environmentId === cachedOnlyEnv);
+      const cachedAndLive = nodes.find((node) => node.environmentId === cachedAndLiveEnv);
+      expect(cachedOnly?.presence).toBe("offline");
+      expect(cachedOnly?.leaseExpiresAt).toBe(0);
+      expect(cachedOnly?.label).toBe("S1");
+      expect(cachedAndLive?.presence).toBe("online");
+      expect(nodes.find((node) => node.environmentId === revokedEnv)).toBeUndefined();
+    } finally {
+      NodeFS.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 });

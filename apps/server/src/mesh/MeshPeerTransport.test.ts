@@ -1,3 +1,7 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -10,8 +14,16 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as ServerConfig from "../config.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import {
+  generateClusterRootCa,
+  generateNodeKeyPair,
+  issueNodeCertificate,
+  issueRevocationList,
+} from "./ClusterTrust.ts";
+import { upsertPersistedKnownNode } from "./MeshKnownNodeStore.ts";
 import {
   fetchMeshPeerProviderCatalogs,
   fetchMeshPeerShellSnapshots,
@@ -316,6 +328,86 @@ describe("MeshPeerTransport", () => {
         expect(mcpCalls).toBe(0);
         expect(zeroHops.snapshots).toEqual([]);
         expect(zeroHops.unavailableEnvironments).toEqual([envE]);
+      }),
+  );
+
+  it.effect(
+    "surfaces persisted known unlinked nodes when NATS is offline and never dials or restores revoked peers",
+    () =>
+      Effect.gen(function* () {
+        const stateDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-peer-transport-"));
+        try {
+          const ca = generateClusterRootCa("cluster-transport");
+          const keyPair = generateNodeKeyPair();
+          const crl = issueRevocationList({
+            ca,
+            clusterEpoch: 2,
+            revokedEnvironmentIds: [envC],
+            nowMs: 1_000,
+          });
+          NodeFS.writeFileSync(
+            NodePath.join(stateDir, "cluster-trust.json"),
+            JSON.stringify({
+              clusterId: ca.clusterId,
+              selfEnvironmentId: envA,
+              nodeKeyPair: keyPair,
+              caPublicKeyPem: ca.publicKeyPem,
+              caPrivateKeyPem: null,
+              certificate: issueNodeCertificate({
+                ca,
+                environmentId: envA,
+                nodePublicKeyPem: keyPair.publicKeyPem,
+                maxAccess: "full-access",
+                nowMs: 1_000,
+              }),
+              crl,
+            }),
+            "utf8",
+          );
+          upsertPersistedKnownNode(stateDir, {
+            environmentId: envE,
+            label: "Persisted E",
+            endpoints: ["http://10.144.144.55:3773"],
+            source: "cluster-announcement",
+            updatedAt: 1_500,
+          });
+
+          const dialed: Array<EnvironmentId> = [];
+          const layer = Layer.mergeAll(
+            Layer.succeed(ServerConfig.ServerConfig, {
+              stateDir,
+              port: 3773,
+            } as ServerConfig.ServerConfig["Service"]),
+            Layer.succeed(PeerLinks.PeerLinks, {
+              list: Effect.succeed([
+                { ...makeLink(envB, "reachable"), urls: ["http://10.144.144.22:3773"] },
+                { ...makeLink(envC, "reachable"), urls: ["http://10.144.144.33:3773"] },
+              ]),
+            } as unknown as PeerLinks.PeerLinks["Service"]),
+            Layer.succeed(PeerMcpClient.PeerMcpClient, {
+              call: (req: { readonly environmentId: EnvironmentId }) => {
+                dialed.push(req.environmentId);
+                return Effect.succeed({
+                  environmentId: req.environmentId,
+                  snapshot: makeSnapshot(7),
+                });
+              },
+            } as unknown as PeerMcpClient.PeerMcpClient["Service"]),
+          );
+
+          const result = yield* resolveTransitiveMeshShellSnapshots({
+            includeArchived: true,
+            selfEnvironmentId: envA,
+            discoveredEnvironmentIds: [envC],
+            remainingHops: 1,
+          }).pipe(Effect.provide(layer));
+
+          expect(dialed).toEqual([envB]);
+          expect(result.snapshots.map((item) => item.environmentId)).toEqual([envB]);
+          expect(result.unavailableEnvironments).toEqual([envE]);
+        } finally {
+          NodeFS.rmSync(stateDir, { recursive: true, force: true });
+        }
       }),
   );
 });

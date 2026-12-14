@@ -9,6 +9,11 @@ import type {
 import * as DateTime from "effect/DateTime";
 import { ClusterRoster } from "./ClusterRoster.ts";
 import { listDevices } from "./MeshDevicePlane.ts";
+import {
+  loadPersistedKnownNodes,
+  readKnownNodeTrustGuard,
+  type PersistedKnownNodeEntry,
+} from "./MeshKnownNodeStore.ts";
 import type { ServerProvider } from "@t3tools/contracts";
 
 export interface LocalMeshNode {
@@ -37,9 +42,29 @@ export function buildMeshNodeRegistry(input: {
   readonly devices?: ReadonlyArray<MeshDeviceDescriptor>;
   readonly providerRoutes?: ReadonlyArray<MeshProviderRoute>;
   readonly remoteResources?: ReadonlyMap<EnvironmentId, HostResourcesSnapshot>;
+  readonly persistedKnownNodes?: ReadonlyArray<PersistedKnownNodeEntry>;
+  readonly stateDir?: string;
+  readonly revokedEnvironmentIds?: ReadonlySet<EnvironmentId> | ReadonlyArray<EnvironmentId>;
   readonly nowMs: number;
 }): MeshNodeDescriptor[] {
   const now = input.nowMs;
+  const revoked = new Set<EnvironmentId>(input.revokedEnvironmentIds ?? []);
+  if (input.roster?.currentCrl) {
+    for (const id of input.roster.currentCrl.payload.revokedEnvironmentIds) {
+      revoked.add(id);
+    }
+  }
+  if (input.stateDir !== undefined) {
+    const guard = readKnownNodeTrustGuard(input.stateDir, input.roster?.currentCrl ?? null);
+    for (const id of guard.revokedEnvironmentIds) {
+      revoked.add(id);
+    }
+  }
+  const persistedNodes =
+    input.persistedKnownNodes ??
+    (input.stateDir !== undefined
+      ? loadPersistedKnownNodes(input.stateDir, { extraCrl: input.roster?.currentCrl ?? null })
+      : []);
   const nodes: MeshNodeDescriptor[] = [
     {
       nodeId: `server:${input.local.environmentId}`,
@@ -55,9 +80,27 @@ export function buildMeshNodeRegistry(input: {
     },
   ];
 
+  for (const entry of persistedNodes) {
+    if (entry.environmentId === input.local.environmentId || revoked.has(entry.environmentId)) {
+      continue;
+    }
+    nodes.push({
+      nodeId: `server:${entry.environmentId}`,
+      environmentId: entry.environmentId,
+      kind: "server",
+      label: entry.label,
+      presence: "offline",
+      capabilities: [],
+      grantedScopes: [],
+      lastSeenAt: entry.lastVerifiedAt ?? entry.updatedAt,
+      leaseExpiresAt: 0,
+    });
+  }
+
   for (const entry of input.roster?.listNodes() ?? []) {
     const { beacon } = entry;
-    if (beacon.environmentId === input.local.environmentId) continue;
+    if (beacon.environmentId === input.local.environmentId || revoked.has(beacon.environmentId))
+      continue;
     const resource = input.remoteResources?.get(beacon.environmentId);
     nodes.push({
       nodeId: `server:${beacon.environmentId}`,
@@ -81,7 +124,8 @@ export function buildMeshNodeRegistry(input: {
   }
 
   for (const peer of input.peers ?? []) {
-    if (peer.environmentId === input.local.environmentId) continue;
+    if (peer.environmentId === input.local.environmentId || revoked.has(peer.environmentId))
+      continue;
     const resource = peer.resources ?? input.remoteResources?.get(peer.environmentId);
     nodes.push({
       nodeId: `server:${peer.environmentId}`,
@@ -100,7 +144,8 @@ export function buildMeshNodeRegistry(input: {
   }
 
   for (const server of input.discoveredServers ?? []) {
-    if (server.environmentId === input.local.environmentId) continue;
+    if (server.environmentId === input.local.environmentId || revoked.has(server.environmentId))
+      continue;
     nodes.push({
       nodeId: `server:${server.environmentId}`,
       environmentId: server.environmentId,
@@ -144,7 +189,10 @@ export function buildMeshNodeRegistry(input: {
     const byCap =
       authoritativeProviderCapabilitiesByNodeId.get(route.executionNodeId) ??
       new Map<string, "available" | "unavailable">();
-    for (const capId of [`provider.${route.provider}`, `providerInstance.${route.providerInstanceId}`]) {
+    for (const capId of [
+      `provider.${route.provider}`,
+      `providerInstance.${route.providerInstanceId}`,
+    ]) {
       const prev = byCap.get(capId);
       byCap.set(capId, prev === "available" || ready ? "available" : "unavailable");
     }
@@ -190,13 +238,17 @@ export function buildMeshNodeRegistry(input: {
   for (const [nodeId, authoritativeCaps] of authoritativeProviderCapabilitiesByNodeId) {
     const node = merged.get(nodeId);
     if (node === undefined) continue;
-    const capabilities = new Map(node.capabilities.map((capability) => [capability.id, capability]));
+    const capabilities = new Map(
+      node.capabilities.map((capability) => [capability.id, capability]),
+    );
     for (const [id, state] of authoritativeCaps) {
       capabilities.set(id, { id, state });
     }
     merged.set(nodeId, {
       ...node,
-      capabilities: [...capabilities.values()].sort((left, right) => left.id.localeCompare(right.id)),
+      capabilities: [...capabilities.values()].sort((left, right) =>
+        left.id.localeCompare(right.id),
+      ),
     });
   }
   return [...merged.values()].sort((a, b) => a.nodeId.localeCompare(b.nodeId));
