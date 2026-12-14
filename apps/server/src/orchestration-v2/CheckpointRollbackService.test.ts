@@ -1,8 +1,10 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, vi } from "@effect/vitest";
 import {
   CheckpointId,
   CheckpointRef,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -40,6 +42,7 @@ import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as MeshWorkspaceCheckpoint from "./MeshWorkspaceCheckpointService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -907,5 +910,290 @@ it.layer(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMe
           );
         }),
     );
+  },
+);
+
+it.effect(
+  "rolls back secondary mesh workspaces once without duplicating home repo restore and preserves partial conflicts",
+  () => {
+    const threadId = ThreadId.make("thread:rollback-mesh-secondary");
+    const projectId = ProjectId.make("project:rollback-home");
+    const envHome = EnvironmentId.make("env:home");
+    const envS1 = EnvironmentId.make("env:s1");
+    const envS2 = EnvironmentId.make("env:s2");
+    const s1ProjectId = ProjectId.make("project:s1");
+    const s2ProjectId = ProjectId.make("project:s2");
+    const providerThreadId = ProviderThreadId.make("provider-thread:rollback-mesh-secondary");
+    const providerSessionId = ProviderSessionId.make("provider-session:rollback-mesh-secondary");
+    const checkpointId = CheckpointId.make("checkpoint:rollback-mesh-secondary-0");
+    const scopeId = CheckpointScopeId.make("scope:rollback-mesh-secondary");
+    const providerInstanceId = ProviderInstanceId.make("provider_rollback_mesh_secondary");
+    const rollbackTargets: Array<string> = [];
+    const restore = vi.fn(() => Effect.void);
+    const deleteStaleRefs = vi.fn(() => Effect.void);
+
+    const projection = {
+      thread: {
+        id: threadId,
+        projectId,
+        worktreePath: process.cwd(),
+        primaryWorkspace: { environmentId: envHome, projectId },
+        additionalWorkspaces: [
+          { environmentId: envS1, projectId: s1ProjectId },
+          { environmentId: envS2, projectId: s2ProjectId },
+        ],
+        activeProviderThreadId: providerThreadId,
+        modelSelection: { instanceId: providerInstanceId, model: "test-model" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      },
+      providerThread: {
+        id: providerThreadId,
+        providerSessionId,
+        providerInstanceId,
+        driverKind: ProviderDriverKind.make("codex"),
+        status: "idle",
+      },
+      checkpoint: {
+        id: checkpointId,
+        scopeId,
+        status: "ready",
+        ordinalWithinScope: 0,
+        appRunOrdinal: 0,
+        ref: CheckpointRef.make("refs/t3/test/0"),
+      },
+      scope: { id: scopeId, cwd: process.cwd(), kind: "root_run" },
+      runsToRollback: [],
+      nodesToRollback: [],
+      providerTurns: [],
+      rolledBackAttemptIds: [],
+      staleCheckpoints: [],
+      discardedProviderTurnCount: 0,
+    } as unknown as ProjectionStore.ProjectionCheckpointRollbackContext;
+
+    const transportLayer = Layer.succeed(MeshWorkspaceCheckpoint.MeshWorkspaceCheckpointTransport, {
+      ownerEnvironmentId: envHome,
+      captureBaseline: (req) =>
+        Effect.succeed({ status: "ready", checkpointRef: req.checkpointRef, created: true }),
+      captureAndDiff: () => Effect.die("unused"),
+      diff: () => Effect.die("unused"),
+      rollback: (req) => {
+        rollbackTargets.push(`${req.target.environmentId}/${req.target.projectId}`);
+        if (req.target.environmentId === envS2) {
+          return Effect.succeed({
+            status: "conflict",
+            detail: "concurrent local edits detected",
+            conflictPaths: ["dirty.txt"],
+          });
+        }
+        return Effect.succeed({ status: "restored" });
+      },
+      deleteRefs: () => Effect.void,
+    });
+    const meshLayer = MeshWorkspaceCheckpoint.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(transportLayer, SqlitePersistence.layerMemory, NodeCrypto.layer),
+      ),
+    );
+    const rollbackLayer = CheckpointRollbackService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          meshLayer,
+          ThreadCommandExecutor.layer,
+          IdAllocator.layer,
+          ServerSettings.layerTest(),
+          Layer.mock(ServerConfig.ServerConfig)({ worktreesDir: "/synthetic-worktrees" } as never),
+          Layer.mock(GitWorkflow.GitWorkflowService)({}),
+          Layer.mock(ProjectStore.ProjectStoreV2)({
+            get: () => Effect.succeed(Option.some({ workspaceRoot: process.cwd() } as never)),
+          }),
+          Layer.mock(CheckpointService.CheckpointServiceV2)({ restore, deleteStaleRefs }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: () => Effect.succeed({ committed: true } as never),
+            write: () => Effect.void,
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThread: () => Effect.succeed(projection.thread),
+            getCheckpointRollbackContext: () => Effect.succeed(projection),
+            getShellSnapshot: () =>
+              Effect.succeed({
+                schemaVersion: 1,
+                snapshotSequence: 0,
+                threads: [],
+                archivedThreads: [],
+              }),
+          }),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+            open: () => Effect.succeed({ rollbackThread: () => Effect.void } as never),
+          }),
+          Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+            resolve: () => Effect.succeed({} as never),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+      const meshCheckpoints = yield* MeshWorkspaceCheckpoint.MeshWorkspaceCheckpointService;
+      yield* service.execute({
+        threadId,
+        providerThreadId,
+        checkpointId,
+        scopeId,
+      });
+
+      assert.strictEqual(restore.mock.calls.length, 1);
+      assert.deepEqual(rollbackTargets, ["env:s1/project:s1", "env:s2/project:s2"]);
+      const recorded = yield* meshCheckpoints.getRecordedRollback({
+        scopeId,
+        ordinalWithinScope: 0,
+      });
+      assert.equal(recorded?.outcome, "partial");
+      assert.deepEqual(
+        recorded?.targets.map((entry) => [entry.target.environmentId, entry.result.status]),
+        [
+          [envS1, "restored"],
+          [envS2, "conflict"],
+        ],
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(rollbackLayer, meshLayer)));
+  },
+);
+
+it.effect(
+  "skips local git restore and stale ref deletion when primaryWorkspace is remote on a foreign scope cwd",
+  () => {
+    const threadId = ThreadId.make("thread:rollback-mesh-remote-primary");
+    const projectId = ProjectId.make("project:rollback-home-remote");
+    const envHome = EnvironmentId.make("env:home");
+    const envS1 = EnvironmentId.make("env:s1");
+    const remoteProjectId = ProjectId.make("project:remote-primary");
+    const providerThreadId = ProviderThreadId.make("provider-thread:rollback-mesh-remote-primary");
+    const providerSessionId = ProviderSessionId.make(
+      "provider-session:rollback-mesh-remote-primary",
+    );
+    const checkpointId = CheckpointId.make("checkpoint:rollback-mesh-remote-primary-0");
+    const scopeId = CheckpointScopeId.make("scope:rollback-mesh-remote-primary");
+    const providerInstanceId = ProviderInstanceId.make("provider_rollback_mesh_remote_primary");
+    const rollbackTargets: Array<string> = [];
+    const restore = vi.fn(() => Effect.die("local restore must not run"));
+    const deleteStaleRefs = vi.fn(() => Effect.die("local deleteStaleRefs must not run"));
+
+    const projection = {
+      thread: {
+        id: threadId,
+        projectId,
+        worktreePath: null,
+        primaryWorkspace: { environmentId: envS1, projectId: remoteProjectId },
+        additionalWorkspaces: [],
+        activeProviderThreadId: providerThreadId,
+        modelSelection: { instanceId: providerInstanceId, model: "test-model" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      },
+      providerThread: {
+        id: providerThreadId,
+        providerSessionId,
+        providerInstanceId,
+        driverKind: ProviderDriverKind.make("codex"),
+        status: "idle",
+      },
+      checkpoint: {
+        id: checkpointId,
+        scopeId,
+        status: "missing",
+        ordinalWithinScope: 0,
+        appRunOrdinal: 0,
+        ref: CheckpointRef.make("refs/t3/test/0"),
+      },
+      scope: { id: scopeId, cwd: "/foreign/machine/repo", kind: "root_run" },
+      runsToRollback: [],
+      nodesToRollback: [],
+      providerTurns: [],
+      rolledBackAttemptIds: [],
+      staleCheckpoints: [
+        {
+          id: CheckpointId.make("checkpoint:stale-remote-1"),
+          scopeId,
+          status: "missing",
+          ordinalWithinScope: 1,
+          appRunOrdinal: 1,
+          ref: CheckpointRef.make("refs/t3/test/1"),
+        },
+      ],
+      discardedProviderTurnCount: 0,
+    } as unknown as ProjectionStore.ProjectionCheckpointRollbackContext;
+
+    const transportLayer = Layer.succeed(MeshWorkspaceCheckpoint.MeshWorkspaceCheckpointTransport, {
+      ownerEnvironmentId: envHome,
+      captureBaseline: (req) =>
+        Effect.succeed({ status: "ready", checkpointRef: req.checkpointRef, created: true }),
+      captureAndDiff: () => Effect.die("unused"),
+      diff: () => Effect.die("unused"),
+      rollback: (req) => {
+        rollbackTargets.push(`${req.target.environmentId}/${req.target.projectId}`);
+        return Effect.succeed({ status: "restored" });
+      },
+      deleteRefs: () => Effect.void,
+    });
+    const meshLayer = MeshWorkspaceCheckpoint.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(transportLayer, SqlitePersistence.layerMemory, NodeCrypto.layer),
+      ),
+    );
+    const rollbackLayer = CheckpointRollbackService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          meshLayer,
+          ThreadCommandExecutor.layer,
+          IdAllocator.layer,
+          ServerSettings.layerTest(),
+          Layer.mock(ServerConfig.ServerConfig)({ worktreesDir: "/synthetic-worktrees" } as never),
+          Layer.mock(GitWorkflow.GitWorkflowService)({}),
+          Layer.mock(ProjectStore.ProjectStoreV2)({
+            get: () => Effect.succeed(Option.some({ workspaceRoot: "/local/home/repo" } as never)),
+          }),
+          Layer.mock(CheckpointService.CheckpointServiceV2)({ restore, deleteStaleRefs }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: () => Effect.succeed({ committed: true } as never),
+            write: () => Effect.void,
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThread: () => Effect.succeed(projection.thread),
+            getCheckpointRollbackContext: () => Effect.succeed(projection),
+            getShellSnapshot: () =>
+              Effect.succeed({
+                schemaVersion: 1,
+                snapshotSequence: 0,
+                threads: [],
+                archivedThreads: [],
+              }),
+          }),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+            open: () => Effect.succeed({ rollbackThread: () => Effect.void } as never),
+          }),
+          Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+            resolve: () => Effect.succeed({} as never),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+      yield* service.execute({
+        threadId,
+        providerThreadId,
+        checkpointId,
+        scopeId,
+      });
+
+      assert.strictEqual(restore.mock.calls.length, 0);
+      assert.strictEqual(deleteStaleRefs.mock.calls.length, 0);
+      assert.deepEqual(rollbackTargets, ["env:s1/project:remote-primary"]);
+    }).pipe(Effect.provide(rollbackLayer));
   },
 );

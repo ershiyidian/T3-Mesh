@@ -30,6 +30,7 @@ import {
   SHARED_WORKSPACE_RESTORE_MESSAGE,
 } from "./CheckpointRestoreSafety.ts";
 import { CheckpointRestoreError, CheckpointServiceV2 } from "./CheckpointService.ts";
+import * as MeshWorkspaceCheckpoint from "./MeshWorkspaceCheckpointService.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
@@ -139,6 +140,9 @@ export const layer: Layer.Layer<
     const path = yield* Path.Path;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
+    const meshCheckpoints = yield* Effect.serviceOption(
+      MeshWorkspaceCheckpoint.MeshWorkspaceCheckpointService,
+    );
 
     const execute = Effect.fn("orchestrationV2.checkpointRollback.execute")(function* (input: {
       readonly threadId: ThreadId;
@@ -150,6 +154,34 @@ export const layer: Layer.Layer<
       const context = yield* projections.getCheckpointRollbackContext(input.threadId, input);
       const { providerThread, checkpoint, scope, targetAttempt, runsToRollback, staleCheckpoints } =
         context;
+      const secondaryTargets = Option.isSome(meshCheckpoints)
+        ? MeshWorkspaceCheckpoint.resolveSecondaryWorkspaceTargets(
+            context.thread,
+            meshCheckpoints.value.ownerEnvironmentId,
+          )
+        : [];
+      let localScopeCwd = true;
+      if (
+        Option.isSome(meshCheckpoints) &&
+        scope !== undefined &&
+        context.thread.primaryWorkspace != null &&
+        context.thread.primaryWorkspace.environmentId !== meshCheckpoints.value.ownerEnvironmentId
+      ) {
+        const homeProject = yield* projects
+          .get(context.thread.projectId)
+          .pipe(Effect.orElseSucceed(() => Option.none()));
+        localScopeCwd = MeshWorkspaceCheckpoint.isLocalScopeCwd({
+          scopeCwd: scope.cwd,
+          localHomeWorkspaceRoot: Option.isSome(homeProject)
+            ? homeProject.value.workspaceRoot
+            : null,
+          worktreePath: context.thread.worktreePath,
+          primaryWorkspace: context.thread.primaryWorkspace,
+          ownerEnvironmentId: meshCheckpoints.value.ownerEnvironmentId,
+        });
+      }
+      const allowMissingLocalSnapshot =
+        input.restoreFiles === false || (!localScopeCwd && secondaryTargets.length > 0);
       if (
         providerThread === undefined ||
         providerThread.providerSessionId === null ||
@@ -158,7 +190,7 @@ export const layer: Layer.Layer<
         checkpoint.scopeId !== scope.id ||
         // Missing snapshots support conversation rewind only.
         (checkpoint.status !== "ready" &&
-          !(input.restoreFiles === false && checkpoint.status === "missing"))
+          !(allowMissingLocalSnapshot && checkpoint.status === "missing"))
       ) {
         return yield* new CheckpointRollbackExecutionError({
           reason: "rollback-target-invalid",
@@ -245,7 +277,7 @@ export const layer: Layer.Layer<
 
       const { worktreePath, branch } = context.thread;
       // Recreated only where the server would have made it, as turn start does.
-      if (worktreePath != null && branch != null) {
+      if (localScopeCwd && worktreePath != null && branch != null) {
         // A failed removal can leave the folder without its checkout; only a file restore replaces it.
         const leftover =
           restoreFiles &&
@@ -307,7 +339,7 @@ export const layer: Layer.Layer<
         }
       }
 
-      if (restoreFiles && !(yield* isolated)) return yield* sharedWorkspace();
+      if (localScopeCwd && restoreFiles && !(yield* isolated)) return yield* sharedWorkspace();
 
       const modelSelection = context.thread.modelSelection;
       const resolvedRuntimePolicy = yield* runtimePolicy.resolve({
@@ -347,8 +379,52 @@ export const layer: Layer.Layer<
               target: rollbackTarget,
               providerThreadTurns,
             });
-      if (input.restoreFiles !== false) yield* checkpoints.restore({ scope, checkpoint });
-      if (staleCheckpoints.length > 0) {
+      if (input.restoreFiles !== false) {
+        if (localScopeCwd) {
+          yield* checkpoints.restore({ scope, checkpoint });
+        }
+        if (Option.isSome(meshCheckpoints) && secondaryTargets.length > 0) {
+          const targetOrdinal = checkpoint.ordinalWithinScope;
+          const staleOrdinalSet = new Set<number>();
+          for (const candidate of staleCheckpoints) {
+            if (candidate.scopeId === scope.id && candidate.ordinalWithinScope > targetOrdinal) {
+              staleOrdinalSet.add(candidate.ordinalWithinScope);
+            }
+          }
+          for (const run of runsToRollback) {
+            if (run.ordinal > targetOrdinal) {
+              staleOrdinalSet.add(run.ordinal);
+            }
+          }
+          const staleOrdinals = [...staleOrdinalSet].sort((a, b) => a - b);
+          const expectedCurrentOrdinal =
+            staleOrdinals.length > 0 ? staleOrdinals[staleOrdinals.length - 1]! : targetOrdinal;
+          const rollbackBatch = yield* meshCheckpoints.value.rollbackWorkspaces({
+            scopeId: scope.id,
+            targetOrdinal,
+            expectedCurrentOrdinal,
+            targets: secondaryTargets,
+            ...(staleOrdinals.length === 0 ? {} : { staleOrdinals }),
+          });
+          if (rollbackBatch.outcome !== "succeeded") {
+            yield* Effect.logWarning(
+              "Mesh workspace checkpoint rollback completed with non-succeeded outcome",
+              {
+                threadId: input.threadId,
+                scopeId: scope.id,
+                targetOrdinal,
+                outcome: rollbackBatch.outcome,
+                targets: rollbackBatch.targets.map((entry) => ({
+                  environmentId: entry.target.environmentId,
+                  projectId: entry.target.projectId,
+                  status: entry.result.status,
+                })),
+              },
+            );
+          }
+        }
+      }
+      if (localScopeCwd && staleCheckpoints.length > 0) {
         yield* checkpoints.deleteStaleRefs({ scope, checkpoints: staleCheckpoints });
       }
 

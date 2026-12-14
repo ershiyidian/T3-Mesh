@@ -14,6 +14,7 @@ import * as Base64Url from "effect/encoding/Base64Url";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -234,6 +235,10 @@ export interface MeshWorkspaceCheckpointServiceShape {
     readonly scopeId: CheckpointScopeId;
     readonly ordinalWithinScope: number;
   }) => Effect.Effect<WorkspaceCaptureBatchResult | undefined>;
+  readonly getRecordedRollback: (input: {
+    readonly scopeId: CheckpointScopeId;
+    readonly targetOrdinal: number;
+  }) => Effect.Effect<WorkspaceRollbackBatchResult | undefined>;
   readonly listScopeRecords: (scopeId: CheckpointScopeId) => Effect.Effect<{
     readonly baselines: ReadonlyArray<WorkspaceBaselineBatchResult>;
     readonly captures: ReadonlyArray<WorkspaceCaptureBatchResult>;
@@ -263,6 +268,14 @@ export function dedupeWorkspaceTargets(
   return unique;
 }
 
+export function isHomeWorkspaceTarget(
+  target: ScopedProjectRef,
+  thread: Pick<OrchestrationV2AppThread, "projectId">,
+  ownerEnvironmentId: EnvironmentId,
+): boolean {
+  return target.environmentId === ownerEnvironmentId && target.projectId === thread.projectId;
+}
+
 export function resolveThreadWorkspaceTargets(
   thread: Pick<OrchestrationV2AppThread, "projectId" | "primaryWorkspace" | "additionalWorkspaces">,
   ownerEnvironmentId: EnvironmentId,
@@ -275,6 +288,71 @@ export function resolveThreadWorkspaceTargets(
   const selected = thread.additionalWorkspaces ?? [];
   return dedupeWorkspaceTargets([primary, home, ...selected]);
 }
+
+export function resolveSecondaryWorkspaceTargets(
+  thread: Pick<OrchestrationV2AppThread, "projectId" | "primaryWorkspace" | "additionalWorkspaces">,
+  ownerEnvironmentId: EnvironmentId,
+): ReadonlyArray<ScopedProjectRef> {
+  return resolveThreadWorkspaceTargets(thread, ownerEnvironmentId).filter(
+    (target) => !isHomeWorkspaceTarget(target, thread, ownerEnvironmentId),
+  );
+}
+
+function normalizeScopeFsPath(value: string): string {
+  const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "");
+  return /^[a-zA-Z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
+}
+
+export function isLocalScopeCwd(input: {
+  readonly scopeCwd: string;
+  readonly localHomeWorkspaceRoot: string | null;
+  readonly worktreePath: string | null;
+  readonly primaryWorkspace: ScopedProjectRef | null | undefined;
+  readonly ownerEnvironmentId: EnvironmentId;
+}): boolean {
+  const hasRemotePrimary =
+    input.primaryWorkspace != null &&
+    input.primaryWorkspace.environmentId !== input.ownerEnvironmentId;
+  if (!hasRemotePrimary) {
+    return true;
+  }
+  const target = normalizeScopeFsPath(input.scopeCwd);
+  if (
+    input.localHomeWorkspaceRoot !== null &&
+    normalizeScopeFsPath(input.localHomeWorkspaceRoot) === target
+  ) {
+    return true;
+  }
+  if (input.worktreePath !== null && normalizeScopeFsPath(input.worktreePath) === target) {
+    return true;
+  }
+  return false;
+}
+
+export const captureThreadWorkspaceBaselines = Effect.fn(
+  "MeshWorkspaceCheckpoint.captureThreadWorkspaceBaselines",
+)(function* (input: {
+  readonly thread: Pick<
+    OrchestrationV2AppThread,
+    "projectId" | "primaryWorkspace" | "additionalWorkspaces"
+  >;
+  readonly scopeId: CheckpointScopeId;
+  readonly ordinalWithinScope: number;
+}) {
+  const service = yield* Effect.serviceOption(MeshWorkspaceCheckpointService);
+  if (Option.isNone(service)) return null;
+  const secondary = resolveSecondaryWorkspaceTargets(
+    input.thread,
+    service.value.ownerEnvironmentId,
+  );
+  if (secondary.length === 0) return null;
+  const targets = resolveThreadWorkspaceTargets(input.thread, service.value.ownerEnvironmentId);
+  return yield* service.value.captureBaselines({
+    scopeId: input.scopeId,
+    ordinalWithinScope: input.ordinalWithinScope,
+    targets,
+  });
+});
 
 export const meshCheckpointRefForTarget = Effect.fn("MeshWorkspaceCheckpoint.refForTarget")(
   function* (input: {
@@ -799,16 +877,26 @@ export const layer: Layer.Layer<
       payload TEXT NOT NULL, PRIMARY KEY(scope_id, ordinal, kind)
     )`.pipe(Effect.orDie);
     const save = (
-      kind: "baseline" | "turn",
-      batch: WorkspaceBaselineBatchResult | WorkspaceCaptureBatchResult,
+      kind: "baseline" | "turn" | "rollback",
+      scopeId: CheckpointScopeId,
+      ordinal: number,
+      batch:
+        | WorkspaceBaselineBatchResult
+        | WorkspaceCaptureBatchResult
+        | WorkspaceRollbackBatchResult,
     ) =>
       sql`INSERT INTO mesh_workspace_checkpoints(scope_id,ordinal,kind,payload)
-        VALUES(${batch.scopeId},${batch.ordinalWithinScope},${kind},${JSON.stringify(batch)})
+        VALUES(${scopeId},${ordinal},${kind},${JSON.stringify(batch)})
         ON CONFLICT(scope_id,ordinal,kind) DO UPDATE SET payload=excluded.payload`.pipe(
         Effect.orDie,
       );
-    const read = <A extends WorkspaceBaselineBatchResult | WorkspaceCaptureBatchResult>(
-      kind: A extends WorkspaceCaptureBatchResult ? "turn" : "baseline",
+    const read = <
+      A extends
+        | WorkspaceBaselineBatchResult
+        | WorkspaceCaptureBatchResult
+        | WorkspaceRollbackBatchResult,
+    >(
+      kind: "baseline" | "turn" | "rollback",
       scopeId: CheckpointScopeId,
       ordinal?: number,
     ) =>
@@ -850,7 +938,7 @@ export const layer: Layer.Layer<
         outcome: summarizeOutcome(entries, (entry) => entry.result.status === "ready"),
         targets: entries,
       };
-      yield* save("baseline", batch);
+      yield* save("baseline", batch.scopeId, batch.ordinalWithinScope, batch);
       return batch;
     });
 
@@ -892,7 +980,7 @@ export const layer: Layer.Layer<
         ),
         targets: entries,
       };
-      yield* save("turn", batch);
+      yield* save("turn", batch.scopeId, batch.ordinalWithinScope, batch);
       return batch;
     });
 
@@ -961,7 +1049,7 @@ export const layer: Layer.Layer<
           }),
         { concurrency: TARGET_CONCURRENCY },
       );
-      return {
+      const batch: WorkspaceRollbackBatchResult = {
         scopeId: input.scopeId,
         targetOrdinal: input.targetOrdinal,
         expectedCurrentOrdinal: input.expectedCurrentOrdinal,
@@ -970,7 +1058,9 @@ export const layer: Layer.Layer<
           (entry) => entry.result.status === "restored" || entry.result.status === "unchanged",
         ),
         targets: entries,
-      } satisfies WorkspaceRollbackBatchResult;
+      };
+      yield* save("rollback", batch.scopeId, batch.targetOrdinal, batch);
+      return batch;
     });
 
     const getRecordedBaseline: MeshWorkspaceCheckpointServiceShape["getRecordedBaseline"] = (
@@ -981,6 +1071,12 @@ export const layer: Layer.Layer<
       );
     const getRecordedTurn: MeshWorkspaceCheckpointServiceShape["getRecordedTurn"] = (input) =>
       read<WorkspaceCaptureBatchResult>("turn", input.scopeId, input.ordinalWithinScope).pipe(
+        Effect.map((rows) => rows[0]),
+      );
+    const getRecordedRollback: MeshWorkspaceCheckpointServiceShape["getRecordedRollback"] = (
+      input,
+    ) =>
+      read<WorkspaceRollbackBatchResult>("rollback", input.scopeId, input.targetOrdinal).pipe(
         Effect.map((rows) => rows[0]),
       );
     const listScopeRecords: MeshWorkspaceCheckpointServiceShape["listScopeRecords"] = (scopeId) =>
@@ -997,6 +1093,7 @@ export const layer: Layer.Layer<
       rollbackWorkspaces,
       getRecordedBaseline,
       getRecordedTurn,
+      getRecordedRollback,
       listScopeRecords,
     });
   }),
