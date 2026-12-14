@@ -239,3 +239,7 @@ The archive carries user messages, final answers and deletion markers. Streaming
 ### Media ownership
 
 Use the content digest and owner together. Identical absolute paths on two nodes can describe different images. A cached address is only a candidate, so verify its environment descriptor before sending a peer request. Shared pulls release the upstream connection only when the last waiter leaves. Materialize inline image bytes only for consumers that request them.
+
+### Native recovery boundary
+
+Only compute nodes may store a native replica. A longer rollout can still have a rewritten prefix, so validate the acknowledged prefix before appending. Encrypt partial transfers and the T3 history index as well as complete rollouts. Publish a content-addressed blob before changing the index and retire the prior blob only after the new index is in place. Restore the last boundary where both histories agree on the completed run and event sequence. A newer partial transfer cannot advance that boundary.
