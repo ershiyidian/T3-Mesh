@@ -1,5 +1,4 @@
 // @effect-diagnostics nodeBuiltinImport:off globalJsonInEffect:off tryCatchInEffectGen:off
-import * as NodeZlib from "node:zlib";
 import {
   OrchestrationV2DomainEventJson,
   OrchestrationV2ThreadProjectionJson,
@@ -10,28 +9,46 @@ import {
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
+  type ThreadId,
 } from "@t3tools/contracts";
-import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Schedule from "effect/Schedule";
-import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
+import * as Stream from "effect/Stream";
 import { AckPolicy, DeliverPolicy, RetentionPolicy, StorageType, StringCodec } from "nats";
-import { getActiveNatsRuntime, onNatsMeshReady } from "./NatsMeshPlane.ts";
-import * as EventStore from "../persistence/OrchestrationEventStore.ts";
-import {
-  applyToProjection,
-  emptyProjection,
-  threadShellFromProjection,
-} from "../orchestration-v2/ProjectionStore.ts";
-import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import * as Projects from "../project/ProjectService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { applyToProjection, emptyProjection } from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as EventStore from "../persistence/OrchestrationEventStore.ts";
+import * as Projects from "../project/ProjectService.ts";
+import {
+  HOME_QA_SUBJECT_PREFIX,
+  buildHomeQaSubject,
+  coalescePendingHomeQaDeltas,
+  decodeHomeQaArchiveDelta,
+  extractHomeQaFromEvent,
+  ingestHomeQaDelta as ingestHomeQaDeltaInSql,
+  isThreadProjectionIdle,
+  listHomeQaThreads as listHomeQaThreadsInSql,
+  readHomeQaOutboxState,
+  readHomeQaThread as readHomeQaThreadInSql,
+  readHomeQaThreadByLegacyRef as readHomeQaThreadByLegacyRefInSql,
+  resolveLocalClusterId,
+  serializeHomeQaArchiveDelta,
+  updateBusyRunsMap,
+  writeHomeQaOutboxState,
+  type HomeQaArchiveDelta,
+  type HomeQaIngestResult,
+  type HomeQaOutboxState,
+} from "./MeshHomeQaArchive.ts";
+import { getActiveNatsRuntime, onNatsMeshReady } from "./NatsMeshPlane.ts";
 
 export interface MeshRemoteEventEnvelope {
   readonly originEnvironmentId: EnvironmentId;
@@ -54,24 +71,41 @@ export interface MeshRemoteShellChange {
   readonly eventType: string;
 }
 
-const codec = StringCodec();
-const streamName = "T3_ORCH_EVENTS";
-const GZIP_PROJECTION_THRESHOLD_BYTES = 192 * 1024;
-const MAX_ENVELOPE_PROJECTION_GZIP_BYTES = 700 * 1024;
-
-function sanitizeSubjectSegment(raw: string): string {
-  const cleaned = raw.replace(/[^a-zA-Z0-9:_%-]/g, "_");
-  return cleaned.length > 0 ? cleaned.slice(0, 180) : "root";
+export interface HomeQaPublishTransport {
+  readonly publish: (
+    subject: string,
+    payload: string,
+    options: { readonly msgID: string },
+  ) => Effect.Effect<void, MeshReplicationError>;
 }
 
-class MeshReplicationError extends Schema.TaggedError<MeshReplicationError>()(
+export interface PublishPendingHomeQaOptions {
+  readonly clusterId?: string;
+  readonly linkAllowed?: boolean;
+  readonly transport?: HomeQaPublishTransport | null;
+  readonly isThreadIdle?: (threadId: ThreadId) => Effect.Effect<boolean>;
+  readonly resolveLogicalThreadId?: (threadId: ThreadId) => ThreadId | null | undefined;
+}
+
+export interface PublishPendingHomeQaResult {
+  readonly published: number;
+  readonly deferredBusy: number;
+  readonly deferredOffline: number;
+  readonly scannedSequence: number;
+  readonly ackedSequence: number;
+}
+
+const codec = StringCodec();
+const streamName = "T3_ORCH_EVENTS";
+
+export class MeshReplicationError extends Schema.TaggedError<MeshReplicationError>()(
   "MeshReplicationError",
   { message: Schema.String },
 ) {}
+
 const encoded = (value: unknown) => JSON.stringify(value);
 const fromJson = <A>(value: string): A => JSON.parse(value) as A;
-const sequenceKey = (environmentId: string) => `published:${environmentId}`;
-const decodeRemoteEnvelope = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const decodeJsonUnknown = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
 const encodeThreadShellJsonEffect = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2ThreadShellJson),
@@ -112,41 +146,6 @@ const deserializeThreadProjection = (raw: string) =>
     ),
   );
 
-const serializeEnvelopeWire = Effect.fnUntraced(function* (envelope: MeshRemoteEventEnvelope) {
-  const wire: Record<string, unknown> = {
-    originEnvironmentId: envelope.originEnvironmentId,
-    sequence: envelope.sequence,
-    event: envelope.event,
-  };
-  if (envelope.isBaseline === true) {
-    wire.isBaseline = true;
-  }
-  if (envelope.projectShell !== undefined) {
-    wire.projectShell = envelope.projectShell;
-  }
-  if (envelope.threadShell !== undefined) {
-    wire.threadShell = JSON.parse(yield* serializeThreadShell(envelope.threadShell));
-  }
-  if (envelope.threadLocation !== undefined) {
-    wire.threadLocation = envelope.threadLocation;
-  }
-  if (envelope.threadProjection !== undefined) {
-    const projJson = yield* serializeThreadProjection(envelope.threadProjection);
-    if (Buffer.byteLength(projJson, "utf8") >= GZIP_PROJECTION_THRESHOLD_BYTES) {
-      const compressed = NodeZlib.gzipSync(Buffer.from(projJson, "utf8"));
-      if (compressed.byteLength <= MAX_ENVELOPE_PROJECTION_GZIP_BYTES) {
-        wire.threadProjectionGzip = compressed.toString("base64");
-      }
-    } else {
-      wire.threadProjection = JSON.parse(projJson);
-    }
-  }
-  if (envelope.snapshotSequence !== undefined) {
-    wire.snapshotSequence = envelope.snapshotSequence;
-  }
-  return JSON.stringify(wire);
-});
-
 const extractDomainEvent = (rawEvent: Record<string, unknown>) => {
   const candidate =
     typeof rawEvent.event === "object" && rawEvent.event !== null
@@ -186,7 +185,7 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const events = yield* EventStore.OrchestrationEventStore;
   const threads = yield* ThreadManagement.ThreadManagementService;
-  const projects = yield* Projects.ProjectService;
+  yield* Projects.ProjectService;
   const identity = yield* ServerEnvironment.ServerEnvironmentIdentity;
   const changes = yield* PubSub.unbounded<MeshRemoteShellChange>();
 
@@ -196,18 +195,18 @@ const make = Effect.gen(function* () {
   ) {
     const now = yield* Clock.currentTimeMillis;
     const current = yield* sql<{ readonly last_sequence: number }>`
-          SELECT last_sequence FROM mesh_remote_cursors WHERE origin_environment_id = ${origin}
-        `;
+      SELECT last_sequence FROM mesh_remote_cursors WHERE origin_environment_id = ${origin}
+    `;
     if ((current[0]?.last_sequence ?? 0) > shell.snapshotSequence) return;
     yield* sql`DELETE FROM mesh_remote_project_shells WHERE origin_environment_id = ${origin}`;
     yield* sql`DELETE FROM mesh_remote_thread_shells WHERE origin_environment_id = ${origin}`;
     for (const project of shell.projects) {
       yield* sql`
-            INSERT INTO mesh_remote_project_shells(origin_environment_id, project_id, shell_json, updated_at)
-            VALUES (${origin}, ${project.id}, ${encoded(project)}, ${now})
-            ON CONFLICT(origin_environment_id, project_id) DO UPDATE SET
-              shell_json = excluded.shell_json, updated_at = excluded.updated_at
-          `;
+        INSERT INTO mesh_remote_project_shells(origin_environment_id, project_id, shell_json, updated_at)
+        VALUES (${origin}, ${project.id}, ${encoded(project)}, ${now})
+        ON CONFLICT(origin_environment_id, project_id) DO UPDATE SET
+          shell_json = excluded.shell_json, updated_at = excluded.updated_at
+      `;
     }
     for (const [location, list] of [
       ["active", shell.threads],
@@ -216,11 +215,11 @@ const make = Effect.gen(function* () {
       for (const thread of list) {
         const shellJson = yield* serializeThreadShell(thread);
         yield* sql`
-              INSERT INTO mesh_remote_thread_shells(origin_environment_id, thread_id, location, shell_json, updated_at)
-              VALUES (${origin}, ${thread.id}, ${location}, ${shellJson}, ${now})
-              ON CONFLICT(origin_environment_id, thread_id) DO UPDATE SET
-                location = excluded.location, shell_json = excluded.shell_json, updated_at = excluded.updated_at
-            `;
+          INSERT INTO mesh_remote_thread_shells(origin_environment_id, thread_id, location, shell_json, updated_at)
+          VALUES (${origin}, ${thread.id}, ${location}, ${shellJson}, ${now})
+          ON CONFLICT(origin_environment_id, thread_id) DO UPDATE SET
+            location = excluded.location, shell_json = excluded.shell_json, updated_at = excluded.updated_at
+        `;
       }
     }
   });
@@ -315,171 +314,76 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const ingestHomeQaDelta = Effect.fn("MeshEventReplication.ingestHomeQaDelta")(function* (
+    rawDelta: unknown,
+  ): Effect.fn.Return<HomeQaIngestResult, SqlError.SqlError> {
+    const decoded = decodeHomeQaArchiveDelta(rawDelta);
+    if (decoded === null) {
+      return { accepted: false, reason: "invalid" };
+    }
+    const self = yield* identity.getEnvironmentId;
+    if (decoded.threadRef.originEnvironmentId === self) {
+      return { accepted: false, reason: "duplicate" };
+    }
+    const result = yield* ingestHomeQaDeltaInSql(sql, decoded);
+    if (result.accepted) {
+      yield* PubSub.publish(changes, {
+        originEnvironmentId: decoded.threadRef.originEnvironmentId,
+        sequence: decoded.sequence,
+        aggregateKind: "thread",
+        aggregateId: decoded.threadRef.logicalThreadId,
+        eventType: decoded.kind,
+      });
+    }
+    return result;
+  });
+
+  const readHomeQaThread = Effect.fn("MeshEventReplication.readHomeQaThread")(function* (input: {
+    readonly clusterId?: string;
+    readonly logicalThreadId: ThreadId;
+    readonly includeDeleted?: boolean;
+  }) {
+    return yield* readHomeQaThreadInSql(sql, input);
+  });
+
+  const readHomeQaThreadByLegacyRef = Effect.fn("MeshEventReplication.readHomeQaThreadByLegacyRef")(
+    function* (input: {
+      readonly clusterId?: string;
+      readonly originEnvironmentId: EnvironmentId;
+      readonly originThreadId: ThreadId;
+      readonly includeDeleted?: boolean;
+    }) {
+      return yield* readHomeQaThreadByLegacyRefInSql(sql, input);
+    },
+  );
+
+  const listHomeQaThreads = Effect.fn("MeshEventReplication.listHomeQaThreads")(function* (input?: {
+    readonly clusterId?: string;
+    readonly includeDeleted?: boolean;
+  }) {
+    return yield* listHomeQaThreadsInSql(sql, input);
+  });
+
+  const getHomeQaOutboxState = Effect.fn("MeshEventReplication.getHomeQaOutboxState")(
+    function* (): Effect.fn.Return<HomeQaOutboxState, SqlError.SqlError> {
+      const self = yield* identity.getEnvironmentId;
+      return yield* readHomeQaOutboxState(sql, self);
+    },
+  );
+
   const ingestEnvelope = Effect.fn("MeshEventReplication.ingestEnvelope")(function* (
     envelope: MeshRemoteEventEnvelope,
   ) {
     if (envelope.originEnvironmentId === (yield* identity.getEnvironmentId)) return;
-    const event = envelope.event;
-    const eventData =
-      typeof event.event === "object" && event.event !== null
-        ? (event.event as Record<string, unknown>)
-        : event;
-    const aggregateKind = event.aggregateKind === "project" ? "project" : "thread";
-    const aggregateId = String(
-      event.aggregateId ?? eventData.aggregateId ?? eventData.threadId ?? "",
-    );
-    const eventType = String(eventData.type ?? "unknown");
-    const eventId = String(
-      event.eventId ??
-        eventData.eventId ??
-        eventData.id ??
-        `${envelope.originEnvironmentId}:${envelope.sequence}`,
-    );
-    const occurredAt = String(
-      event.occurredAt ?? eventData.occurredAt ?? "1970-01-01T00:00:00.000Z",
-    );
-    const isBaselineEnvelope =
-      envelope.isBaseline === true ||
-      eventId.startsWith("baseline:") ||
-      eventType === "thread.baseline";
-    const threadId = aggregateKind === "thread" ? aggregateId : null;
-    const accepted = yield* sql.withTransaction(
-      Effect.gen(function* () {
-        const now = yield* Clock.currentTimeMillis;
-        const cursor = yield* sql<{ readonly last_sequence: number }>`
-          SELECT last_sequence FROM mesh_remote_cursors WHERE origin_environment_id = ${envelope.originEnvironmentId}
-        `;
-        const currentLastSeq = cursor[0]?.last_sequence ?? 0;
-        if (!isBaselineEnvelope && envelope.sequence <= currentLastSeq) return false;
-        if (!isBaselineEnvelope) {
-          yield* sql`
-            INSERT INTO mesh_remote_events(origin_environment_id, sequence, thread_id, aggregate_kind, event_id, event_type, occurred_at, payload_json)
-            VALUES (${envelope.originEnvironmentId}, ${envelope.sequence}, ${threadId}, ${aggregateKind}, ${eventId}, ${eventType}, ${occurredAt}, ${encoded(envelope.event)})
-            ON CONFLICT(origin_environment_id, sequence) DO NOTHING
-          `;
-        }
-        yield* sql`
-          INSERT INTO mesh_remote_cursors(origin_environment_id, last_sequence, updated_at)
-          VALUES (${envelope.originEnvironmentId}, ${envelope.sequence}, ${now})
-          ON CONFLICT(origin_environment_id) DO UPDATE SET
-            last_sequence = MAX(mesh_remote_cursors.last_sequence, excluded.last_sequence),
-            updated_at = excluded.updated_at
-        `;
-        if (envelope.projectShell !== undefined) {
-          yield* sql`
-            INSERT INTO mesh_remote_project_shells(origin_environment_id, project_id, shell_json, updated_at)
-            VALUES (${envelope.originEnvironmentId}, ${envelope.projectShell.id}, ${encoded(envelope.projectShell)}, ${now})
-            ON CONFLICT(origin_environment_id, project_id) DO UPDATE SET shell_json = excluded.shell_json, updated_at = excluded.updated_at
-          `;
-        }
-        if (envelope.threadShell !== undefined) {
-          const normalizedShell =
-            typeof (envelope.threadShell as unknown) === "string"
-              ? yield* deserializeThreadShell(envelope.threadShell as unknown as string)
-              : yield* deserializeThreadShell(yield* serializeThreadShell(envelope.threadShell));
-          const shellJson = yield* serializeThreadShell(normalizedShell);
-          yield* sql`
-            INSERT INTO mesh_remote_thread_shells(origin_environment_id, thread_id, location, shell_json, updated_at)
-            VALUES (${envelope.originEnvironmentId}, ${normalizedShell.id}, ${envelope.threadLocation ?? "active"}, ${shellJson}, ${now})
-            ON CONFLICT(origin_environment_id, thread_id) DO UPDATE SET location = excluded.location, shell_json = excluded.shell_json, updated_at = excluded.updated_at
-          `;
-        }
-        let resolvedProjectionRaw: string | null = null;
-        if (typeof envelope.threadProjectionGzip === "string" && envelope.threadProjectionGzip.length > 0) {
-          try {
-            resolvedProjectionRaw = NodeZlib.gunzipSync(
-              Buffer.from(envelope.threadProjectionGzip, "base64"),
-            ).toString("utf8");
-          } catch {
-            resolvedProjectionRaw = null;
-          }
-        } else if (envelope.threadProjection !== undefined) {
-          resolvedProjectionRaw =
-            typeof (envelope.threadProjection as unknown) === "string"
-              ? (envelope.threadProjection as unknown as string)
-              : yield* serializeThreadProjection(envelope.threadProjection);
-        }
-        if (resolvedProjectionRaw !== null) {
-          const normalizedProjection = yield* deserializeThreadProjection(resolvedProjectionRaw);
-          const projJson = yield* serializeThreadProjection(normalizedProjection);
-          yield* sql`
-            INSERT INTO mesh_remote_thread_projections(origin_environment_id, thread_id, snapshot_sequence, projection_json, updated_at)
-            VALUES (${envelope.originEnvironmentId}, ${normalizedProjection.thread.id}, ${envelope.snapshotSequence ?? envelope.sequence}, ${projJson}, ${now})
-            ON CONFLICT(origin_environment_id, thread_id) DO UPDATE SET
-              snapshot_sequence = excluded.snapshot_sequence, projection_json = excluded.projection_json, updated_at = excluded.updated_at
-            WHERE excluded.snapshot_sequence >= mesh_remote_thread_projections.snapshot_sequence
-          `;
-        } else if (envelope.threadShell === undefined && aggregateKind === "thread") {
-          // If a pure domain-event delta arrived without an explicit threadShell, derive an updated shell from folded projection when available.
-          const domainEvent = yield* extractDomainEvent(event);
-          if (domainEvent !== null) {
-            const existingRows = yield* sql<{
-              readonly snapshot_sequence: number;
-              readonly projection_json: string;
-            }>`
-              SELECT snapshot_sequence, projection_json
-              FROM mesh_remote_thread_projections
-              WHERE origin_environment_id = ${envelope.originEnvironmentId} AND thread_id = ${aggregateId}
-            `;
-            let baseProj =
-              existingRows[0] === undefined
-                ? domainEvent.type === "thread.created"
-                  ? emptyProjection(domainEvent)
-                  : null
-                : yield* deserializeThreadProjection(existingRows[0].projection_json);
-            if (baseProj !== null) {
-              const deltaRows = yield* sql<{ readonly payload_json: string }>`
-                SELECT payload_json FROM mesh_remote_events
-                WHERE origin_environment_id = ${envelope.originEnvironmentId}
-                  AND thread_id = ${aggregateId}
-                  AND sequence > ${existingRows[0]?.snapshot_sequence ?? 0}
-                ORDER BY sequence ASC
-              `;
-              for (const dRow of deltaRows) {
-                const ev = yield* extractDomainEvent(
-                  fromJson<Record<string, unknown>>(dRow.payload_json),
-                );
-                if (ev !== null) {
-                  baseProj =
-                    ev.type === "thread.created" && existingRows[0] === undefined
-                      ? emptyProjection(ev)
-                      : applyToProjection(baseProj, ev);
-                }
-              }
-              const derivedShell = threadShellFromProjection(baseProj);
-              const derivedLocation = derivedShell.archivedAt === null ? "active" : "archive";
-              const derivedShellJson = yield* serializeThreadShell(derivedShell);
-              yield* sql`
-                INSERT INTO mesh_remote_thread_shells(origin_environment_id, thread_id, location, shell_json, updated_at)
-                VALUES (${envelope.originEnvironmentId}, ${derivedShell.id}, ${derivedLocation}, ${derivedShellJson}, ${now})
-                ON CONFLICT(origin_environment_id, thread_id) DO UPDATE SET location = excluded.location, shell_json = excluded.shell_json, updated_at = excluded.updated_at
-              `;
-            }
-          }
-        }
-        if (aggregateKind === "thread" && ["thread.deleted", "thread.delete"].includes(eventType)) {
-          yield* sql`DELETE FROM mesh_remote_thread_shells WHERE origin_environment_id = ${envelope.originEnvironmentId} AND thread_id = ${aggregateId}`;
-          yield* sql`DELETE FROM mesh_remote_thread_projections WHERE origin_environment_id = ${envelope.originEnvironmentId} AND thread_id = ${aggregateId}`;
-        }
-        if (
-          aggregateKind === "project" &&
-          ["project.deleted", "project.delete"].includes(eventType)
-        ) {
-          yield* sql`DELETE FROM mesh_remote_project_shells WHERE origin_environment_id = ${envelope.originEnvironmentId} AND project_id = ${aggregateId}`;
-        }
-        return true;
-      }),
-    );
-    if (accepted) {
-      const change: MeshRemoteShellChange = {
-        originEnvironmentId: envelope.originEnvironmentId,
-        sequence: envelope.sequence,
-        aggregateKind,
-        aggregateId,
-        eventType,
-      };
-      yield* PubSub.publish(changes, change);
-    }
+    if (envelope.isBaseline === true) return;
+    const extracted = extractHomeQaFromEvent({
+      originEnvironmentId: envelope.originEnvironmentId,
+      clusterId: resolveLocalClusterId(),
+      sequence: envelope.sequence,
+      rawEvent: envelope.event,
+    });
+    if (extracted.delta === null) return;
+    yield* ingestHomeQaDelta(extracted.delta);
   });
 
   const hydratePeerSnapshot = Effect.fn("MeshEventReplication.hydratePeerSnapshot")(
@@ -502,21 +406,21 @@ const make = Effect.gen(function* () {
               serializeThreadProjection(projection).pipe(
                 Effect.flatMap(
                   (projJson) => sql`
-        INSERT INTO mesh_remote_thread_projections(origin_environment_id, thread_id, snapshot_sequence, projection_json, updated_at)
-        VALUES (${input.originEnvironmentId}, ${threadId}, ${snapshotSequence}, ${projJson}, ${now})
-        ON CONFLICT(origin_environment_id, thread_id) DO UPDATE SET
-          snapshot_sequence = excluded.snapshot_sequence, projection_json = excluded.projection_json, updated_at = excluded.updated_at
-        WHERE excluded.snapshot_sequence >= mesh_remote_thread_projections.snapshot_sequence
-        `,
+                  INSERT INTO mesh_remote_thread_projections(origin_environment_id, thread_id, snapshot_sequence, projection_json, updated_at)
+                  VALUES (${input.originEnvironmentId}, ${threadId}, ${snapshotSequence}, ${projJson}, ${now})
+                  ON CONFLICT(origin_environment_id, thread_id) DO UPDATE SET
+                    snapshot_sequence = excluded.snapshot_sequence, projection_json = excluded.projection_json, updated_at = excluded.updated_at
+                  WHERE excluded.snapshot_sequence >= mesh_remote_thread_projections.snapshot_sequence
+                `,
                 ),
               ),
           );
           yield* sql`
-      INSERT INTO mesh_remote_cursors(origin_environment_id, last_sequence, updated_at)
-      VALUES (${input.originEnvironmentId}, ${input.snapshot.snapshotSequence}, ${now})
-      ON CONFLICT(origin_environment_id) DO UPDATE SET
-        last_sequence = MAX(last_sequence, excluded.last_sequence), updated_at = excluded.updated_at
-      `;
+          INSERT INTO mesh_remote_cursors(origin_environment_id, last_sequence, updated_at)
+          VALUES (${input.originEnvironmentId}, ${input.snapshot.snapshotSequence}, ${now})
+          ON CONFLICT(origin_environment_id) DO UPDATE SET
+            last_sequence = MAX(last_sequence, excluded.last_sequence), updated_at = excluded.updated_at
+        `;
         }),
       );
       for (const project of input.snapshot.projects) {
@@ -540,207 +444,222 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const checkThreadIdle = (
+    threadId: ThreadId,
+    busyRunsByThread: Readonly<Record<string, ReadonlyArray<string>>>,
+    override?: (threadId: ThreadId) => Effect.Effect<boolean>,
+  ): Effect.Effect<boolean> => {
+    if (override !== undefined) {
+      return override(threadId);
+    }
+    if ((busyRunsByThread[threadId]?.length ?? 0) > 0) {
+      return Effect.succeed(false);
+    }
+    if (typeof threads.getThreadProjection !== "function") {
+      return Effect.succeed(true);
+    }
+    return threads.getThreadProjection(threadId).pipe(
+      Effect.map((projection) => isThreadProjectionIdle(projection)),
+      Effect.orElseSucceed(() => true),
+    );
+  };
+
   const publishPendingLocalEvents = Effect.fn("MeshEventReplication.publishPendingLocalEvents")(
-    function* () {
-      const runtime = getActiveNatsRuntime();
-      if (runtime === null) return;
+    function* (options?: PublishPendingHomeQaOptions) {
       const self = yield* identity.getEnvironmentId;
-      yield* ensureStream(runtime);
-      const state = yield* sql<{
-        readonly value_text: string;
-      }>`SELECT value_text FROM mesh_replication_state WHERE key = ${sequenceKey(self)}`;
-      let cursor = Number(state[0]?.value_text ?? 0);
+      const clusterId = resolveLocalClusterId(options?.clusterId);
+      const outbox = yield* readHomeQaOutboxState(sql, self);
+      let scannedSequence = outbox.scannedSequence;
+      let ackedSequence = outbox.ackedSequence;
+      let pending = outbox.pending;
+      let busyRunsByThread = { ...outbox.busyRunsByThread };
+
       const applicationHighWater = yield* events.latestApplicationSequence;
-      const prunedThrough = yield* events.prunedThroughSequence.pipe(Effect.orElseSucceed(() => 0));
+      const newlyExtracted: Array<HomeQaArchiveDelta> = [];
 
-      // When booting for the first time (cursor === 0) or after event-store pruning, publish a clean
-      // baseline of all current projects + thread shells + active projections, then stream live deltas.
-      if (cursor === 0 || (applicationHighWater > 0 && cursor < prunedThrough)) {
-        const [projectList, threadSnapshot] = yield* Effect.all([
-          projects.listShells().pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<OrchestrationProjectShell>)),
-          threads.getShellSnapshot().pipe(
-            Effect.orElseSucceed(() => ({
-              snapshotSequence: applicationHighWater,
-              threads: [] as ReadonlyArray<OrchestrationV2ThreadShell>,
-              archivedThreads: [] as ReadonlyArray<OrchestrationV2ThreadShell>,
-            })),
-          ),
-        ]);
-        for (const proj of projectList) {
-          const env: MeshRemoteEventEnvelope = {
-            originEnvironmentId: self,
-            sequence: applicationHighWater,
-            isBaseline: true,
-            event: {
-              aggregateKind: "project",
-              aggregateId: proj.id,
-              eventId: `baseline:${self}:project:${proj.id}:${applicationHighWater}`,
-              type: "project.created",
-              occurredAt: proj.updatedAt,
-            },
-            projectShell: proj,
-          };
-          const wireProj = yield* serializeEnvelopeWire(env);
-          const projSubj = `t3.orch.${sanitizeSubjectSegment(self)}.project.${sanitizeSubjectSegment(proj.id)}`;
-          yield* Effect.tryPromise({
-            try: () =>
-              runtime.js.publish(projSubj, codec.encode(wireProj), {
-                msgID: `baseline:${self}:project:${proj.id}:${applicationHighWater}`,
-              }),
-            catch: () => new MeshReplicationError({ message: "Could not publish baseline project." }),
-          }).pipe(Effect.ignore);
-        }
-        for (const [loc, list] of [
-          ["active", threadSnapshot.threads],
-          ["archive", threadSnapshot.archivedThreads],
-        ] as const) {
-          for (const th of list) {
-            const projOpt =
-              yield* threads.getThreadProjection(th.id).pipe(Effect.option);
-            const env: MeshRemoteEventEnvelope = {
-              originEnvironmentId: self,
-              sequence: applicationHighWater,
-              isBaseline: true,
-              event: {
-                aggregateKind: "thread",
-                aggregateId: th.id,
-                eventId: `baseline:${self}:thread:${th.id}:${applicationHighWater}`,
-                type: "thread.baseline",
-              },
-              threadShell: th,
-              threadLocation: loc,
-              ...(Option.isSome(projOpt)
-                ? { threadProjection: projOpt.value, snapshotSequence: applicationHighWater }
-                : {}),
-            };
-            const wireThread = yield* serializeEnvelopeWire(env);
-            const threadSubj = `t3.orch.${sanitizeSubjectSegment(self)}.thread.${sanitizeSubjectSegment(th.id)}`;
-            yield* Effect.tryPromise({
-              try: () =>
-                runtime.js.publish(threadSubj, codec.encode(wireThread), {
-                  msgID: `baseline:${self}:thread:${th.id}:${applicationHighWater}`,
-                }),
-              catch: () => new MeshReplicationError({ message: "Could not publish baseline thread." }),
-            }).pipe(Effect.ignore);
-          }
-        }
-        cursor = applicationHighWater;
-        const now = yield* Clock.currentTimeMillis;
-        yield* sql`
-          INSERT INTO mesh_replication_state(key, value_text, updated_at)
-          VALUES (${sequenceKey(self)}, ${String(Math.max(1, cursor))}, ${now})
-          ON CONFLICT(key) DO UPDATE SET value_text = excluded.value_text, updated_at = excluded.updated_at
-        `;
-      }
-
-      while (cursor < applicationHighWater) {
-        const highWater = Math.min(applicationHighWater, cursor + 500);
+      while (scannedSequence < applicationHighWater) {
+        const highWater = Math.min(applicationHighWater, scannedSequence + 500);
         const batch = yield* Stream.runCollect(
-          events.readApplicationEvents({ afterSequence: cursor, throughSequence: highWater }),
+          events.readApplicationEvents({
+            afterSequence: scannedSequence,
+            throughSequence: highWater,
+          }),
         );
-        const batchStart = cursor;
+        const batchStart = scannedSequence;
         for (const stored of batch) {
-          const event = stored as unknown as Record<string, unknown>;
-          const aggregateKind = event.aggregateKind === "project" ? "project" : "thread";
-          const eventData =
-            aggregateKind === "thread" && typeof event.event === "object" && event.event !== null
-              ? (event.event as Record<string, unknown>)
-              : event;
+          const rawRecord = stored as unknown as Record<string, unknown>;
+          const sequence = Number(rawRecord.sequence);
+          const aggregateKind = rawRecord.aggregateKind === "project" ? "project" : "thread";
           const encodedDomainEvent =
-            aggregateKind === "thread" && typeof event.event === "object" && event.event !== null
+            aggregateKind === "thread" &&
+            typeof rawRecord.event === "object" &&
+            rawRecord.event !== null
               ? yield* Effect.option(
-                  encodeDomainEventEffect(event.event as unknown as OrchestrationV2DomainEvent),
+                  encodeDomainEventEffect(rawRecord.event as unknown as OrchestrationV2DomainEvent),
                 )
               : Option.none();
-          const wireEventRecord: Record<string, unknown> =
-            Option.isSome(encodedDomainEvent)
-              ? {
-                  sequence: Number(event.sequence),
-                  commandId: event.commandId ?? null,
-                  aggregateKind: "thread",
-                  aggregateId: encodedDomainEvent.value.threadId,
-                  eventId: encodedDomainEvent.value.id,
-                  occurredAt: encodedDomainEvent.value.occurredAt,
-                  event: encodedDomainEvent.value,
-                }
-              : (event as Record<string, unknown>);
-          const aggregateId = String(
-            event.aggregateId ?? eventData.aggregateId ?? eventData.threadId ?? "",
-          );
-          let projectShell: OrchestrationProjectShell | undefined;
-          let threadShell: OrchestrationV2ThreadShell | undefined;
-          let threadProjection: OrchestrationV2ThreadProjection | undefined;
-          let threadLocation: "active" | "archive" | undefined;
-          if (aggregateKind === "project") {
-            const result = yield* projects.getShell(aggregateId as never);
-            if (result._tag === "Some") projectShell = result.value;
-          } else {
-            const foundThreadShell = yield* threads.getThreadShell(aggregateId as never);
-            if (foundThreadShell !== null) {
-              threadShell = foundThreadShell;
-              threadLocation = threadShell.archivedAt === null ? "active" : "archive";
-              if (
-                [
-                  "thread.created",
-                  "thread.archived",
-                  "thread.unarchived",
-                  "thread.settled",
-                  "thread.deleted",
-                  "run.completed",
-                  "run.failed",
-                  "run.interrupted",
-                  "run.cancelled",
-                  "checkpoint.captured",
-                ].includes(String(eventData.type))
-              ) {
-                const projOpt = yield* threads
-                  .getThreadProjection(aggregateId as never)
-                  .pipe(Effect.option);
-                if (Option.isSome(projOpt)) threadProjection = projOpt.value;
+          const normalizedRaw: Record<string, unknown> = Option.isSome(encodedDomainEvent)
+            ? {
+                sequence,
+                aggregateKind: "thread",
+                aggregateId: encodedDomainEvent.value.threadId,
+                eventId: encodedDomainEvent.value.id,
+                occurredAt: encodedDomainEvent.value.occurredAt,
+                event: encodedDomainEvent.value,
               }
-            }
-          }
-          const envelope: MeshRemoteEventEnvelope = {
+            : rawRecord;
+          const rawThreadId =
+            typeof normalizedRaw.aggregateId === "string"
+              ? (normalizedRaw.aggregateId as ThreadId)
+              : undefined;
+          const logicalThreadId =
+            rawThreadId !== undefined ? options?.resolveLogicalThreadId?.(rawThreadId) : undefined;
+          const extracted = extractHomeQaFromEvent({
             originEnvironmentId: self,
-            sequence: Number(event.sequence),
-            event: wireEventRecord,
-            ...(projectShell === undefined ? {} : { projectShell }),
-            ...(threadShell === undefined ? {} : { threadShell }),
-            ...(threadLocation === undefined ? {} : { threadLocation }),
-            ...(threadProjection === undefined
-              ? {}
-              : { threadProjection, snapshotSequence: Number(event.sequence) }),
-          };
-          const subject = `t3.orch.${sanitizeSubjectSegment(self)}.${aggregateKind}.${sanitizeSubjectSegment(aggregateId)}`;
-          const wirePayload = yield* serializeEnvelopeWire(envelope);
-          yield* Effect.tryPromise({
-            try: () =>
-              runtime.js.publish(subject, codec.encode(wirePayload), {
-                msgID: `${self}:${event.sequence}`,
-              }),
-            catch: () =>
-              new MeshReplicationError({ message: "Could not publish an orchestration event." }),
+            clusterId,
+            sequence,
+            rawEvent: normalizedRaw,
+            ...(logicalThreadId === undefined ? {} : { logicalThreadId }),
           });
-          cursor = Number(event.sequence);
-          const now = yield* Clock.currentTimeMillis;
-          yield* sql`
-          INSERT INTO mesh_replication_state(key, value_text, updated_at)
-          VALUES (${sequenceKey(self)}, ${String(cursor)}, ${now})
-          ON CONFLICT(key) DO UPDATE SET value_text = excluded.value_text, updated_at = excluded.updated_at
-        `;
+          if (extracted.runBusyUpdate !== undefined) {
+            busyRunsByThread = updateBusyRunsMap(busyRunsByThread, extracted.runBusyUpdate);
+          }
+          if (extracted.delta !== null) {
+            newlyExtracted.push(extracted.delta);
+          }
+          if (Number.isFinite(sequence) && sequence > scannedSequence) {
+            scannedSequence = sequence;
+          }
         }
-        if (cursor === batchStart) break;
+        if (scannedSequence === batchStart) break;
       }
+
+      if (newlyExtracted.length > 0) {
+        pending = coalescePendingHomeQaDeltas(pending, newlyExtracted);
+      }
+
+      yield* writeHomeQaOutboxState(sql, self, {
+        scannedSequence,
+        ackedSequence,
+        pending,
+        busyRunsByThread,
+      });
+
+      const resolvedTransport: HomeQaPublishTransport | null =
+        options?.transport !== undefined
+          ? options.transport
+          : (() => {
+              const runtime = getActiveNatsRuntime();
+              if (runtime === null) return null;
+              return {
+                publish: (subject, payload, publishOptions) =>
+                  Effect.tryPromise({
+                    try: async () => {
+                      await runtime.js.publish(subject, codec.encode(payload), {
+                        msgID: publishOptions.msgID,
+                      });
+                    },
+                    catch: () =>
+                      new MeshReplicationError({
+                        message: "Could not publish Home QA archive delta.",
+                      }),
+                  }),
+              };
+            })();
+
+      const linkAllowed = options?.linkAllowed !== false;
+      if (!linkAllowed || resolvedTransport === null) {
+        return {
+          published: 0,
+          deferredBusy: 0,
+          deferredOffline: pending.length,
+          scannedSequence,
+          ackedSequence,
+        };
+      }
+
+      if (options?.transport === undefined) {
+        const runtime = getActiveNatsRuntime();
+        if (runtime !== null) {
+          yield* ensureStream(runtime);
+        }
+      }
+
+      const idleCache = new Map<string, boolean>();
+      const remaining: Array<HomeQaArchiveDelta> = [];
+      let published = 0;
+      let deferredBusy = 0;
+      let deferredOffline = 0;
+      let transportFailed = false;
+
+      for (const delta of pending) {
+        if (transportFailed) {
+          remaining.push(delta);
+          deferredOffline += 1;
+          continue;
+        }
+        const originThreadId = delta.threadRef.originThreadId;
+        let idle = idleCache.get(originThreadId);
+        if (idle === undefined) {
+          idle = yield* checkThreadIdle(originThreadId, busyRunsByThread, options?.isThreadIdle);
+          idleCache.set(originThreadId, idle);
+        }
+        if (!idle) {
+          remaining.push(delta);
+          deferredBusy += 1;
+          continue;
+        }
+        const subject = buildHomeQaSubject(delta.threadRef);
+        const wirePayload = serializeHomeQaArchiveDelta(delta);
+        const sent = yield* resolvedTransport
+          .publish(subject, wirePayload, { msgID: delta.deliveryId })
+          .pipe(
+            Effect.as(true),
+            Effect.orElseSucceed(() => false),
+          );
+        if (!sent) {
+          transportFailed = true;
+          remaining.push(delta);
+          deferredOffline += 1;
+          continue;
+        }
+        published += 1;
+      }
+
+      if (remaining.length === 0) {
+        ackedSequence = Math.max(ackedSequence, scannedSequence);
+      } else {
+        const earliestPending = Math.min(...remaining.map((delta) => delta.sequence));
+        if (earliestPending > 0) {
+          ackedSequence = Math.max(ackedSequence, earliestPending - 1);
+        }
+      }
+
+      yield* writeHomeQaOutboxState(sql, self, {
+        scannedSequence,
+        ackedSequence,
+        pending: remaining,
+        busyRunsByThread,
+      });
+
+      return {
+        published,
+        deferredBusy,
+        deferredOffline,
+        scannedSequence,
+        ackedSequence,
+      };
     },
   );
 
   const runContext = yield* Effect.context<never>();
   const runFork = Effect.runForkWith(runContext);
   const runPromise = Effect.runPromiseWith(runContext);
+
   const consume = (runtime: NonNullable<ReturnType<typeof getActiveNatsRuntime>>) =>
     Effect.tryPromise({
       try: async (signal) => {
-        const durable = `t3-orch-${runtime.nodeId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+        const durable = `t3-orch-qa-${runtime.nodeId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
         try {
           await runtime.jsm.consumers.info(streamName, durable);
         } catch {
@@ -748,7 +667,7 @@ const make = Effect.gen(function* () {
             durable_name: durable,
             ack_policy: AckPolicy.Explicit,
             deliver_policy: DeliverPolicy.All,
-            filter_subject: "t3.orch.>",
+            filter_subject: `${HOME_QA_SUBJECT_PREFIX}.>`,
           });
         }
         const consumer = await runtime.js.consumers.get(streamName, durable);
@@ -764,17 +683,18 @@ const make = Effect.gen(function* () {
         );
         for await (const message of messages) {
           if (signal.aborted) break;
-          const decoded = decodeRemoteEnvelope(codec.decode(message.data));
-          if (
-            decoded._tag === "None" ||
-            typeof decoded.value !== "object" ||
-            decoded.value === null
-          ) {
+          const decoded = decodeJsonUnknown(codec.decode(message.data));
+          if (decoded._tag === "None") {
+            message.term();
+            continue;
+          }
+          const qaDelta = decodeHomeQaArchiveDelta(decoded.value);
+          if (qaDelta === null) {
             message.term();
             continue;
           }
           try {
-            await runPromise(ingestEnvelope(decoded.value as MeshRemoteEventEnvelope));
+            await runPromise(ingestHomeQaDelta(qaDelta));
             message.ack();
           } catch {
             message.nak();
@@ -794,6 +714,7 @@ const make = Effect.gen(function* () {
       Effect.retry(Schedule.spaced("5 seconds")),
       Effect.ignore,
     );
+
   const removeReadyListener = onNatsMeshReady((_ready) => {
     const runtime = getActiveNatsRuntime();
     if (runtime === null) return;
@@ -817,6 +738,11 @@ const make = Effect.gen(function* () {
   return {
     publishPendingLocalEvents,
     ingestEnvelope,
+    ingestHomeQaDelta,
+    readHomeQaThread,
+    readHomeQaThreadByLegacyRef,
+    listHomeQaThreads,
+    getHomeQaOutboxState,
     hydratePeerSnapshot,
     readCachedShellSnapshot,
     readAllCachedShellSnapshots,
