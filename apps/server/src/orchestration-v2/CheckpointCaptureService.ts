@@ -13,11 +13,13 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as MeshWorkspaceCheckpoint from "./MeshWorkspaceCheckpointService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 export class CheckpointCaptureExecutionError extends Schema.TaggedError<CheckpointCaptureExecutionError>()(
@@ -59,6 +61,9 @@ export const layer: Layer.Layer<
     const eventSink = yield* EventSink.EventSinkV2;
     const ids = yield* IdAllocator.IdAllocatorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const meshCheckpoints = yield* Effect.serviceOption(
+      MeshWorkspaceCheckpoint.MeshWorkspaceCheckpointService,
+    );
 
     const execute = Effect.fn("orchestrationV2.checkpointCapture.execute")(function* (input: {
       readonly threadId: ThreadId;
@@ -127,6 +132,20 @@ export const layer: Layer.Layer<
         capturedAt,
         forceMissing: sideChat,
       });
+      if (Option.isSome(meshCheckpoints)) {
+        const thread = yield* projections.getThread(input.threadId);
+        const targets = MeshWorkspaceCheckpoint.resolveThreadWorkspaceTargets(
+          thread,
+          meshCheckpoints.value.ownerEnvironmentId,
+        );
+        yield* meshCheckpoints.value.captureTurn({
+          scopeId: scope.id,
+          ordinalWithinScope: run.ordinal,
+          baselineOrdinalWithinScope,
+          targets,
+          forceMissing: sideChat,
+        });
+      }
       // Omit delegatedCompletion to preserve cohort writes made after capture loaded the run.
       const { delegatedCompletion: _delegatedCompletion, ...runWithoutDelegatedCompletion } = run;
       const commandId = CommandId.make(`command:effect:checkpoint.capture:${run.id}`);
