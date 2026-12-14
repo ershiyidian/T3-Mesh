@@ -1,3 +1,5 @@
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
+import { localWriterEligible } from "../mesh/MeshWriterEligibility.ts";
 import {
   CheckpointId,
   CheckpointScopeId,
@@ -324,6 +326,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
   EffectOutboxV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const environment = yield* Effect.serviceOption(ServerEnvironment);
+    const localId = Option.isSome(environment) ? yield* environment.value.getEnvironmentId : null;
     const available = yield* Queue.dropping<void>(64);
     const cancellationSignals = new Map<string, Deferred.Deferred<void>>();
     const settledSignals = new Map<string, Deferred.Deferred<void>>();
@@ -356,11 +360,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             : sql`candidate.available_at <= ${availableBefore}`
         }
         AND candidate.status = 'pending'
-        AND NOT EXISTS (
-          SELECT 1 FROM mesh_writer_handoffs AS handoff
-          WHERE handoff.thread_id = candidate.thread_id
-            AND (handoff.state IN ('tail_replicating', 'target_staging', 'yielded', 'completed', 'staged_inactive') OR (handoff.role = 'target' AND handoff.state = 'aborted'))
-        )
+        AND ${localWriterEligible(sql, sql.literal("candidate.thread_id"), localId)}
         AND NOT EXISTS (
           SELECT 1
           FROM orchestration_v2_effect_outbox AS active

@@ -639,6 +639,7 @@ const layerMeshWorkspaceCheckpoints = MeshWorkspaceCheckpointTransport.layerServ
   Layer.provide(layerCheckpointStore),
 );
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
+  Layer.provide(layerServerEnvironment),
   Layer.provideMerge(layerMeshWorkspaceCheckpoints),
   Layer.provide(
     MeshExecutionTargets.layer.pipe(

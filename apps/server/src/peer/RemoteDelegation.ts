@@ -1,3 +1,6 @@
+import * as SqlClient from "effect/sql/SqlClient";
+import { localWriterEligible } from "../mesh/MeshWriterEligibility.ts";
+import { getFencedOutThreadOwner } from "../mesh/MeshThreadOwnershipFence.ts";
 import {
   CommandId,
   type EnvironmentId,
@@ -175,6 +178,21 @@ const make = Effect.gen(function* () {
   const hereId = yield* ServerEnvironment.ServerEnvironment.pipe(
     Effect.flatMap((environment) => environment.getEnvironmentId),
   );
+  const sql = yield* SqlClient.SqlClient;
+  const ownsParent = Effect.fn("RemoteDelegation.ownsParent")(function* (id: ThreadId) {
+    if (getFencedOutThreadOwner(id, hereId)) return false;
+    const rows = yield* sql`SELECT 1 WHERE ${localWriterEligible(sql, id, hereId)}`.pipe(
+      Effect.orDie,
+    );
+    return rows.length > 0;
+  });
+  const requireParent = Effect.fn("RemoteDelegation.requireParent")(function* (id: ThreadId) {
+    if (!(yield* ownsParent(id)))
+      return yield* new OrchestratorMcpFailure({
+        code: "parent_not_active",
+        message: "This environment no longer owns the parent thread.",
+      });
+  });
   // Followers live as long as this service, so shutting down stops them.
   const followers = yield* Scope.Scope;
 
@@ -275,6 +293,7 @@ const make = Effect.gen(function* () {
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
     function* (scope, input) {
+      yield* requireParent(scope.thread.threadId);
       const parent = yield* threads.getThreadRecords(scope.thread.threadId, ["runs"]).pipe(
         Effect.mapError(
           () =>
@@ -369,6 +388,7 @@ const make = Effect.gen(function* () {
         ),
       );
       const title = input.title ?? parent.thread.title;
+      yield* requireParent(scope.thread.threadId);
       const launched = yield* forwarding.call(
         scope,
         ProjectToolkit.tools.t3_thread_launch,
@@ -474,6 +494,7 @@ const make = Effect.gen(function* () {
       if (scope.thread === undefined || (sent.delivery !== "started" && sent.delivery !== "queued"))
         return sent;
       const parentThreadId = scope.thread.threadId;
+      if (!(yield* ownsParent(parentThreadId))) return sent;
       const parent = yield* threads
         .getThreadRecords(parentThreadId, ["runs", "subagents"])
         .pipe(Effect.orElseSucceed(() => undefined));
@@ -568,6 +589,7 @@ const make = Effect.gen(function* () {
     stopCount?: number,
     executedModel?: string,
   ) {
+    if (!(yield* ownsParent(parentThreadId))) return;
     yield* threads
       .dispatch({
         type: "delegated_task.remote.complete",
@@ -628,14 +650,18 @@ const make = Effect.gen(function* () {
     key: string,
     reason?: string,
   ) =>
-    forwarding
-      .interruptThread(scope, remote.environmentId, {
-        threadId: remote.threadId,
-        stop: true,
-        ...(reason === undefined ? {} : { reason }),
-        clientRequestId: `${key}:${remote.threadId}`,
-      })
-      .pipe(Effect.asVoid);
+    requireParent(scope.thread.threadId).pipe(
+      Effect.andThen(() =>
+        forwarding
+          .interruptThread(scope, remote.environmentId, {
+            threadId: remote.threadId,
+            stop: true,
+            ...(reason === undefined ? {} : { reason }),
+            clientRequestId: `${key}:${remote.threadId}`,
+          })
+          .pipe(Effect.asVoid),
+      ),
+    );
 
   /**
    * The last reply `runId` gave on the task's thread there, which is its
@@ -815,6 +841,7 @@ const make = Effect.gen(function* () {
     parentThreadId: ThreadId,
     taskId: NodeId,
   ) {
+    if (!(yield* ownsParent(parentThreadId))) return true;
     const sequence = yield* threads.getThreadEventSequence(parentThreadId);
     const { thread, task } = yield* readTask(parentThreadId, taskId);
     if (task?.remoteChild === undefined) return true;
@@ -999,6 +1026,7 @@ const make = Effect.gen(function* () {
 
   const cancel: RemoteDelegation["Service"]["cancel"] = Effect.fn("RemoteDelegation.cancel")(
     function* (scope, task, input) {
+      yield* requireParent(scope.thread.threadId);
       const remote = task.remoteChild;
       if (remote === undefined) {
         return yield* new OrchestratorMcpFailure({

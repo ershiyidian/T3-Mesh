@@ -1,3 +1,4 @@
+import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import type * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -7,6 +8,7 @@ import {
   CheckpointScopeId,
   CommandId,
   ContextTransferId,
+  EnvironmentId,
   EventId,
   MessageId,
   type ModelSelection,
@@ -109,7 +111,12 @@ const layerStoresProvided = Layer.mergeAll(
   layerProjectionStoreProvided,
 );
 const layerEventSinkProvided = EventSink.layer.pipe(Layer.provide(layerStoresProvided));
-const layerEffectOutboxProvided = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
+const layerEffectOutboxProvided = EffectOutbox.layer.pipe(
+  Layer.provide(layerDatabase),
+  Layer.provide(
+    Layer.mock(ServerEnvironment)({ getEnvironmentId: Effect.succeed(EnvironmentId.make("b")) }),
+  ),
+);
 const layerCommandReceiptStoreProvided = CommandReceiptStore.layer.pipe(
   Layer.provide(layerDatabase),
 );
@@ -2720,6 +2727,10 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           request: { type: "provider-turn.start", runId: RunId.make("run:handoff") },
         },
       ]);
+      yield* sql`INSERT INTO mesh_thread_ownership_leases VALUES (${thread.id},'other',3,0)`;
+      assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt()));
+      assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId: "former-owner" })));
+      yield* sql`DELETE FROM mesh_thread_ownership_leases WHERE thread_id=${thread.id}`;
       yield* sql`INSERT INTO mesh_writer_handoffs
         (thread_id,handoff_id,role,state,source_environment_id,target_environment_id,writer_generation,created_at,updated_at)
         VALUES (${thread.id},'transfer','source','yielded','a','b',2,0,0)`;

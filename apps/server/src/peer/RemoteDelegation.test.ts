@@ -37,7 +37,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Tracer from "effect/Tracer";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as TestClock from "effect/testing/TestClock";
-import type * as SqlClient from "effect/sql/SqlClient";
+import * as SqlClient from "effect/sql/SqlClient";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
@@ -705,6 +705,7 @@ const makeLaptop = (
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
       Layer.provideMerge(
         RemoteDelegation.layer.pipe(
+          Layer.provide(layerDatabase),
           Layer.provide(
             Layer.effect(
               ThreadManagement.ThreadManagementService,
@@ -1408,6 +1409,11 @@ it.effect("fails the task when the box revokes the link, and cancel interrupts i
       yield* seedParent(a);
 
       const cancelled = yield* delegateToBox(a);
+      const sql = Context.get(database, SqlClient.SqlClient);
+      yield* sql`INSERT INTO mesh_thread_ownership_leases VALUES (${parentThreadId},'other',3,0)`;
+      yield* a.call("task_cancel", { taskId: cancelled.taskId, clientRequestId: "former-owner" });
+      expect(yield* Ref.get(thread.stops)).toEqual([]);
+      yield* sql`DELETE FROM mesh_thread_ownership_leases WHERE thread_id=${parentThreadId}`;
       const cancel = yield* a.call("task_cancel", {
         taskId: cancelled.taskId,
         reason: "Not needed",
