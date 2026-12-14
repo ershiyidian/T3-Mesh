@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetchInEffect:off globalErrorInEffectFailure:off
-import { AuthSessionId, EnvironmentId } from "@t3tools/contracts";
+import { AuthSessionId, EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import * as Context from "effect/Context";
@@ -15,6 +15,7 @@ import {
   HttpServer,
 } from "effect/http";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeOS from "node:os";
@@ -26,6 +27,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
   configureClusterTrustRuntime,
   decodeDelegatedAssertionHeader,
@@ -36,6 +38,19 @@ import {
   MESH_DELEGATED_ASSERTION_HEADER,
   verifyDelegatedPrincipalAssertion,
 } from "./ClusterTrust.ts";
+import {
+  buildDeliveryId,
+  ingestHomeQaDelta,
+  listHomeQaThreads,
+  readHomeQaThread,
+  readHomeQaThreadByLegacyRef,
+  resolveClusterThreadRef,
+} from "./MeshHomeQaArchive.ts";
+import {
+  clearThreadOwnershipFenceCacheForTests,
+  getFencedOutThreadOwner,
+  recordThreadOwnershipInMemory,
+} from "./MeshThreadOwnershipFence.ts";
 import * as MeshEventReplication from "./MeshEventReplication.ts";
 import { loadPersistedKnownNodes, upsertPersistedKnownNode } from "./MeshKnownNodeStore.ts";
 import * as MeshGatewayProxy from "./MeshGatewayProxy.ts";
@@ -1228,3 +1243,314 @@ it.live(
       }
     }),
 );
+
+it.layer(SqlitePersistence.layerMemory)("MeshGatewayProxy Home QA degraded reads", (it) => {
+  it.effect(
+    "serves origin-isolated read-only Home QA archive fallback without forging native resume or bypassing writer fence",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const stateDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-gw-home-qa-"));
+        clearThreadOwnershipFenceCacheForTests();
+        try {
+          const ca = generateClusterRootCa("cluster-gw-home-qa");
+          const gatewayEntryId = EnvironmentId.make("gw-home-qa-entry");
+          const offlineNodeA = EnvironmentId.make("gw-home-qa-node-a");
+          const offlineNodeB = EnvironmentId.make("gw-home-qa-node-b");
+          const entryKeys = generateNodeKeyPair();
+          NodeFS.writeFileSync(
+            NodePath.join(stateDir, "cluster-trust.json"),
+            JSON.stringify({
+              clusterId: ca.clusterId,
+              selfEnvironmentId: gatewayEntryId,
+              nodeKeyPair: entryKeys,
+              caPublicKeyPem: ca.publicKeyPem,
+              caPrivateKeyPem: null,
+              certificate: issueNodeCertificate({
+                ca,
+                environmentId: gatewayEntryId,
+                nodePublicKeyPem: entryKeys.publicKeyPem,
+                maxAccess: "full-access",
+              }),
+              crl: null,
+            }),
+            "utf8",
+          );
+          configureClusterTrustRuntime(stateDir, {
+            environmentId: gatewayEntryId,
+            label: "home-gateway",
+          });
+
+          const sharedThreadId = ThreadId.make("thread:shared-gw-qa");
+          const refA = resolveClusterThreadRef({
+            clusterId: ca.clusterId,
+            originEnvironmentId: offlineNodeA,
+            originThreadId: sharedThreadId,
+          });
+          const refB = resolveClusterThreadRef({
+            clusterId: ca.clusterId,
+            logicalThreadId: ThreadId.make("logical:gw-node-b-only"),
+            originEnvironmentId: offlineNodeB,
+            originThreadId: sharedThreadId,
+          });
+
+          yield* ingestHomeQaDelta(sql, {
+            schemaVersion: 1,
+            deliveryId: buildDeliveryId(refA, "message.upsert", 10, "msg-a-u1"),
+            kind: "message.upsert",
+            threadRef: refA,
+            sequence: 10,
+            revision: 10,
+            occurredAt: "2026-12-14T13:00:00.000Z",
+            title: "Node A Offline QA",
+            message: {
+              messageId: MessageId.make("msg-a-u1"),
+              role: "user",
+              text: "Node A question",
+              createdAt: "2026-12-14T13:00:00.000Z",
+              updatedAt: "2026-12-14T13:00:00.000Z",
+              terminalStatus: null,
+              editedAt: null,
+              deletedAt: null,
+              revision: 10,
+            },
+          });
+          yield* ingestHomeQaDelta(sql, {
+            schemaVersion: 1,
+            deliveryId: buildDeliveryId(refA, "message.upsert", 11, "msg-a-a1"),
+            kind: "message.upsert",
+            threadRef: refA,
+            sequence: 11,
+            revision: 11,
+            occurredAt: "2026-12-14T13:00:04.000Z",
+            terminalStatus: "completed",
+            message: {
+              messageId: MessageId.make("msg-a-a1"),
+              role: "assistant",
+              text: "Node A answer",
+              createdAt: "2026-12-14T13:00:04.000Z",
+              updatedAt: "2026-12-14T13:00:04.000Z",
+              terminalStatus: "completed",
+              editedAt: null,
+              deletedAt: null,
+              revision: 11,
+            },
+          });
+          yield* ingestHomeQaDelta(sql, {
+            schemaVersion: 1,
+            deliveryId: buildDeliveryId(refB, "message.upsert", 12, "msg-b-u1"),
+            kind: "message.upsert",
+            threadRef: refB,
+            sequence: 12,
+            revision: 12,
+            occurredAt: "2026-12-14T13:01:00.000Z",
+            title: "Node B Offline QA",
+            message: {
+              messageId: MessageId.make("msg-b-u1"),
+              role: "user",
+              text: "Node B question",
+              createdAt: "2026-12-14T13:01:00.000Z",
+              updatedAt: "2026-12-14T13:01:00.000Z",
+              terminalStatus: null,
+              editedAt: null,
+              deletedAt: null,
+              revision: 12,
+            },
+          });
+
+          recordThreadOwnershipInMemory({
+            threadId: sharedThreadId,
+            ownerEnvironmentId: offlineNodeB,
+            ownerEpoch: 3,
+          });
+
+          const { handler, dispose } = HttpRouter.toWebHandler(
+            MeshGatewayProxy.makeLayer({
+              readNatsStatus: () => ({
+                enabled: true,
+                connected: true,
+                server: "10.144.144.3:4222",
+                nodeId: gatewayEntryId,
+                label: "home-gateway",
+                streamName: "T3_MESH_EVENTS",
+                kvBuckets: ["t3_trust"],
+                onlineNodes: [],
+                lastError: null,
+                meshRelease: "0.1.14-mesh.14",
+              }),
+            }).pipe(
+              Layer.provideMerge(
+                Layer.mock(SessionStore.SessionStore, {
+                  cookieName: "test-cookie",
+                  legacyCookieName: undefined,
+                  awaitInvalidation: () => Effect.never,
+                }),
+              ),
+              Layer.provideMerge(
+                Layer.succeed(EnvironmentAuth.EnvironmentAuth, {
+                  authenticateHttpRequest: () => Effect.succeed(session),
+                } as unknown as EnvironmentAuth.EnvironmentAuth["Service"]),
+              ),
+              Layer.provideMerge(
+                Layer.succeed(PeerLinks.PeerLinks, {
+                  resolve: () => Effect.fail(new Error("not linked")),
+                  listStored: Effect.succeed([]),
+                } as unknown as PeerLinks.PeerLinks["Service"]),
+              ),
+              Layer.provideMerge(
+                Layer.succeed(MeshEventReplication.MeshEventReplication, {
+                  readCachedShellSnapshot: () =>
+                    Effect.succeed({
+                      schemaVersion: 1 as const,
+                      snapshotSequence: 0,
+                      projects: [],
+                      threads: [],
+                      archivedThreads: [],
+                    }),
+                  readCachedThreadProjection: () => Effect.succeed(null),
+                  readAllCachedShellSnapshots: () => Effect.succeed([]),
+                  readHomeQaThread: (args: Parameters<typeof readHomeQaThread>[1]) =>
+                    readHomeQaThread(sql, args),
+                  readHomeQaThreadByLegacyRef: (
+                    args: Parameters<typeof readHomeQaThreadByLegacyRef>[1],
+                  ) => readHomeQaThreadByLegacyRef(sql, args),
+                  listHomeQaThreads: (args: Parameters<typeof listHomeQaThreads>[1]) =>
+                    listHomeQaThreads(sql, args),
+                } as unknown as MeshEventReplication.MeshEventReplication["Service"]),
+              ),
+              Layer.provideMerge(
+                Layer.succeed(
+                  HttpClient.HttpClient,
+                  HttpClient.make(() => Effect.die("must not call upstream HTTP when offline")),
+                ),
+              ),
+              Layer.provideMerge(
+                Layer.succeed(ServerConfig.ServerConfig, {
+                  stateDir,
+                  port: 3773,
+                } as ServerConfig.ServerConfig["Service"]),
+              ),
+              Layer.provideMerge(
+                Layer.succeed(ServerEnvironment.ServerEnvironment, {
+                  getEnvironmentId: Effect.succeed(gatewayEntryId),
+                } as ServerEnvironment.ServerEnvironment["Service"]),
+              ),
+            ),
+            { disableLogger: true },
+          );
+          try {
+            const shellRes = yield* Effect.promise(() =>
+              handler(
+                new Request(
+                  `https://entry.example.test/api/mesh/proxy/${offlineNodeA}/api/orchestration/shell`,
+                ),
+                Context.empty() as never,
+              ),
+            );
+            expect(shellRes.status).toBe(200);
+            expect(shellRes.headers.get("x-t3-mesh-offline-source")).toBe("home-qa-archive");
+            expect(shellRes.headers.get("x-t3-mesh-read-only")).toBe("1");
+            const shellJson = (yield* Effect.promise(() => shellRes.json())) as {
+              snapshotSequence: number;
+              projects: Array<{ id: string }>;
+              threads: Array<{ id: string; title: string; activeProviderThreadId: string | null }>;
+            };
+            expect(shellJson.snapshotSequence).toBe(11);
+            expect(shellJson.projects).toHaveLength(1);
+            expect(shellJson.threads).toHaveLength(1);
+            expect(shellJson.threads[0]?.title).toBe("Node A Offline QA");
+            expect(shellJson.threads[0]?.activeProviderThreadId).toBeNull();
+
+            const threadRes = yield* Effect.promise(() =>
+              handler(
+                new Request(
+                  `https://entry.example.test/api/mesh/proxy/${offlineNodeA}/api/orchestration/threads/${encodeURIComponent(sharedThreadId)}`,
+                ),
+                Context.empty() as never,
+              ),
+            );
+            expect(threadRes.status).toBe(200);
+            expect(threadRes.headers.get("x-t3-mesh-offline-source")).toBe("home-qa-archive");
+            const threadJson = (yield* Effect.promise(() => threadRes.json())) as {
+              snapshotSequence: number;
+              projection: {
+                thread: { activeProviderThreadId: string | null; forkedFrom: unknown };
+                providerSessions: Array<unknown>;
+                providerThreads: Array<unknown>;
+                runs: Array<unknown>;
+                checkpoints: Array<unknown>;
+                messages: Array<{ text: string }>;
+              };
+            };
+            expect(threadJson.projection.thread.activeProviderThreadId).toBeNull();
+            expect(threadJson.projection.thread.forkedFrom).toBeNull();
+            expect(threadJson.projection.providerSessions).toEqual([]);
+            expect(threadJson.projection.providerThreads).toEqual([]);
+            expect(threadJson.projection.runs).toEqual([]);
+            expect(threadJson.projection.checkpoints).toEqual([]);
+            expect(threadJson.projection.messages.map((m) => m.text)).toEqual([
+              "Node A question",
+              "Node A answer",
+            ]);
+
+            const boundedRes = yield* Effect.promise(() =>
+              handler(
+                new Request(
+                  `https://entry.example.test/api/mesh/proxy/${offlineNodeA}/api/orchestration/threads/${encodeURIComponent(sharedThreadId)}/bounded`,
+                ),
+                Context.empty() as never,
+              ),
+            );
+            expect(boundedRes.status).toBe(200);
+            expect(boundedRes.headers.get("x-t3-mesh-offline-source")).toBe("home-qa-archive");
+
+            const crossOriginRes = yield* Effect.promise(() =>
+              handler(
+                new Request(
+                  `https://entry.example.test/api/mesh/proxy/${offlineNodeA}/api/orchestration/threads/${encodeURIComponent(refB.logicalThreadId)}`,
+                ),
+                Context.empty() as never,
+              ),
+            );
+            expect(crossOriginRes.status).toBe(502);
+
+            const mutateRes = yield* Effect.promise(() =>
+              handler(
+                new Request(
+                  `https://entry.example.test/api/mesh/proxy/${offlineNodeA}/api/orchestration/threads/${encodeURIComponent(sharedThreadId)}`,
+                  { method: "POST", body: JSON.stringify({ text: "write attempt" }) },
+                ),
+                Context.empty() as never,
+              ),
+            );
+            expect(mutateRes.status).toBe(502);
+            expect(getFencedOutThreadOwner(sharedThreadId, offlineNodeA)?.ownerEnvironmentId).toBe(
+              offlineNodeB,
+            );
+
+            const nodesRes = yield* Effect.promise(() =>
+              handler(
+                new Request("https://entry.example.test/api/mesh/gateway/nodes"),
+                Context.empty() as never,
+              ),
+            );
+            expect(nodesRes.status).toBe(200);
+            const nodesJson = (yield* Effect.promise(() => nodesRes.json())) as {
+              nodes: Array<{ environmentId: string; online: boolean }>;
+            };
+            expect(nodesJson.nodes).toContainEqual(
+              expect.objectContaining({ environmentId: offlineNodeA, online: false }),
+            );
+            expect(nodesJson.nodes).toContainEqual(
+              expect.objectContaining({ environmentId: offlineNodeB, online: false }),
+            );
+          } finally {
+            dispose();
+          }
+        } finally {
+          clearThreadOwnershipFenceCacheForTests();
+          NodeFS.rmSync(stateDir, { recursive: true, force: true });
+        }
+      }),
+  );
+});

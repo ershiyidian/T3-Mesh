@@ -57,6 +57,15 @@ import {
   syncPersistedKnownNodes,
   upsertPersistedKnownNode,
 } from "./MeshKnownNodeStore.ts";
+import {
+  homeQaRecordToThreadProjection,
+  isCachedShellNonEmpty,
+  listHomeQaOriginEnvironments,
+  listOriginHomeQaThreads,
+  mergeOfflineShellWithHomeQa,
+  OFFLINE_QA_READ_ONLY_HEADERS,
+  readOriginHomeQaThread,
+} from "./MeshOfflineQa.ts";
 import * as NatsMeshPlane from "./NatsMeshPlane.ts";
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -219,13 +228,14 @@ const resolveGatewayTarget = Effect.fn("MeshGatewayProxy.resolveGatewayTarget")(
       ? yield* replication.value.readCachedShellSnapshot(targetEnvironmentId).pipe(Effect.option)
       : Option.none();
     const hasReplicatedData =
-      Option.isSome(cachedShell) &&
-      cachedShell.value !== null &&
-      (cachedShell.value.snapshotSequence > 0 ||
-        cachedShell.value.projects.length > 0 ||
-        cachedShell.value.threads.length > 0 ||
-        cachedShell.value.archivedThreads.length > 0);
-    if (announced !== undefined || persisted !== undefined || hasReplicatedData) {
+      Option.isSome(cachedShell) && isCachedShellNonEmpty(cachedShell.value);
+    const hasHomeQaData =
+      !hasReplicatedData && Option.isSome(replication)
+        ? (yield* listOriginHomeQaThreads(replication.value, {
+            originEnvironmentId: targetEnvironmentId,
+          })).length > 0
+        : false;
+    if (announced !== undefined || persisted !== undefined || hasReplicatedData || hasHomeQaData) {
       return { status: "unavailable", reason: "nats_peer_offline" };
     }
   }
@@ -405,69 +415,117 @@ const serveOfflineCachedHttp = Effect.fn("MeshGatewayProxy.serveOfflineCachedHtt
   const replication = yield* Effect.serviceOption(MeshEventReplication.MeshEventReplication);
   if (Option.isNone(replication)) return null;
   if (parsedPath === "/api/orchestration/shell") {
-    const shell = yield* replication.value
+    const cachedShell = yield* replication.value
       .readCachedShellSnapshot(targetEnvironmentId)
-      .pipe(Effect.option);
-    if (Option.isNone(shell)) return null;
-    if (
-      shell.value.snapshotSequence === 0 &&
-      shell.value.projects.length === 0 &&
-      shell.value.threads.length === 0 &&
-      shell.value.archivedThreads.length === 0
-    ) {
-      return null;
-    }
-    return yield* HttpServerResponse.json({
-      ...shell.value,
-      projectIdentities: {},
+      .pipe(Effect.orElseSucceed(() => null));
+    const qaThreads = yield* listOriginHomeQaThreads(replication.value, {
+      originEnvironmentId: targetEnvironmentId,
     });
+    const merged = mergeOfflineShellWithHomeQa({
+      originEnvironmentId: targetEnvironmentId,
+      cachedShell,
+      qaThreads,
+      originLabel: resolveBestKnownNodeLabel(targetEnvironmentId, targetEnvironmentId),
+    });
+    if (merged === null) return null;
+    return yield* HttpServerResponse.json(
+      {
+        ...merged.snapshot,
+        projectIdentities: {},
+      },
+      merged.usedHomeQa ? { headers: OFFLINE_QA_READ_ONLY_HEADERS } : undefined,
+    );
   }
   if (parsedPath === "/api/projects") {
-    const shell = yield* replication.value
+    const cachedShell = yield* replication.value
       .readCachedShellSnapshot(targetEnvironmentId)
-      .pipe(Effect.option);
-    if (Option.isNone(shell) || shell.value.projects.length === 0) return null;
-    return yield* HttpServerResponse.json({ projects: shell.value.projects });
+      .pipe(Effect.orElseSucceed(() => null));
+    const qaThreads = yield* listOriginHomeQaThreads(replication.value, {
+      originEnvironmentId: targetEnvironmentId,
+    });
+    const merged = mergeOfflineShellWithHomeQa({
+      originEnvironmentId: targetEnvironmentId,
+      cachedShell,
+      qaThreads,
+      originLabel: resolveBestKnownNodeLabel(targetEnvironmentId, targetEnvironmentId),
+    });
+    if (merged === null || merged.snapshot.projects.length === 0) return null;
+    return yield* HttpServerResponse.json(
+      { projects: merged.snapshot.projects },
+      merged.usedHomeQa ? { headers: OFFLINE_QA_READ_ONLY_HEADERS } : undefined,
+    );
   }
   const boundedMatch = /^\/api\/orchestration\/threads\/([^/]+)\/bounded$/.exec(parsedPath);
   if (boundedMatch !== null) {
     const threadId = decodeURIComponent(boundedMatch[1]!);
-    const projection = yield* replication.value
+    const cachedProjection = yield* replication.value
       .readCachedThreadProjection(targetEnvironmentId, threadId)
       .pipe(Effect.orElseSucceed(() => null));
+    const qaRecord =
+      cachedProjection !== null
+        ? null
+        : yield* readOriginHomeQaThread(replication.value, {
+            originEnvironmentId: targetEnvironmentId,
+            threadId,
+          });
+    const projection =
+      cachedProjection ?? (qaRecord === null ? null : homeQaRecordToThreadProjection(qaRecord));
     if (projection === null) return null;
     const shell = yield* replication.value
       .readCachedShellSnapshot(targetEnvironmentId)
       .pipe(Effect.orElseSucceed(() => ({ snapshotSequence: 0 })));
+    const snapshotSequence =
+      qaRecord === null
+        ? shell.snapshotSequence
+        : Math.max(shell.snapshotSequence, qaRecord.revision);
     const url = requestUrl(request).pipe(Option.getOrNull);
     const bounded = buildBoundedThreadProjection({
       projection: projectThreadProjectionForWire(projection),
-      snapshotSequence: shell.snapshotSequence,
+      snapshotSequence,
     });
-    return yield* HttpServerResponse.json({
-      snapshotSequence: shell.snapshotSequence,
-      ...boundedSnapshotResponseFields({
-        bounded,
-        compactTurnItems: url?.searchParams.get("compactTurnItems") === "1",
-        dedupeBodies: url?.searchParams.get("dedupeBodies") === "1",
-        compactIds: url?.searchParams.get("compactIds") === "1",
-      }),
-    });
+    return yield* HttpServerResponse.json(
+      {
+        snapshotSequence,
+        ...boundedSnapshotResponseFields({
+          bounded,
+          compactTurnItems: url?.searchParams.get("compactTurnItems") === "1",
+          dedupeBodies: url?.searchParams.get("dedupeBodies") === "1",
+          compactIds: url?.searchParams.get("compactIds") === "1",
+        }),
+      },
+      qaRecord !== null ? { headers: OFFLINE_QA_READ_ONLY_HEADERS } : undefined,
+    );
   }
   const snapshotMatch = /^\/api\/orchestration\/threads\/([^/]+)$/.exec(parsedPath);
   if (snapshotMatch !== null) {
     const threadId = decodeURIComponent(snapshotMatch[1]!);
-    const projection = yield* replication.value
+    const cachedProjection = yield* replication.value
       .readCachedThreadProjection(targetEnvironmentId, threadId)
       .pipe(Effect.orElseSucceed(() => null));
+    const qaRecord =
+      cachedProjection !== null
+        ? null
+        : yield* readOriginHomeQaThread(replication.value, {
+            originEnvironmentId: targetEnvironmentId,
+            threadId,
+          });
+    const projection =
+      cachedProjection ?? (qaRecord === null ? null : homeQaRecordToThreadProjection(qaRecord));
     if (projection === null) return null;
     const shell = yield* replication.value
       .readCachedShellSnapshot(targetEnvironmentId)
       .pipe(Effect.orElseSucceed(() => ({ snapshotSequence: 0 })));
-    return yield* HttpServerResponse.json({
-      snapshotSequence: shell.snapshotSequence,
-      projection: projectThreadProjectionForWire(projection),
-    });
+    const snapshotSequence =
+      qaRecord === null
+        ? shell.snapshotSequence
+        : Math.max(shell.snapshotSequence, qaRecord.revision);
+    return yield* HttpServerResponse.json(
+      {
+        snapshotSequence,
+        projection: projectThreadProjectionForWire(projection),
+      },
+      qaRecord !== null ? { headers: OFFLINE_QA_READ_ONLY_HEADERS } : undefined,
+    );
   }
   return null;
 });
@@ -1246,10 +1304,16 @@ const makeNodesHandler = Effect.fn("MeshGatewayProxy.nodesHandler")(function* (
         .readAllCachedShellSnapshots([entryEnvironmentId])
         .pipe(Effect.orElseSucceed(() => []))
     : [];
+  const homeQaOrigins = Option.isSome(replication)
+    ? yield* listHomeQaOriginEnvironments(replication.value, {
+        excludeEnvironmentIds: [entryEnvironmentId],
+      })
+    : [];
   const knownNatsParticipants = new Set<string>([
     ...natsOnlineIds,
     ...announcements.map((node) => node.environmentId),
     ...replicatedOffline.map((cached) => cached.environmentId),
+    ...homeQaOrigins,
   ]);
   const nodes = new Map<string, { environmentId: string; label: string; online: boolean }>();
   for (const known of persistedKnown) {
@@ -1269,6 +1333,16 @@ const makeNodesHandler = Effect.fn("MeshGatewayProxy.nodesHandler")(function* (
       label: resolveBestKnownNodeLabel(cached.environmentId, cached.environmentId),
       online: natsOnlineIds.has(cached.environmentId),
     });
+  }
+  for (const originEnvironmentId of homeQaOrigins) {
+    if (isKnownNodeRevoked(config.stateDir, originEnvironmentId)) continue;
+    if (!nodes.has(originEnvironmentId)) {
+      nodes.set(originEnvironmentId, {
+        environmentId: originEnvironmentId,
+        label: resolveBestKnownNodeLabel(originEnvironmentId, originEnvironmentId),
+        online: natsOnlineIds.has(originEnvironmentId),
+      });
+    }
   }
   for (const node of announcements) {
     if (isKnownNodeRevoked(config.stateDir, node.environmentId)) continue;

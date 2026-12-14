@@ -23,10 +23,13 @@ import {
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { layerPeerTransferAuthMiddleware } from "../mcp/McpHttpServer.ts";
 import { projectThreadProjectionForWire } from "../orchestration-v2/WireProjection.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as MeshEventReplication from "./MeshEventReplication.ts";
 import * as Backups from "./MeshCheckpointBackups.ts";
 import * as Continuation from "./MeshContinuationService.ts";
+import { isKnownNodeRevoked } from "./MeshKnownNodeStore.ts";
+import { homeQaRecordToThreadProjection, readOriginHomeQaThread } from "./MeshOfflineQa.ts";
 
 const authorize = Effect.all(
   [
@@ -45,6 +48,7 @@ export const layer = HttpApiBuilder.group(
     const backups = yield* Backups.MeshCheckpointBackups;
     const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
     const replication = yield* Effect.serviceOption(MeshEventReplication.MeshEventReplication);
+    const config = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     return handlers
       .handle(
         "exportCheckpoint",
@@ -134,20 +138,35 @@ export const layer = HttpApiBuilder.group(
           if (Option.isNone(replication)) {
             return yield* failEnvironmentNotFound("thread_not_found");
           }
-          const projection = yield* replication.value.readCachedThreadProjection(
-            args.params.environmentId,
-            args.params.threadId,
-          ).pipe(
-            Effect.catch((cause) =>
-              failEnvironmentInternal("orchestration_thread_snapshot_failed", cause),
-            ),
-          );
-          if (projection === null) {
+          if (
+            Option.isSome(config) &&
+            isKnownNodeRevoked(config.value.stateDir, args.params.environmentId)
+          ) {
             return yield* failEnvironmentNotFound("thread_not_found");
           }
+          const projection = yield* replication.value
+            .readCachedThreadProjection(args.params.environmentId, args.params.threadId)
+            .pipe(
+              Effect.catch((cause) =>
+                failEnvironmentInternal("orchestration_thread_snapshot_failed", cause),
+              ),
+            );
           const shell = yield* replication.value
             .readCachedShellSnapshot(args.params.environmentId)
             .pipe(Effect.orElseSucceed(() => ({ snapshotSequence: 0 })));
+          if (projection === null) {
+            const qaRecord = yield* readOriginHomeQaThread(replication.value, {
+              originEnvironmentId: args.params.environmentId,
+              threadId: args.params.threadId,
+            });
+            if (qaRecord === null) {
+              return yield* failEnvironmentNotFound("thread_not_found");
+            }
+            return {
+              snapshotSequence: Math.max(shell.snapshotSequence, qaRecord.revision),
+              projection: projectThreadProjectionForWire(homeQaRecordToThreadProjection(qaRecord)),
+            };
+          }
           return {
             snapshotSequence: shell.snapshotSequence,
             projection: projectThreadProjectionForWire(projection),
