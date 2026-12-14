@@ -23,7 +23,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
-import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { rpcInitialItems } from "./rpcInitialItems.ts";
@@ -69,7 +68,6 @@ import {
   type OrchestrationProjectShell,
   type OrchestrationV2ShellSnapshot,
   MeshControlPlaneError,
-  MeshProviderRouteCatalog,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadStreamItem,
   type ApplicationStoredEvent,
@@ -181,6 +179,7 @@ import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import { readKnownNodeTrustGuard, syncPersistedKnownNodes } from "./mesh/MeshKnownNodeStore.ts";
 import { buildMeshNodeRegistry, buildProviderRoutes } from "./mesh/MeshNodeRegistry.ts";
 import { mergeMeshShellSnapshots } from "./mesh/MeshShellAggregator.ts";
 import * as MeshEventReplication from "./mesh/MeshEventReplication.ts";
@@ -1937,7 +1936,10 @@ export const layerWsRpc = (
             .map((node) => EnvironmentId.make(node.nodeId))
             .filter((id) => id !== environment.environmentId),
         );
+        const known = syncPersistedKnownNodes(config.stateDir, { peers: links });
         const remote = yield* fetchMeshPeerShellSnapshots({
+          persistedKnownEnvironmentIds: known.map((entry) => entry.environmentId),
+          revokedEnvironmentIds: readKnownNodeTrustGuard(config.stateDir).revokedEnvironmentIds,
           links,
           peer,
           includeArchived: includeArchived !== false,
@@ -2814,6 +2816,8 @@ export const layerWsRpc = (
             }
           }
           const nodes = buildMeshNodeRegistry({
+            stateDir: config.stateDir,
+            persistedKnownNodes: syncPersistedKnownNodes(config.stateDir, { peers: links }),
             local: {
               environmentId: environment.environmentId,
               label: environment.label,

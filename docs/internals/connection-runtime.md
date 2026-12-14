@@ -205,3 +205,13 @@ Changing from direct mode requires a fresh runtime because the original
 process already has the upstream URL. A slow first token or a lost response
 cannot establish that the upstream did no work. The connector retries only
 known connection failures before consuming the body or sending the request.
+
+### Offline addresses
+
+An address remembered for this cluster is a dial candidate. Its presence
+does not establish that the node is online. Before forwarding project traffic
+or opening a socket through a historical address, check the remote environment
+descriptor without forwarding the session. A mismatched address can belong to
+a different machine after reassignment. Discard it even if the project names
+match. Once a direct write was attempted, a lost response leaves its outcome
+unknown. Do not replay it through the tunnel.
