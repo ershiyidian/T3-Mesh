@@ -123,6 +123,7 @@ export class MeshFederation extends Context.Service<
   {
     readonly catalog: (options?: {
       readonly includeResources?: boolean;
+      readonly probeNativeCodex?: boolean;
     }) => Effect.Effect<MeshCatalogResult, OrchestratorMcpFailure>;
     readonly resolveWorkspace: (
       workspace: string,
@@ -162,6 +163,7 @@ export const layer = Layer.effect(
 
     const buildCatalog = Effect.fn("MeshFederation.buildCatalog")(function* (options?: {
       readonly includeResources?: boolean;
+      readonly probeNativeCodex?: boolean;
     }) {
       const descriptor = Option.isSome(environment)
         ? yield* environment.value.getDescriptor
@@ -272,7 +274,7 @@ export const layer = Layer.effect(
               const peerProjects = listed.success.value.projects;
               const firstProject = peerProjects[0];
               const remoteCodex =
-                firstProject === undefined
+                options?.probeNativeCodex !== true || firstProject === undefined
                   ? false
                   : yield* peerClient.value
                       .call({
@@ -478,7 +480,11 @@ export const layer = Layer.effect(
 
     return MeshFederation.of({
       catalog: Effect.fn("MeshFederation.catalog")((options) =>
-        options?.includeResources === true ? cachedResources : cachedCatalog,
+        options?.probeNativeCodex === true
+          ? buildCatalog(options)
+          : options?.includeResources === true
+            ? cachedResources
+            : cachedCatalog,
       ),
       resolveWorkspace,
       discoverNativeCodexTools,

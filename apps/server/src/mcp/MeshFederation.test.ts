@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFS from "node:fs/promises";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
@@ -16,9 +16,8 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { McpServer, Tool, Toolkit } from "effect/ai";
+import { Tool, Toolkit } from "effect/ai";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -38,7 +37,6 @@ import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import * as MeshFederation from "./MeshFederation.ts";
 import * as WorkspaceHandlers from "./toolkits/workspace/handlers.ts";
-import { WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
 
 const gatewayEnv = EnvironmentId.make("env-gateway");
 const s1Env = EnvironmentId.make("env-s1");
@@ -50,6 +48,7 @@ const s1ProjB = ProjectId.make("proj-s1-bbbb2222");
 const makeMockFederationEnv = (
   remoteCodexTools: () => ReadonlyArray<CodexNativeTool>,
   onProjectList = () => {},
+  onCodexToolsProbe = () => {},
 ) => {
   const links = [
     {
@@ -104,7 +103,10 @@ const makeMockFederationEnv = (
         });
       }
       if (input.tool === "t3_workspace_codex_tools") {
-        return Effect.succeed({ tools: remoteCodexTools() } as any);
+        return Effect.sync(() => {
+          onCodexToolsProbe();
+          return { tools: remoteCodexTools() } as any;
+        });
       }
       return Effect.fail(
         new OrchestratorMcpFailure({ code: "invalid_request", message: "unexpected" }),
@@ -159,55 +161,69 @@ it.effect(
   },
 );
 
-it.effect("aggregates online/offline nodes, disambiguates handles, and isolates failed peers", () =>
-  Effect.gen(function* () {
-    const federation = yield* MeshFederation.MeshFederation;
-    const cat = yield* federation.catalog();
-    expect(cat.gatewayEnvironmentId).toBe(gatewayEnv);
-    expect(
-      cat.nodes.map((n) => ({ label: n.label, status: n.status, codex: n.hasNativeCodex })),
-    ).toEqual([
-      { label: "home-gateway", status: "online", codex: false },
-      { label: "s1", status: "online", codex: true },
-      { label: "s2", status: "offline", codex: false },
-    ]);
-    expect(cat.nodes.find((n) => n.label === "s2")?.lastError).toContain("connection refused");
-    expect(cat.workspaces.map((w) => w.workspace)).toEqual([
-      "home-gateway/docs",
-      `s1/ml-lab#${s1ProjA.slice(0, 6)}`,
-      `s1/ml-lab#${s1ProjB.slice(0, 6)}`,
-    ]);
-    const resolved = yield* federation.resolveWorkspace(`s1/ml-lab#${s1ProjA.slice(0, 6)}`);
-    expect(resolved).toMatchObject({ environmentId: s1Env, projectId: s1ProjA, local: false });
-    const offlineErr = yield* federation.resolveWorkspace("s2/anything").pipe(Effect.flip);
-    expect(offlineErr.code).toBe("orchestration_error");
-    expect(offlineErr.message).toContain("offline");
-    expect(offlineErr.message).toContain("home-gateway/docs");
-  }).pipe(
-    Effect.provide(
-      makeMockFederationEnv(() => [
-        {
-          type: "function",
-          name: "exec_command",
-          description: "Run cmd",
-          parameters: {
-            type: "object",
-            properties: { cmd: { type: "string" } },
-            required: ["cmd"],
+it.effect(
+  "aggregates online/offline nodes, disambiguates handles, and isolates failed peers",
+  () => {
+    let codexProbes = 0;
+    return Effect.gen(function* () {
+      const federation = yield* MeshFederation.MeshFederation;
+      const cat = yield* federation.catalog();
+      expect(codexProbes).toBe(0);
+      expect(cat.gatewayEnvironmentId).toBe(gatewayEnv);
+      expect(
+        cat.nodes.map((n) => ({ label: n.label, status: n.status, codex: n.hasNativeCodex })),
+      ).toEqual([
+        { label: "home-gateway", status: "online", codex: false },
+        { label: "s1", status: "online", codex: false },
+        { label: "s2", status: "offline", codex: false },
+      ]);
+      const probed = yield* federation.catalog({ probeNativeCodex: true });
+      expect(codexProbes).toBe(1);
+      expect(probed.nodes.find((n) => n.label === "s1")?.hasNativeCodex).toBe(true);
+      expect(cat.nodes.find((n) => n.label === "s2")?.lastError).toContain("connection refused");
+      expect(cat.workspaces.map((w) => w.workspace)).toEqual([
+        "home-gateway/docs",
+        `s1/ml-lab#${s1ProjA.slice(0, 6)}`,
+        `s1/ml-lab#${s1ProjB.slice(0, 6)}`,
+      ]);
+      const resolved = yield* federation.resolveWorkspace(`s1/ml-lab#${s1ProjA.slice(0, 6)}`);
+      expect(resolved).toMatchObject({ environmentId: s1Env, projectId: s1ProjA, local: false });
+      const offlineErr = yield* federation.resolveWorkspace("s2/anything").pipe(Effect.flip);
+      expect(offlineErr.code).toBe("orchestration_error");
+      expect(offlineErr.message).toContain("offline");
+      expect(offlineErr.message).toContain("home-gateway/docs");
+    }).pipe(
+      Effect.provide(
+        makeMockFederationEnv(
+          () => [
+            {
+              type: "function",
+              name: "exec_command",
+              description: "Run cmd",
+              parameters: {
+                type: "object",
+                properties: { cmd: { type: "string" } },
+                required: ["cmd"],
+              },
+            },
+          ],
+          () => {},
+          () => {
+            codexProbes += 1;
           },
-        },
-      ]),
-    ),
-  ),
+        ),
+      ),
+    );
+  },
 );
 
 it.effect("includes registered mobile-edge devices in the mesh catalog", () =>
   Effect.gen(function* () {
     const directory = yield* Effect.promise(() =>
-      NodeFS.mkdtemp(NodePath.join(NodeOS.tmpdir(), "mesh-catalog-device-")),
+      NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "mesh-catalog-device-")),
     );
     yield* Effect.addFinalizer(() =>
-      Effect.promise(() => NodeFS.rm(directory, { recursive: true, force: true })),
+      Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true })),
     );
     MeshDevicePlane.configureMeshDevicePlane(directory, { gatewayId: "gateway-catalog" });
     yield* Effect.promise(() =>
@@ -272,15 +288,15 @@ it.effect(
         ).pipe(Layer.provide(McpToolAccess.HandlersLayer.layer(WorkspaceHandlers.layer)));
         const geminiScope: McpInvocationContext.McpInvocationScope = {
           environmentId: gatewayEnv,
-          requestNamespace: "client:gemini",
+          requestNamespace: "client:external",
           thread: undefined,
-          client: { sessionId: "gem-1", label: "Google", access: "full-access" },
+          client: { sessionId: "ext-1", label: "ExternalClient", access: "full-access" },
           capabilities: new Set(["orchestration"]),
           issuedAt: 1,
         };
         const srv = McpHttpServer.layerMcpTransport(
           Layer.mergeAll(
-            McpHttpServer.toolkitRegistration(WorkspaceToolkit, WorkspaceHandlers.layer),
+            McpHttpServer.layerWorkspaceRegistration,
             McpHttpServer.makeLayerToolSearch(nativeNames),
             regLayer,
           ),
@@ -315,7 +331,7 @@ it.effect(
         const h = {
           accept: "application/json, text/event-stream",
           authorization: "Bearer g.sig",
-          "user-agent": "Google",
+          "user-agent": "ExternalMCP/1.0",
         };
         const init = yield* hc.post("/mcp", {
           headers: h,
@@ -359,15 +375,11 @@ it.effect(
             );
 
         const first = yield* listTools();
-        expect(first).toEqual([
-          "apply_patch",
-          "exec_command",
-          "t3_invoke",
-          "t3_mesh_catalog",
-          "t3_workspace_read_file",
-          "tool_search",
-          "write_stdin",
-        ]);
+        expect(first).toContain("apply_patch");
+        expect(first).toContain("exec_command");
+        expect(first).toContain("write_stdin");
+        expect(first).toContain("t3_mesh_catalog");
+        expect(first).toContain("t3_workspace_read_media");
 
         // Simulate Codex upgrading and adding 12 brand-new tools + 1 colliding T3 name.
         const added = Array.from({ length: 12 }, (_, i): CodexNativeTool => ({

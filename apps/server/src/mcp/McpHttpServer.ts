@@ -69,6 +69,7 @@ import * as EnvironmentHandlers from "./toolkits/environment/handlers.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 import * as ThemeHandlers from "./toolkits/theme/handlers.ts";
 import { ProjectFolderToolkit, ProjectToolkit } from "./toolkits/project/tools.ts";
+import * as WorkspaceMedia from "./toolkits/workspace/genericExecution.ts";
 import * as WorkspaceHandlers from "./toolkits/workspace/handlers.ts";
 import { WorkspaceNativeCallTool, WorkspaceToolkit } from "./toolkits/workspace/tools.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
@@ -1142,6 +1143,7 @@ const registerImageTool = Effect.fn("McpHttpServer.registerImageTool")(function*
   >,
   operation: string,
   failureText: string | ((error: E) => string),
+  format?: (value: unknown, linked: boolean) => McpSchema.CallToolResult,
 ) {
   const server = yield* McpServer.McpServer;
   yield* server.addTool({
@@ -1172,6 +1174,8 @@ const registerImageTool = Effect.fn("McpHttpServer.registerImageTool")(function*
           Effect.matchCauseEffect({
             onFailure: imageToolFailure(tool.name, operation, failureText),
             onSuccess: ({ encodedResult }) => {
+              if (format)
+                return Effect.succeed(format(encodedResult, invocation.client?.linked === true));
               const { screenshot, ...rest } = encodedResult as ImageToolResult;
               const metadata = {
                 ...rest,
@@ -1667,7 +1671,39 @@ const layerThemeToolkit = toolkitRegistration(ThemeToolkit, ThemeHandlers.layer)
 );
 
 export const layerProjectRegistration = toolkitRegistration(ProjectToolkit, ProjectHandlers.layer);
-const layerWorkspaceRegistration = toolkitRegistration(WorkspaceToolkit, WorkspaceHandlers.layer);
+const isWorkspaceMediaResult = Schema.is(WorkspaceMedia.WorkspaceReadMediaResultSchema);
+const registerWorkspaceMedia = Effect.fn("McpHttpServer.registerWorkspaceMedia")(function* () {
+  const services =
+    yield* Effect.context<
+      Exclude<
+        Tool.Requirements<typeof WorkspaceMedia.WorkspaceReadMediaTool>,
+        McpInvocationContext.McpInvocationContext
+      >
+    >();
+  const built = yield* decodeAsAdvertised(WorkspaceMedia.WorkspaceMediaToolkit);
+  yield* registerImageTool(
+    WorkspaceMedia.WorkspaceReadMediaTool,
+    (payload) =>
+      built
+        .handle("t3_workspace_read_media", payload)
+        .pipe(Stream.unwrap, Stream.run(Sink.last()), Effect.flatMap(Effect.fromOption)),
+    (effect) => effect.pipe(Effect.provide(services)),
+    "read_media",
+    "Workspace media unavailable.",
+    (value, linked) => {
+      const success = isWorkspaceMediaResult(value);
+      if (success && !linked) return WorkspaceMedia.toMcpMediaCallToolResult(value);
+      return new McpSchema.CallToolResult({
+        isError: !success,
+        content: [{ type: "text", text: encodeJsonText(value as Schema.Json) }],
+      });
+    },
+  );
+});
+export const layerWorkspaceRegistration = Layer.merge(
+  toolkitRegistration(WorkspaceToolkit, WorkspaceHandlers.layer),
+  imageToolRegistration(registerWorkspaceMedia(), WorkspaceMedia.layer),
+);
 
 export const layerAttachmentToolkit = toolkitRegistration(
   AttachmentToolkit,
@@ -1772,6 +1808,7 @@ const T3_INVOKE_TOOL = "t3_invoke";
 const GEMINI_DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "t3_mesh_catalog",
   "t3_workspace_read_file",
+  "t3_workspace_read_media",
   "t3_delegate_async",
   "t3_delegate_status",
   "t3_notify_user",
