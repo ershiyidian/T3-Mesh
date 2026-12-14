@@ -225,3 +225,5 @@ Local prompt edits enter a durable publication queue. Applying a remote edit mus
 ### Execution process lifetime
 
 The managed Codex execution server listens on loopback and requires a fresh capability for each process generation. An address alone cannot identify a restarted executor. Keep the capability local to the node and reconnect through the authenticated peer transport. The process holds its installation lease until shutdown so that release cleanup cannot remove a running binary. Standalone Codex 0.177.4 requires remote mode for stdin-based shutdown, so the service scope owns process cleanup.
+
+Codex environment registrations belong to one app-server connection. A reconnect or disconnect invalidates them. Resume uses the native thread identifier, then the first turn rebinds the selected environments. An explicit empty selection clears session defaults. Preserve remote paths byte for byte, including trailing spaces. Two nodes can own the same path, so an image without a matching turn and tool call must never be opened against the host filesystem by guessing its origin.

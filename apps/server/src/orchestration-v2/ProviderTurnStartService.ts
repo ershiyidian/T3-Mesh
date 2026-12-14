@@ -898,7 +898,12 @@ export const layer: Layer.Layer<
         return;
       }
       const resolvedRuntimePolicy = resolvedPolicy.success;
-      let meshEnvironments: ReadonlyArray<ProviderAdapter.ProviderExecutionEnvironment> | undefined;
+      let meshEnvironments:
+        | ReadonlyArray<ProviderAdapter.ProviderExecutionEnvironment>
+        | undefined =
+        run.providerInstanceId === MESH_CODEX.instanceId && Option.isSome(executionTargets)
+          ? []
+          : undefined;
       if (
         run.providerInstanceId === MESH_CODEX.instanceId &&
         Option.isSome(executionTargets) &&
@@ -1473,6 +1478,7 @@ export const layer: Layer.Layer<
           });
           const loaded = yield* loadFromProvider(
             session.ensureThread({
+              ...(meshEnvironments && { meshEnvironments }),
               threadId: projection.thread.id,
               title: projection.thread.title,
               modelSelection: run.modelSelection,
@@ -1562,6 +1568,7 @@ export const layer: Layer.Layer<
           // Pass the stored provider row for adoption; adapter-minted duplicates make activeProviderThreadId flap.
           return yield* loadFromProvider(
             session.ensureThread({
+              ...(meshEnvironments && { meshEnvironments }),
               threadId: projection.thread.id,
               title: projection.thread.title,
               modelSelection: run.modelSelection,
@@ -1693,6 +1700,7 @@ export const layer: Layer.Layer<
         });
         const replacement = yield* loadFromProvider(
           session.ensureThread({
+            ...(meshEnvironments && { meshEnvironments }),
             threadId: projection.thread.id,
             title: projection.thread.title,
             modelSelection: run.modelSelection,

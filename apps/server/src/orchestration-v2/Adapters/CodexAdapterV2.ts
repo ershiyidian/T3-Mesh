@@ -6,6 +6,13 @@ import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudge
 import { T3_AUTO_WORKSPACE_INSTRUCTIONS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import {
+  compileCodexMeshEnvironments,
+  makeCodexMeshEnvironmentRegistry,
+  makeCodexToolEnvironmentAttributionTracker,
+  type CodexCompiledTurnEnvironment,
+  type CompiledCodexMeshEnvironments,
+} from "./CodexMeshEnvironments.ts";
+import {
   mcpToolPresentation,
   type McpToolPresentation,
 } from "../../provider/CodexToolPresentation.ts";
@@ -113,7 +120,10 @@ import * as PortScanner from "../../preview/PortScanner.ts";
 import { getCodexServiceTierOptionValue } from "../../codexModelOptions.ts";
 import { ServerConfig } from "../../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
-import { buildCodexAdditionalContext, type LayeredSystemPromptInput } from "../../provider/CodexDeveloperInstructions.ts";
+import {
+  buildCodexAdditionalContext,
+  type LayeredSystemPromptInput,
+} from "../../provider/CodexDeveloperInstructions.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import {
   describeMcpElicitation,
@@ -816,6 +826,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly appContext?: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
     readonly autoWorkspace?: boolean;
     readonly hasAdditionalWorkspaces?: boolean;
+    readonly meshEnvironments?: ReadonlyArray<CodexCompiledTurnEnvironment>;
     /** Set only for a model that offers Cyber Access; custom models never do. */
     readonly cyberAccess?: { readonly defaultProgram: string | undefined } | undefined;
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
@@ -880,7 +891,9 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
                     value: T3_AUTO_WORKSPACE_INSTRUCTIONS,
                   },
                 }
-              : input.hasT3Mcp === true && input.hasAdditionalWorkspaces === true
+              : input.hasT3Mcp === true &&
+                  input.hasAdditionalWorkspaces === true &&
+                  (input.meshEnvironments?.length ?? 0) === 0
                 ? {
                     t3_code_workspaces: {
                       kind: "application" as const,
@@ -894,6 +907,9 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
       threadId: input.nativeThreadId,
       input: input.codexInput,
       ...(additionalContext ? { additionalContext } : {}),
+      ...((input.meshEnvironments?.length ?? 0) > 0
+        ? { environments: input.meshEnvironments }
+        : {}),
       cwd: input.runtimePolicy.cwd,
       model: input.modelSelection.model,
       // Catalogues can default summaries to "none", and turn/start overrides the user's config,
@@ -1320,6 +1336,7 @@ interface ActiveCodexTurnContext {
   };
   readonly nativeStartReady?: Deferred.Deferred<void>;
   readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
+  readonly meshEnvironments?: CompiledCodexMeshEnvironments;
   readonly projectionAppThread: OrchestrationV2AppThread;
   readonly projectionThreadId: ThreadId;
   readonly projectionRunId: ProviderAdapter.ProviderAdapterV2TurnInput["runId"] | null;
@@ -2006,6 +2023,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
         });
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
+        const sessionMeshEnvironments = input.meshEnvironments;
+        const environmentRegistry = yield* makeCodexMeshEnvironmentRegistry(client);
+        const toolEnvironmentAttribution = makeCodexToolEnvironmentAttributionTracker();
+        const compiledMeshEnvironmentsByTurnInput = new WeakMap<
+          ProviderAdapter.ProviderAdapterV2TurnInput,
+          CompiledCodexMeshEnvironments
+        >();
         const additionalContextByThread = yield* Ref.make(
           new Map<string, NonNullable<CodexTurnStartParams["additionalContext"]>>(),
         );
@@ -2535,9 +2559,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             driver: CODEX_PROVIDER,
             nativeTurnId: input.nativeTurnId,
           });
+          const turnMeshEnvironments = compiledMeshEnvironmentsByTurnInput.get(input.turnInput);
           const context: ActiveCodexTurnContext = {
             ...(input.waitForNativeStart ? { nativeStartReady: yield* Deferred.make<void>() } : {}),
             input: input.turnInput,
+            ...(turnMeshEnvironments === undefined
+              ? {}
+              : { meshEnvironments: turnMeshEnvironments }),
             projectionAppThread: input.turnInput.appThread,
             projectionThreadId: input.turnInput.threadId,
             projectionRunId: input.turnInput.runId,
@@ -2783,6 +2811,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               updated.delete(nativeTurnId);
               return updated;
             });
+            toolEnvironmentAttribution.clearTurn(nativeTurnId);
             imageTurns.delete(nativeTurnId);
             yield* Ref.update(finalAnswerItemIdsByTurn, (current) => {
               if (!current.has(nativeTurnId)) {
@@ -5406,6 +5435,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         // Unloading an idle thread kills its terminals without completing
         // their command items, while the shared provider session stays alive.
+        yield* client.handleServerNotification("thread/environment/connected", () => Effect.void);
+
+        yield* client.handleServerNotification("thread/environment/disconnected", (payload) =>
+          environmentRegistry.invalidate(payload.environmentId),
+        );
+
+        yield* client.handleServerNotification("rawResponseItem/completed", (payload) =>
+          Effect.sync(() => {
+            toolEnvironmentAttribution.recordFromRawResponseItem(payload);
+          }),
+        );
+
         yield* client.handleServerNotification("thread/closed", (payload) =>
           Effect.gen(function* () {
             const closing = threadClosings.get(payload.threadId);
@@ -5827,11 +5868,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
 
             if (payload.item.type === "imageView") {
+              const attributedEnvironmentId = toolEnvironmentAttribution.resolve(
+                payload.turnId,
+                payload.item.id,
+                context.meshEnvironments?.environmentIds,
+              );
+              const canResolveHostImagePath =
+                context.meshEnvironments === undefined ||
+                (attributedEnvironmentId !== undefined &&
+                  context.meshEnvironments.localEnvironmentIds.has(attributedEnvironmentId));
               const artifacts = yield* buildDynamicToolArtifacts(context, {
                 type: "dynamicToolCall",
                 id: payload.item.id,
                 tool: "view_image",
-                arguments: { path: payload.item.path },
+                arguments: {
+                  path: payload.item.path,
+                  ...(attributedEnvironmentId === undefined
+                    ? {}
+                    : { environmentId: attributedEnvironmentId }),
+                },
                 status: "completed",
               });
               yield* emitProviderEvent({
@@ -5842,7 +5897,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* emitProviderEvent({
                 type: "turn_item.updated",
                 driver: CODEX_PROVIDER,
-                turnItem: { ...artifacts.turnItem, viewedImagePath: payload.item.path },
+                turnItem: canResolveHostImagePath
+                  ? { ...artifacts.turnItem, viewedImagePath: payload.item.path }
+                  : artifacts.turnItem,
               });
               return;
             }
@@ -5944,6 +6001,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         yield* client.handleServerRequest("item/commandExecution/requestApproval", (payload) =>
           Effect.gen(function* () {
+            toolEnvironmentAttribution.recordExplicit(
+              payload.turnId,
+              payload.itemId,
+              payload.environmentId,
+            );
             const context = yield* awaitActiveTurn(payload.turnId);
             if (context === undefined) {
               return yield* toProtocolError(
@@ -7183,6 +7245,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   return updated;
                 });
                 imageTurns.delete(input.nativeTurnId);
+                toolEnvironmentAttribution.clearTurn(input.nativeTurnId);
                 yield* Ref.update(finalAnswerItemIdsByTurn, (current) => {
                   if (!current.has(input.nativeTurnId)) {
                     return current;
@@ -7632,6 +7695,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             codexInput: ReadonlyArray<CodexSchema.V2TurnStartParams__UserInput>,
           ) {
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
+            const compiledMeshEnvironments = yield* compileCodexMeshEnvironments(
+              turnInput.meshEnvironments ?? sessionMeshEnvironments,
+            );
+            if (compiledMeshEnvironments !== undefined) {
+              yield* ensureInitialized;
+              yield* environmentRegistry.ensureRegistered(compiledMeshEnvironments);
+              compiledMeshEnvironmentsByTurnInput.set(turnInput, compiledMeshEnvironments);
+            }
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
             const configuredReasoningSummary = yield* client
@@ -7642,16 +7713,23 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined)),
                 ),
               );
-            const maybeServerSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+            const maybeServerSettings = yield* Effect.serviceOption(
+              ServerSettings.ServerSettingsService,
+            );
             const liveSettings =
               maybeServerSettings._tag === "Some"
-                ? yield* maybeServerSettings.value.getSettings.pipe(Effect.orElseSucceed(() => null))
+                ? yield* maybeServerSettings.value.getSettings.pipe(
+                    Effect.orElseSucceed(() => null),
+                  )
                 : null;
             const globalSystemPrompt = liveSettings?.systemPrompt?.trim() || undefined;
             const providerSystemPrompt =
-              liveSettings?.providerSystemPrompts?.[turnInput.modelSelection.instanceId]?.trim() || undefined;
+              liveSettings?.providerSystemPrompts?.[turnInput.modelSelection.instanceId]?.trim() ||
+              undefined;
             const projectSystemPrompt =
-              liveSettings?.projectSettingsOverrides?.[turnInput.appThread.projectId]?.systemPrompt?.trim() || undefined;
+              liveSettings?.projectSettingsOverrides?.[
+                turnInput.appThread.projectId
+              ]?.systemPrompt?.trim() || undefined;
             const userSystemPrompt =
               globalSystemPrompt || providerSystemPrompt || projectSystemPrompt
                 ? { globalSystemPrompt, providerSystemPrompt, projectSystemPrompt }
@@ -7665,6 +7743,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               hasT3Mcp: mcpSession !== undefined,
               ...(turnInput.autoWorkspace === true ? { autoWorkspace: true } : {}),
               hasAdditionalWorkspaces: (turnInput.appThread.additionalWorkspaces?.length ?? 0) > 0,
+              ...(compiledMeshEnvironments === undefined
+                ? {}
+                : { meshEnvironments: compiledMeshEnvironments.turnEnvironments }),
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
               omitServiceTier: resolvedRuntime?.supportsServiceTier === false,
@@ -8056,25 +8137,38 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           ensureThread: (threadInput) =>
             ensureInitialized.pipe(
               Effect.andThen(
+                compileCodexMeshEnvironments(
+                  threadInput.meshEnvironments ?? sessionMeshEnvironments,
+                ),
+              ),
+              Effect.tap((compiledMeshEnvironments) =>
+                compiledMeshEnvironments === undefined
+                  ? Effect.void
+                  : environmentRegistry.ensureRegistered(compiledMeshEnvironments),
+              ),
+              Effect.flatMap((compiledMeshEnvironments) =>
                 Effect.all([
                   mcpSessions.read(threadInput.threadId),
                   readStdioMcpServers(threadInput.runtimePolicy.cwd),
-                ]),
-              ),
-              Effect.flatMap(([mcpSession, stdioMcpServers]) =>
-                client.request("thread/start", {
-                  ...codexThreadRuntimeParams({
-                    threadId: threadInput.threadId,
-                    mcpSession,
-                    stdioMcpServers,
-                    modelSelection: threadInput.modelSelection,
-                    runtimePolicy: threadInput.runtimePolicy,
-                  }),
-                  // Codex tags the child's MCP calls with thread_source "subagent".
-                  ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
-                    ? { threadSource: "subagent" }
-                    : {}),
-                }),
+                ]).pipe(
+                  Effect.flatMap(([mcpSession, stdioMcpServers]) =>
+                    client.request("thread/start", {
+                      ...codexThreadRuntimeParams({
+                        threadId: threadInput.threadId,
+                        mcpSession,
+                        stdioMcpServers,
+                        modelSelection: threadInput.modelSelection,
+                        runtimePolicy: threadInput.runtimePolicy,
+                      }),
+                      ...(compiledMeshEnvironments === undefined
+                        ? {}
+                        : { environments: compiledMeshEnvironments.turnEnvironments }),
+                      ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
+                        ? { threadSource: "subagent" }
+                        : {}),
+                    }),
+                  ),
+                ),
               ),
               Effect.map((response): OrchestrationV2ProviderThread =>
                 providerThreadFromCodexThread({
