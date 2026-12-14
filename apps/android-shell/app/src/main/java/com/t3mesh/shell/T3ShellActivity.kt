@@ -19,10 +19,13 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.webkit.WebViewAssetLoader
 import java.util.concurrent.Executors
 
@@ -81,7 +84,6 @@ class T3ShellActivity : AppCompatActivity() {
 
         webView = WebView(this).apply {
             setBackgroundColor(0xFF09090B.toInt())
-            fitsSystemWindows = true
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -208,7 +210,16 @@ class T3ShellActivity : AppCompatActivity() {
             }
         }
 
-        setContentView(webView)
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(0xFF09090B.toInt())
+            addView(webView)
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(frame) { view, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+        setContentView(frame)
 
         onBackPressedDispatcher.addCallback(
             this,
