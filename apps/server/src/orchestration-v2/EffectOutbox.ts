@@ -357,6 +357,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         }
         AND candidate.status = 'pending'
         AND NOT EXISTS (
+          SELECT 1 FROM mesh_writer_handoffs AS handoff
+          WHERE handoff.thread_id = candidate.thread_id
+            AND handoff.state IN ('tail_replicating', 'target_staging', 'yielded', 'completed', 'staged_inactive')
+        )
+        AND NOT EXISTS (
           SELECT 1
           FROM orchestration_v2_effect_outbox AS active
           WHERE active.thread_id = candidate.thread_id

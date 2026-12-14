@@ -116,6 +116,7 @@ import Migration0105 from "./Migrations/105_ProjectWorkspaceSelection.ts";
 import Migration0106 from "./Migrations/106_WorkspaceRelocations.ts";
 import Migration0107 from "./Migrations/107_ProjectSystemPromptAndPeerAlias.ts";
 import Migration0108 from "./Migrations/108_MeshEventReplication.ts";
+import Migration0109 from "./Migrations/109_MeshWriterHandoff.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -227,6 +228,7 @@ const migrationEntries = [
   [106, "WorkspaceRelocations", Migration0106],
   [107, "ProjectSystemPromptAndPeerAlias", Migration0107],
   [108, "MeshEventReplication", Migration0108],
+  [109, "MeshWriterHandoff", Migration0109],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

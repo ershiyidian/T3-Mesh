@@ -2705,6 +2705,35 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }),
   );
 
+  it.effect("blocks late events and effect claims after the writer yields", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const now = yield* DateTime.now;
+      const thread = makeThread(ThreadId.make("thread:handoff"), now);
+      yield* outbox.enqueue([
+        {
+          id: "effect:handoff",
+          commandId: CommandId.make("command:handoff"),
+          threadId: thread.id,
+          request: { type: "provider-turn.start", runId: RunId.make("run:handoff") },
+        },
+      ]);
+      yield* sql`INSERT INTO mesh_writer_handoffs
+        (thread_id,handoff_id,role,state,source_environment_id,target_environment_id,writer_generation,created_at,updated_at)
+        VALUES (${thread.id},'transfer','source','yielded','a','b',2,0,0)`;
+      const late = yield* Effect.result(
+        sink.write({ events: [threadCreatedEvent({ id: "late", thread, now })] }),
+      );
+      const claim = yield* outbox.claimNext({ workerId: "stale-worker" });
+      assert.deepStrictEqual([late._tag, claim._tag], ["Failure", "None"]);
+      yield* sql`UPDATE mesh_writer_handoffs SET state='activated',role='target' WHERE thread_id=${thread.id}`;
+      yield* sink.write({ events: [threadCreatedEvent({ id: "late", thread, now })] });
+      assert.isTrue(Option.isSome(yield* outbox.claimNext({ workerId: "new-worker" })));
+    }),
+  );
+
   it.effect("allows only one worker to claim an available effect", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
