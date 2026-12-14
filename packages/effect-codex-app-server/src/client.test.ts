@@ -15,6 +15,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 
 import * as CodexClient from "./client.ts";
+import * as CodexReplay from "./replay.ts";
 import { makeInMemoryStdio } from "./_internal/stdio.ts";
 import * as CodexError from "./errors.ts";
 
@@ -267,6 +268,295 @@ it.layer(NodeServices.layer)("effect-codex-app-server client", (it) => {
       // Retiring the transport closes the app-server's stdin, so it does not live on unread.
       assert.equal(yield* handle.exitCode, 0);
     }),
+  );
+  it.effect(
+    "replays environment/add, attach, multi-environment thread/start and turn/start, and environment connection notifications",
+    () =>
+      Effect.gen(function* () {
+        const connected = yield* Deferred.make<{
+          readonly environmentId: string;
+          readonly threadId: string;
+        }>();
+        const disconnected = yield* Deferred.make<{
+          readonly environmentId: string;
+          readonly threadId: string;
+        }>();
+        const transcript: CodexReplay.CodexAppServerReplayTranscript = {
+          provider: "codex",
+          protocol: "codex.app-server",
+          version: "0.177.4",
+          scenario: "multi-environment-protocol",
+          entries: [
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 1,
+                method: "environment/add",
+                params: {
+                  environmentId: "s1",
+                  execServerUrl: "ws://127.0.0.1:4101",
+                  connectTimeoutMs: 5_000,
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: { id: 1, result: {} },
+            },
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 2,
+                method: "thread/start",
+                params: {
+                  environments: [
+                    { environmentId: "s1", cwd: "/srv/api", runtimeWorkspaceRoots: ["/srv/api"] },
+                  ],
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                id: 2,
+                result: {
+                  approvalPolicy: "never",
+                  approvalsReviewer: "user",
+                  cwd: "/srv/api",
+                  model: "gpt-6-luna",
+                  modelProvider: "openai",
+                  sandbox: { type: "dangerFullAccess" },
+                  thread: {
+                    cliVersion: "0.177.4",
+                    createdAt: 0,
+                    updatedAt: 0,
+                    cwd: "/srv/api",
+                    ephemeral: false,
+                    id: "thread-1",
+                    modelProvider: "openai",
+                    preview: "",
+                    projectId: null,
+                    sessionId: "thread-1",
+                    source: "cli",
+                    status: { type: "idle" },
+                    turns: [],
+                  },
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "thread/environment/connected",
+                params: { environmentId: "s1", threadId: "thread-1" },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 3,
+                method: "turn/start",
+                params: {
+                  threadId: "thread-1",
+                  input: [{ type: "text", text: "run across envs", text_elements: [] }],
+                  environments: [
+                    { environmentId: "s1", cwd: "/srv/api" },
+                    { environmentId: "s2", cwd: "/srv/api" },
+                  ],
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                id: 3,
+                result: {
+                  turn: { id: "turn-1", status: "inProgress", items: [] },
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              frame: {
+                id: 4,
+                method: "thread/environment/attach",
+                params: {
+                  cwd: "/srv/api",
+                  environmentId: "s2",
+                  threadId: "thread-1",
+                  turnId: "turn-1",
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: { id: 4, result: {} },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "thread/environment/disconnected",
+                params: { environmentId: "s2", threadId: "thread-1" },
+              },
+            },
+          ],
+        };
+
+        const scope = yield* Scope.make();
+        const context = yield* Layer.buildWithScope(CodexReplay.layerReplay(transcript), scope);
+        yield* Effect.gen(function* () {
+          const client = yield* CodexClient.CodexAppServerClient;
+          yield* client.handleServerNotification("thread/environment/connected", (payload) =>
+            Deferred.succeed(connected, payload).pipe(Effect.asVoid),
+          );
+          yield* client.handleServerNotification("thread/environment/disconnected", (payload) =>
+            Deferred.succeed(disconnected, payload).pipe(Effect.asVoid),
+          );
+
+          const added = yield* client.request("environment/add", {
+            environmentId: "s1",
+            execServerUrl: "ws://127.0.0.1:4101",
+            connectTimeoutMs: 5_000,
+          });
+          assert.deepEqual(added, {});
+
+          const startedThread = yield* client.request("thread/start", {
+            environments: [
+              { environmentId: "s1", cwd: "/srv/api", runtimeWorkspaceRoots: ["/srv/api"] },
+            ],
+          });
+          assert.equal(startedThread.thread.id, "thread-1");
+          assert.deepEqual(yield* Deferred.await(connected), {
+            environmentId: "s1",
+            threadId: "thread-1",
+          });
+
+          const startedTurn = yield* client.request("turn/start", {
+            threadId: "thread-1",
+            input: [{ type: "text", text: "run across envs", text_elements: [] }],
+            environments: [
+              { environmentId: "s1", cwd: "/srv/api" },
+              { environmentId: "s2", cwd: "/srv/api" },
+            ],
+          });
+          assert.equal(startedTurn.turn.id, "turn-1");
+
+          const attached = yield* client.request("thread/environment/attach", {
+            cwd: "/srv/api",
+            environmentId: "s2",
+            threadId: "thread-1",
+            turnId: "turn-1",
+          });
+          assert.deepEqual(attached, {});
+          assert.deepEqual(yield* Deferred.await(disconnected), {
+            environmentId: "s2",
+            threadId: "thread-1",
+          });
+        }).pipe(Effect.provide(context), Effect.ensuring(Scope.close(scope, Exit.void)));
+      }),
+  );
+
+  it.effect(
+    "delivers turn/completed even when it carries unknown enum values alongside disconnect events",
+    () =>
+      Effect.gen(function* () {
+        const secret = "codex-unknown-enum-secret-sentinel";
+        const { stdio, input } = yield* makeInMemoryStdio();
+        const warnings: Array<unknown> = [];
+        const client = yield* CodexClient.make(stdio).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ logLevel, fiber }) => {
+                if (logLevel === "Warn") {
+                  warnings.push(fiber.getRef(References.CurrentLogAnnotations));
+                }
+              }),
+            ]),
+          ),
+        );
+        const disconnected = yield* Deferred.make<{
+          readonly environmentId: string;
+          readonly threadId: string;
+        }>();
+        const completed = yield* Queue.unbounded<unknown>();
+        yield* client.handleServerNotification("thread/environment/disconnected", (payload) =>
+          Deferred.succeed(disconnected, payload).pipe(Effect.asVoid),
+        );
+        yield* client.handleServerNotification("turn/completed", (payload) =>
+          Queue.offer(completed, payload).pipe(Effect.asVoid),
+        );
+
+        const send = (message: unknown) =>
+          Queue.offer(input, new TextEncoder().encode(`${JSON.stringify(message)}\n`));
+
+        yield* send({
+          method: "thread/environment/disconnected",
+          params: { environmentId: "s2", threadId: "thread-1" },
+        });
+        yield* send({
+          method: "turn/completed",
+          params: {
+            threadId: "thread-1",
+            turn: {
+              id: "turn-1",
+              status: "completed",
+              completedAt: 1790000001,
+              items: [
+                { type: "agentMessage", id: "msg-valid", text: "ok" },
+                {
+                  type: "agentMessage",
+                  id: "msg-unknown-phase",
+                  text: secret,
+                  phase: "future_phase",
+                },
+                { type: "futureItemKind", id: "item-unknown" },
+              ],
+            },
+          },
+        });
+        yield* send({
+          method: "turn/completed",
+          params: {
+            threadId: "thread-1",
+            turn: {
+              id: "turn-2",
+              status: "future_terminal_status",
+              completedAt: 1790000002,
+              error: {
+                message: "Remote executor dropped",
+                codexErrorInfo: { futureObjectError: { reason: secret } },
+              },
+              items: [],
+            },
+          },
+        });
+
+        assert.deepEqual(yield* Deferred.await(disconnected), {
+          environmentId: "s2",
+          threadId: "thread-1",
+        });
+        assert.deepEqual(yield* Queue.take(completed), {
+          threadId: "thread-1",
+          turn: {
+            id: "turn-1",
+            status: "completed",
+            completedAt: 1790000001,
+            items: [{ type: "agentMessage", id: "msg-valid", text: "ok" }],
+          },
+        });
+        assert.deepEqual(yield* Queue.take(completed), {
+          threadId: "thread-1",
+          turn: {
+            id: "turn-2",
+            status: "failed",
+            completedAt: 1790000002,
+            error: { message: "Remote executor dropped" },
+            items: [],
+          },
+        });
+        assert.isAtLeast(warnings.length, 1);
+        assert.notInclude(JSON.stringify(warnings), secret);
+      }),
   );
 });
 

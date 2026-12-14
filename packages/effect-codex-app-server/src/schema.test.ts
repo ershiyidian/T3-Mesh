@@ -286,3 +286,76 @@ it("accepts Codex model-request hook runs", () => {
     assert.equal(isHookCompletedNotification(notification), true);
   }
 });
+
+type AssertTrue<T extends true> = T;
+type AssertNotKey<T, K extends PropertyKey> = K extends keyof T ? false : true;
+
+const isEnvironmentAddParams = Schema.is(CodexSchema.V2EnvironmentAddParams);
+const decodeEnvironmentAddParams = Schema.decodeSync(CodexSchema.V2EnvironmentAddParams);
+const decodeEnvironmentAddResponse = Schema.decodeSync(CodexSchema.V2EnvironmentAddResponse);
+const decodeThreadEnvironmentAttachParams = Schema.decodeSync(
+  CodexSchema.V2ThreadEnvironmentAttachParams,
+);
+const decodeThreadEnvironmentAttachResponse = Schema.decodeSync(
+  CodexSchema.V2ThreadEnvironmentAttachResponse,
+);
+const decodeThreadStartParams = Schema.decodeSync(CodexSchema.V2ThreadStartParams);
+const decodeTurnStartParams = Schema.decodeSync(CodexSchema.V2TurnStartParams);
+const decodeEnvironmentConnectionNotification = Schema.decodeSync(
+  CodexSchema.V2EnvironmentConnectionNotification,
+);
+
+it("decodes 0.177.4 experimental environment requests and notifications without adding environments to thread/resume", () => {
+  const _resumeOmitsEnvironments: AssertTrue<
+    AssertNotKey<CodexSchema.V2ThreadResumeParams, "environments">
+  > = true;
+  assert.equal(_resumeOmitsEnvironments, true);
+  assert.equal("environments" in CodexSchema.V2ThreadResumeParams.fields, false);
+
+  const addParams = {
+    environmentId: "s1",
+    execServerUrl: "ws://127.0.0.1:4101",
+    authBearerToken: "token-1",
+    connectTimeoutMs: 5_000,
+    skills: { required: ["git", "search"] },
+    websocketRequestId: "req-1",
+  } as const;
+  assert.deepEqual(decodeEnvironmentAddParams(addParams), addParams);
+  assert.equal(
+    isEnvironmentAddParams({
+      environmentId: "s1",
+      execServerUrl: "ws://127.0.0.1:4101",
+      connectTimeoutMs: -1,
+    }),
+    false,
+  );
+  assert.deepEqual(decodeEnvironmentAddResponse({}), {});
+
+  const attachParams = {
+    cwd: "/data1/api",
+    environmentId: "s2",
+    threadId: "thread-1",
+    turnId: "turn-1",
+  } as const;
+  assert.deepEqual(decodeThreadEnvironmentAttachParams(attachParams), attachParams);
+  assert.deepEqual(decodeThreadEnvironmentAttachResponse({}), {});
+
+  const environments = [
+    { environmentId: "s1", cwd: "/data1/api", runtimeWorkspaceRoots: ["/data1/api"] },
+    { environmentId: "s2", cwd: "/data2/api", runtimeWorkspaceRoots: null },
+  ] as const;
+  assert.deepEqual(decodeThreadStartParams({ environments }).environments, environments);
+  assert.deepEqual(
+    decodeTurnStartParams({
+      threadId: "thread-1",
+      input: [{ type: "text", text: "inspect both", text_elements: [] }],
+      environments,
+    }).environments,
+    environments,
+  );
+  assert.equal(decodeThreadStartParams({ environments: [] }).environments?.length, 0);
+  assert.equal(decodeThreadStartParams({ environments: null }).environments, null);
+
+  const connectionEvent = { environmentId: "s1", threadId: "thread-1" } as const;
+  assert.deepEqual(decodeEnvironmentConnectionNotification(connectionEvent), connectionEvent);
+});
