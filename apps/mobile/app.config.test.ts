@@ -43,6 +43,10 @@ it.each([
   expect(config.android?.intentFilters?.[0]?.data).toEqual([
     { scheme: "https", host, pathPrefix: "/threads/" },
   ]);
+  expect(config.android?.intentFilters?.[1]?.data).toEqual([
+    { scheme: "t3-thread", host: "v1" },
+    { scheme: "t3-thread", host: "v2" },
+  ]);
   expect(assetLinks.map((link) => link.target.package_name)).toContain(identifier);
 });
 

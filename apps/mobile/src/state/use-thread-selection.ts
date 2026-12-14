@@ -21,6 +21,7 @@ import * as Option from "effect/Option";
 
 import { scopedThreadKey } from "../lib/scopedEntities";
 import { useProject, useQuietThreadShell } from "./entities";
+import { useMeshThreadAliasResolution } from "./mesh";
 import { useEnvironmentThread } from "./threads";
 import {
   resolvePendingThreadCreation,
@@ -116,6 +117,7 @@ function useResolvedThreadSelection(params: ThreadSelectionRouteParams | undefin
   const routeParams = params ?? {};
   const routeEnvironmentId = firstRouteParam(routeParams.environmentId);
   const routeThreadId = firstRouteParam(routeParams.threadId);
+  const aliasResolution = useMeshThreadAliasResolution();
   // Retain the last complete thread ref while closing routes drop params.
   const [lastRouteThreadRef, setLastRouteThreadRef] = useState<ScopedThreadRef | null>(null);
   if (
@@ -129,7 +131,7 @@ function useResolvedThreadSelection(params: ThreadSelectionRouteParams | undefin
       threadId: ThreadId.make(routeThreadId),
     });
   }
-  const selectedThreadRef =
+  const rawRouteThreadRef =
     routeEnvironmentId !== null && routeThreadId !== null
       ? lastRouteThreadRef?.environmentId === routeEnvironmentId &&
         lastRouteThreadRef.threadId === routeThreadId
@@ -139,6 +141,8 @@ function useResolvedThreadSelection(params: ThreadSelectionRouteParams | undefin
             threadId: ThreadId.make(routeThreadId),
           }
       : lastRouteThreadRef;
+  const selectedThreadRef =
+    rawRouteThreadRef === null ? null : aliasResolution.resolveWriterRef(rawRouteThreadRef);
   const selectedThreadShell = useQuietThreadShell(selectedThreadRef);
   const selectedThreadKey =
     selectedThreadRef === null

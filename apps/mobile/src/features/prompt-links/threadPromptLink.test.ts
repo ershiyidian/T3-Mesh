@@ -22,6 +22,12 @@ vi.mock("../../state/atom-registry", async () => {
   const { AtomRegistry } = await import("effect/reactivity");
   return { appAtomRegistry: AtomRegistry.make() };
 });
+vi.mock("../../state/mesh", async () => {
+  const { EMPTY_MESH_THREAD_ALIAS_RESOLUTION } = await import("../../state/meshThreadAliases");
+  return {
+    readMeshThreadAliasResolution: () => EMPTY_MESH_THREAD_ALIAS_RESOLUTION,
+  };
+});
 vi.mock("../../state/threads", async () => {
   const { AsyncResult, Atom } = await import("effect/reactivity");
   const Option = await import("effect/Option");

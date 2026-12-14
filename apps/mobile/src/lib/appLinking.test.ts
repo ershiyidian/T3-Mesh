@@ -6,12 +6,14 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import {
   findLinkedRoute,
   findStackRoute,
+  normalizeThreadDeepLinkPath,
   resolveClusterThreadLinkState,
   resolveThreadDeepLinkHref,
   restoreDraftLinkState,
   shouldHandleAppLink,
   updateLinkedRoute,
 } from "./appLinking";
+import { createMeshThreadAliasResolutionFromSnapshot } from "../state/meshThreadAliases";
 
 describe("shouldHandleAppLink", () => {
   it.each(["t3code://", "t3code:///", "t3code-dev://", "t3code-preview://"])(
@@ -245,5 +247,77 @@ describe("cluster thread deep links", () => {
       routes: [{ name: "Home" }, { name: "Thread", params: { environmentId: "dup" } }],
     };
     expect(resolveClusterThreadLinkState(ambiguousState, aliasIndex)).toBeUndefined();
+  });
+
+  it("normalizes v1 and v2 deep link paths and drops ambiguous or conflicting targets", () => {
+    const resolution = createMeshThreadAliasResolutionFromSnapshot({
+      threadAliases: [
+        {
+          clusterId: "cluster-alpha",
+          logicalThreadId: ThreadId.make("logical-1"),
+          legacyRefs: [
+            {
+              environmentId: EnvironmentId.make("env-laptop"),
+              threadId: ThreadId.make("legacy-1"),
+            },
+            { environmentId: EnvironmentId.make("env-s1"), threadId: ThreadId.make("writer-1") },
+          ],
+          writerRef: {
+            environmentId: EnvironmentId.make("env-s1"),
+            threadId: ThreadId.make("writer-1"),
+          },
+        },
+        {
+          clusterId: "cluster-alpha",
+          logicalThreadId: ThreadId.make("logical-2"),
+          legacyRefs: [
+            { environmentId: EnvironmentId.make("env-s1"), threadId: ThreadId.make("dup") },
+            { environmentId: EnvironmentId.make("env-s1"), threadId: ThreadId.make("conflict") },
+          ],
+          writerRef: {
+            environmentId: EnvironmentId.make("env-s1"),
+            threadId: ThreadId.make("dup"),
+          },
+        },
+        {
+          clusterId: "cluster-alpha",
+          logicalThreadId: ThreadId.make("logical-3"),
+          legacyRefs: [
+            { environmentId: EnvironmentId.make("env-s2"), threadId: ThreadId.make("dup") },
+            { environmentId: EnvironmentId.make("env-s1"), threadId: ThreadId.make("conflict") },
+          ],
+          writerRef: {
+            environmentId: EnvironmentId.make("env-s2"),
+            threadId: ThreadId.make("dup"),
+          },
+        },
+      ],
+    });
+
+    expect(normalizeThreadDeepLinkPath("v2/env-laptop/legacy-1?prompt=hi", resolution)).toBe(
+      "/threads/cluster-alpha/logical-1?prompt=hi",
+    );
+    expect(normalizeThreadDeepLinkPath("t3-thread://v1/legacy-1?prompt=go", resolution)).toBe(
+      "/threads/cluster-alpha/logical-1?prompt=go",
+    );
+    expect(normalizeThreadDeepLinkPath("v1/dup", resolution)).toBeNull();
+    expect(normalizeThreadDeepLinkPath("v2/env-s1/conflict", resolution)).toBeNull();
+    expect(normalizeThreadDeepLinkPath("v2/cluster-alpha/missing", resolution)).toBeNull();
+    expect(normalizeThreadDeepLinkPath("threads/env-laptop/legacy-1", resolution)).toBe(
+      "threads/env-laptop/legacy-1",
+    );
+
+    const conflictState = {
+      routes: [
+        { name: "Home" },
+        { name: "Thread", params: { environmentId: "env-s1", threadId: "conflict" } },
+      ],
+    };
+    expect(resolveClusterThreadLinkState(conflictState, resolution)).toBeUndefined();
+
+    const unscopedWithoutAlias = {
+      routes: [{ name: "Home" }, { name: "Thread", params: { environmentId: "dup" } }],
+    };
+    expect(resolveClusterThreadLinkState(unscopedWithoutAlias, null)).toBeUndefined();
   });
 });

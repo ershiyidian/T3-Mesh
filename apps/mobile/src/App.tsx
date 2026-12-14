@@ -57,11 +57,12 @@ import { environmentThreadShells, threadEnvironment } from "./state/threads";
 import { environmentShell, shellCachesReadAtom } from "./state/shell";
 import { OverlayPortalHost } from "./components/ui/OverlayPortal";
 import {
+  normalizeThreadDeepLinkPath,
   resolveClusterThreadLinkState,
   shouldHandleAppLink,
   restoreDraftLinkState,
 } from "./lib/appLinking";
-import { clusterThreadAliasIndexAtom } from "./state/entities";
+import { installMeshViewSync, readMeshThreadAliasResolution } from "./state/mesh";
 import { hasCloudPublicConfig } from "./features/cloud/publicConfig";
 import { takeScheduledTaskNewLink } from "./features/settings/scheduled-task-editor-state";
 import {
@@ -85,6 +86,7 @@ import { useMobileNavigationTheme } from "./lib/useMobileNavigationTheme";
 import { installUiRuntimeMemoryWarningGc } from "./lib/useUiRuntimeMemoryWarningGc";
 import { SubscriptionUsageCoordinator } from "./widgets/SubscriptionUsageCoordinator";
 import { ConnectDeviceApprovalCoordinator } from "./features/connection/ConnectDeviceApprovalCoordinator";
+import { getMeshEdgeRuntime } from "./features/mesh-edge/runtimeInstance";
 import { MeshEdgeCoordinator } from "./features/mesh-edge/MeshEdgeCoordinator";
 import { installSubscriptionUsageRefresh } from "./widgets/useSubscriptionUsage";
 import { GlobalVoiceInputControl } from "./features/voice-input/GlobalVoiceInputControl";
@@ -131,11 +133,14 @@ const linkingConfig = {
 } as const;
 
 function getAppStateFromPath(path: string, options: Parameters<typeof getStateFromPath>[1]) {
+  const resolution = readMeshThreadAliasResolution();
+  const knownRefs = appAtomRegistry.get(environmentThreadShells.threadRefsAtom);
+  const normalizedPath = normalizeThreadDeepLinkPath(path, resolution, knownRefs);
+  if (normalizedPath === null) return undefined;
   return pipe(
-    getStateFromPath(path, options),
-    (state) => restoreDraftLinkState(state, path),
-    (state) =>
-      resolveClusterThreadLinkState(state, appAtomRegistry.get(clusterThreadAliasIndexAtom)),
+    getStateFromPath(normalizedPath, options),
+    (state) => restoreDraftLinkState(state, normalizedPath),
+    (state) => resolveClusterThreadLinkState(state, resolution, knownRefs),
     (state) => restoreSettingsLinkState(state, settingsLinkPage()),
     takeThreadPromptLink,
     takeNewTaskPromptLink,
@@ -151,6 +156,7 @@ const appLinking = {
     "t3code://",
     "t3code-dev://",
     "t3code-preview://",
+    "t3-thread://",
     DEFAULT_HOSTED_APP_URL,
   ],
   config: { initialRouteName: "Home" },
@@ -224,6 +230,9 @@ const appServiceDisposers = [
   installAgentNotificationNavigation(linkToAppPath),
   installAppShortcuts(linkToAppPath),
   installAppUpdateChecks(),
+  installMeshViewSync(() => {
+    void getMeshEdgeRuntime().handleNetworkRecovery();
+  }),
   installShowcaseCapture(rootPathnameFromState),
 ];
 disposeOnFoundationReplace(typeof module === "undefined" ? undefined : module.hot, () => {

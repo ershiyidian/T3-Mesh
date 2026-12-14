@@ -342,6 +342,14 @@ const config: ExpoConfig = {
         data: [{ scheme: "https", host: HOSTED_APP_HOST, pathPrefix: "/threads/" }],
         category: ["BROWSABLE", "DEFAULT"],
       },
+      {
+        action: "VIEW",
+        data: [
+          { scheme: "t3-thread", host: "v1" },
+          { scheme: "t3-thread", host: "v2" },
+        ],
+        category: ["BROWSABLE", "DEFAULT"],
+      },
     ],
   },
   web: {

@@ -12,6 +12,7 @@ import { findStackRoute } from "../../lib/appLinking";
 import { rootNavigationRef } from "../../lib/rootNavigation";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { appAtomRegistry } from "../../state/atom-registry";
+import { readMeshThreadAliasResolution } from "../../state/mesh";
 import { environmentThreadShells, environmentThreads } from "../../state/threads";
 import { applyLinkedPromptToThreadDraft } from "./prompt-link-actions";
 import {
@@ -76,10 +77,12 @@ export function takeThreadPromptLink(
 export function resolvePendingThreadPromptLink(state: NavigationState | undefined): void {
   if (pendingLink === null) return;
   const { ref } = pendingLink;
+  const writerRef = readMeshThreadAliasResolution().resolveWriterRef(ref);
+  if (writerRef === null) return;
   // A subagent thread the environment's list leaves out gets a shell once the screen mounts its
   // family. An archived thread never does; the screen shows it from its detail.
-  const shellAtom = environmentThreadShells.threadShellAtom(ref);
-  const detailAtom = environmentThreads.stateAtom(ref.environmentId, ref.threadId);
+  const shellAtom = environmentThreadShells.threadShellAtom(writerRef);
+  const detailAtom = environmentThreads.stateAtom(writerRef.environmentId, writerRef.threadId);
   // Read detail only while the screen holds it: opening it here for an unknown thread would keep
   // retrying with no screen to close it.
   const screenHoldsDetail = appAtomRegistry.getNodes().has(detailAtom);
@@ -100,7 +103,7 @@ export function resolvePendingThreadPromptLink(state: NavigationState | undefine
   if (step.resolve !== null) {
     const { prompt } = step.resolve;
     void applyLinkedPromptToThreadDraft(
-      scopedThreadKey(ref.environmentId, ref.threadId),
+      scopedThreadKey(writerRef.environmentId, writerRef.threadId),
       prompt,
       promptLinkNotice({ hiddenCharacters: prompt.hiddenCharacters }),
     );

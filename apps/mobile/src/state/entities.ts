@@ -39,6 +39,8 @@ import { threadChipTargets } from "../lib/enrichedLinkPresentation";
 import { resolveProjectChipIcon } from "../lib/projectIcon";
 import { projectGlyphImageAtom, projectGlyphKey } from "../native/ProjectChipIconImages";
 import { projectFaviconUrlAtom } from "./assets";
+import { meshThreadAliasResolutionAtom, setMeshThreadAliasOverride } from "./mesh";
+import { toMeshThreadAliasResolution, type MeshThreadAliasInput } from "./meshThreadAliases";
 import { orchestrationEnvironment } from "./orchestration";
 import { environmentProjects } from "./projects";
 import { environmentServerConfigsAtom, serverEnvironment } from "./server";
@@ -79,6 +81,7 @@ export function createClusterThreadAliasIndexFromSnapshot(
 
 export function setClusterThreadAliasIndex(index: ClusterThreadAliasIndex | null): void {
   appAtomRegistry.set(clusterThreadAliasIndexAtom, index);
+  setMeshThreadAliasOverride(index);
 }
 /** Stands for the localized fallback title, resolved where the link renders. */
 const FALLBACK_THREAD_TITLE = Symbol("fallback-thread-title");
@@ -95,16 +98,18 @@ const threadKey = (ref: ScopedThreadRef) => JSON.stringify([ref.environmentId, r
 const threadTitleAtom = Atom.family((key: string) => {
   const ref = scopeThreadRef(...decodeThreadKey(JSON.parse(key)));
   return Atom.make((get): ThreadLinkTitle | null => {
-    const shell = get(environmentThreadShells.threadShellAtom(ref));
+    const writer = get(meshThreadAliasResolutionAtom).resolveWriterRef(ref);
+    if (writer === null) return null;
+    const shell = get(environmentThreadShells.threadShellAtom(writer));
     if (shell !== null) return shell.title;
     const titles = get(
       orchestrationEnvironment.threadLinkMetadata({
-        environmentId: ref.environmentId,
-        input: { threadIds: [ref.threadId] },
+        environmentId: writer.environmentId,
+        input: { threadIds: [writer.threadId] },
       }),
     );
     return AsyncResult.isSuccess(titles)
-      ? (titles.value[ref.threadId]?.title ?? (titles.waiting ? FALLBACK_THREAD_TITLE : null))
+      ? (titles.value[writer.threadId]?.title ?? (titles.waiting ? FALLBACK_THREAD_TITLE : null))
       : FALLBACK_THREAD_TITLE;
   }).pipe(Atom.withLabel(`mobile-thread-title:${key}`));
 });
@@ -137,34 +142,36 @@ const decodeThreadChipTargets = Schema.decodeUnknownSync(
 const threadProjectChipIconAtom = Atom.family((key: string) => {
   const ref = scopeThreadRef(...decodeThreadKey(JSON.parse(key)));
   return Atom.make((get): string | null => {
-    const shell = get(environmentThreadShells.threadShellAtom(ref));
+    const writer = get(meshThreadAliasResolutionAtom).resolveWriterRef(ref);
+    if (writer === null) return null;
+    const shell = get(environmentThreadShells.threadShellAtom(writer));
     const metadata =
       shell ??
       AsyncResult.getOrElse(
         get(
           orchestrationEnvironment.threadLinkMetadata({
-            environmentId: ref.environmentId,
-            input: { threadIds: [ref.threadId] },
+            environmentId: writer.environmentId,
+            input: { threadIds: [writer.threadId] },
           }),
         ),
         () => null,
-      )?.[ref.threadId];
+      )?.[writer.threadId];
     const project = metadata?.projectId
       ? get(
           environmentProjects.projectAtom({
-            environmentId: ref.environmentId,
+            environmentId: writer.environmentId,
             projectId: metadata.projectId,
           }),
         )
       : null;
     const icon = resolveProjectChipIcon(
       project,
-      get(serverEnvironment.configValueAtom(ref.environmentId))?.scratchWorkspaceRoot,
+      get(serverEnvironment.configValueAtom(writer.environmentId))?.scratchWorkspaceRoot,
       () =>
         project
           ? get(
               projectFaviconUrlAtom({
-                environmentId: ref.environmentId,
+                environmentId: writer.environmentId,
                 cwd: project.workspaceRoot,
                 faviconPath: project.faviconPath,
               }),
@@ -271,12 +278,12 @@ export function useSideChats(ref: ScopedThreadRef) {
 
 export function useLiveThreadLinkLabels(markdown: string, environmentId: EnvironmentId): string {
   const resolve = useMessages();
-  const aliasIndex = useAtomValue(clusterThreadAliasIndexAtom);
+  const resolution = useAtomValue(meshThreadAliasResolutionAtom);
   const titles = useAtomValue(
     hasThreadLinks(markdown)
       ? threadLinkTitlesAtom(
           JSON.stringify(
-            threadLinkRefs(markdown, environmentId, aliasIndex?.resolveScopedRef).map(threadKey),
+            threadLinkRefs(markdown, environmentId, resolution.resolveAlias).map(threadKey),
           ),
         )
       : EMPTY_THREAD_LINK_TITLES_ATOM,
@@ -285,7 +292,7 @@ export function useLiveThreadLinkLabels(markdown: string, environmentId: Environ
     markdown,
     environmentId,
     (ref) => {
-      const canonical = aliasIndex?.resolveScopedRef(ref) ?? ref;
+      const canonical = resolution.resolveCanonicalRef(ref);
       const title = titles.get(threadKey(canonical)) ?? titles.get(threadKey(ref));
       return title === FALLBACK_THREAD_TITLE
         ? resolve(msg("Thread", { $context: "fallback title of a linked thread" }))
@@ -295,38 +302,81 @@ export function useLiveThreadLinkLabels(markdown: string, environmentId: Environ
   );
 }
 
+function resolveEffectiveAliasResolution(
+  read: <A>(atom: Atom.Atom<A>) => A,
+  aliasInput?: MeshThreadAliasInput,
+) {
+  if (aliasInput !== undefined) return toMeshThreadAliasResolution(aliasInput);
+  const legacyIndex = read(clusterThreadAliasIndexAtom);
+  if (legacyIndex !== null) return toMeshThreadAliasResolution(legacyIndex);
+  return read(meshThreadAliasResolutionAtom);
+}
+
 /** Keyed reads; every thread is read only to place a v1 link its message's environment lacks. */
 export function resolveThreadLink(
   read: <A>(atom: Atom.Atom<A>) => A,
   link: ThreadLink,
   messageEnvironmentId: EnvironmentId,
-  aliasIndex?: ClusterThreadAliasIndex | null,
+  aliasInput?: MeshThreadAliasInput,
 ): ScopedThreadRef | null {
-  const effectiveIndex = aliasIndex !== undefined ? aliasIndex : read(clusterThreadAliasIndexAtom);
-  const resolveAlias = effectiveIndex?.resolveScopedRef;
-  if (link.environmentId !== null && resolveAlias) {
+  const resolution = resolveEffectiveAliasResolution(read, aliasInput);
+  if (link.environmentId !== null) {
     for (const candidate of threadLinkCandidates(link, messageEnvironmentId)) {
-      const aliased = resolveAlias(candidate);
+      const aliased = resolution.resolveAlias(candidate);
       if (aliased !== null) return aliased;
+      if (resolution.resolveWriterRef(candidate) === null) return null;
     }
   }
-  const known = threadLinkCandidates(link, messageEnvironmentId, resolveAlias).find((ref) => {
-    if (read(environmentThreadShells.threadShellAtom(ref)) !== null) return true;
-    const metadata = read(
-      orchestrationEnvironment.threadLinkMetadata({
-        environmentId: ref.environmentId,
-        input: { threadIds: [ref.threadId] },
-      }),
-    );
-    return AsyncResult.getOrElse(metadata, () => null)?.[ref.threadId] !== undefined;
-  });
+  const known = threadLinkCandidates(link, messageEnvironmentId, resolution.resolveAlias).find(
+    (ref) => {
+      const owner = resolution.resolveWriterRef(ref);
+      if (owner === null) return false;
+      if (read(environmentThreadShells.threadShellAtom(owner)) !== null) return true;
+      const metadata = read(
+        orchestrationEnvironment.threadLinkMetadata({
+          environmentId: owner.environmentId,
+          input: { threadIds: [owner.threadId] },
+        }),
+      );
+      return AsyncResult.getOrElse(metadata, () => null)?.[owner.threadId] !== undefined;
+    },
+  );
   if (known) return known;
   if (link.environmentId === null) {
     const shellRefs = read(environmentThreadShells.threadRefsAtom);
-    const refs = effectiveIndex ? [...shellRefs, ...effectiveIndex.knownLinkRefs()] : shellRefs;
-    return guessThreadLinkRef(link, refs, resolveAlias);
+    const refs =
+      resolution.knownLinkRefs.length > 0 ? [...shellRefs, ...resolution.knownLinkRefs] : shellRefs;
+    return guessThreadLinkRef(link, refs, resolution.resolveAlias);
   }
-  return scopeThreadRef(link.environmentId, link.threadId);
+  const raw = scopeThreadRef(link.environmentId, link.threadId);
+  return resolution.resolveWriterRef(raw) === null ? null : raw;
+}
+
+export function isAmbiguousV1ThreadLink(
+  read: <A>(atom: Atom.Atom<A>) => A,
+  link: ThreadLink,
+  aliasInput?: MeshThreadAliasInput,
+): boolean {
+  if (link.environmentId !== null) return false;
+  const resolution = resolveEffectiveAliasResolution(read, aliasInput);
+  const shellRefs = read(environmentThreadShells.threadRefsAtom);
+  const refs =
+    resolution.knownLinkRefs.length > 0 ? [...shellRefs, ...resolution.knownLinkRefs] : shellRefs;
+  if (guessThreadLinkRef(link, refs, resolution.resolveAlias) !== null) return false;
+  let decodedId: string | null = null;
+  try {
+    const candidate = decodeURIComponent(link.threadId);
+    if (candidate !== link.threadId) decodedId = candidate;
+  } catch {
+    decodedId = null;
+  }
+  const matched = new Set<string>();
+  for (const ref of refs) {
+    if (ref.threadId !== link.threadId && ref.threadId !== decodedId) continue;
+    matched.add(threadKey(resolution.resolveCanonicalRef(ref)));
+    if (matched.size > 1) return true;
+  }
+  return false;
 }
 
 export function useThreadChipIcons(

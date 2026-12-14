@@ -1,7 +1,8 @@
 import type { NavigationState, PartialState } from "@react-navigation/native";
-import type { ClusterThreadAliasIndex } from "@t3tools/client-runtime/state/entities";
 import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
 import { parseThreadLinkHref, resolveThreadLinkRef } from "@t3tools/shared/threadLinks";
+
+import { toMeshThreadAliasResolution, type MeshThreadAliasInput } from "../state/meshThreadAliases";
 
 /**
  * The Expo dev client launches the app via
@@ -143,30 +144,46 @@ function readStringParam(value: unknown): string | null {
   return typeof first === "string" && first.trim().length > 0 ? first.trim() : null;
 }
 
+function combineKnownRefs(
+  resolutionKnownRefs: ReadonlyArray<ScopedThreadRef>,
+  knownRefs?: ReadonlyArray<ScopedThreadRef>,
+): ReadonlyArray<ScopedThreadRef> {
+  if (!knownRefs || knownRefs.length === 0) return resolutionKnownRefs;
+  if (resolutionKnownRefs.length === 0) return knownRefs;
+  return [...knownRefs, ...resolutionKnownRefs];
+}
+
+function resolveScopedDeepLinkRef(
+  raw: ScopedThreadRef,
+  aliasInput: MeshThreadAliasInput,
+): ScopedThreadRef | null {
+  const resolution = toMeshThreadAliasResolution(aliasInput);
+  const aliased = resolution.resolveAlias(raw);
+  if (aliased !== null) return aliased;
+  return resolution.resolveWriterRef(raw) === null ? null : raw;
+}
+
 export function resolveThreadDeepLinkHref(
   url: string,
-  aliasIndex: ClusterThreadAliasIndex | null | undefined,
+  aliasInput: MeshThreadAliasInput,
+  knownRefs?: ReadonlyArray<ScopedThreadRef>,
 ): ScopedThreadRef | null {
   const trimmed = url.trim();
   if (!trimmed) return null;
+  const resolution = toMeshThreadAliasResolution(aliasInput);
+  const allKnownRefs = combineKnownRefs(resolution.knownLinkRefs, knownRefs);
   const direct = parseThreadLinkHref(trimmed);
   if (direct !== null) {
-    if (!aliasIndex) {
-      return direct.environmentId === null
-        ? null
-        : { environmentId: direct.environmentId, threadId: direct.threadId };
-    }
     if (direct.environmentId !== null) {
-      return (
-        resolveThreadLinkRef(direct, { resolveAlias: aliasIndex.resolveScopedRef }) ?? {
-          environmentId: direct.environmentId,
-          threadId: direct.threadId,
-        }
-      );
+      const raw = { environmentId: direct.environmentId, threadId: direct.threadId };
+      const aliased = resolution.resolveAlias(raw);
+      if (aliased !== null) return aliased;
+      return resolution.resolveWriterRef(raw) === null ? null : raw;
     }
+    if (allKnownRefs.length === 0) return null;
     return resolveThreadLinkRef(direct, {
-      knownRefs: aliasIndex.knownLinkRefs(),
-      resolveAlias: aliasIndex.resolveScopedRef,
+      knownRefs: allKnownRefs,
+      resolveAlias: resolution.resolveAlias,
     });
   }
   const match = /^(?:t3code(?:-dev|-preview)?:\/\/|\/)threads\/([^/?#]+)(?:\/([^/?#]+))?/.exec(
@@ -176,12 +193,12 @@ export function resolveThreadDeepLinkHref(
   const first = decodeURIComponent(match[1]!);
   const second = match[2] !== undefined ? decodeURIComponent(match[2]) : null;
   if (second === null) {
-    if (!aliasIndex) return null;
+    if (allKnownRefs.length === 0) return null;
     return resolveThreadLinkRef(
       { environmentId: null, threadId: ThreadId.make(first) },
       {
-        knownRefs: aliasIndex.knownLinkRefs(),
-        resolveAlias: aliasIndex.resolveScopedRef,
+        knownRefs: allKnownRefs,
+        resolveAlias: resolution.resolveAlias,
       },
     );
   }
@@ -189,21 +206,47 @@ export function resolveThreadDeepLinkHref(
     environmentId: EnvironmentId.make(first),
     threadId: ThreadId.make(second),
   };
-  if (!aliasIndex) return raw;
-  return resolveThreadLinkRef(raw, { resolveAlias: aliasIndex.resolveScopedRef }) ?? raw;
+  return resolveScopedDeepLinkRef(raw, resolution);
+}
+
+export function normalizeThreadDeepLinkPath(
+  path: string,
+  aliasInput: MeshThreadAliasInput,
+  knownRefs?: ReadonlyArray<ScopedThreadRef>,
+): string | null {
+  const trimmed = path.trim();
+  const suffixStart = trimmed.search(/[?#]/);
+  const head = suffixStart >= 0 ? trimmed.slice(0, suffixStart) : trimmed;
+  const suffix = suffixStart >= 0 ? trimmed.slice(suffixStart) : "";
+  let href: string | null = null;
+  if (head.startsWith("t3-thread://")) {
+    href = head;
+  } else {
+    const stripped = head.replace(/^\/+/, "");
+    if (/^v[12]\//.test(stripped)) {
+      href = `t3-thread://${stripped}`;
+    }
+  }
+  if (href === null) return path;
+  const resolved = resolveThreadDeepLinkHref(href, aliasInput, knownRefs);
+  if (resolved === null) return null;
+  return `/threads/${encodeURIComponent(resolved.environmentId)}/${encodeURIComponent(resolved.threadId)}${suffix}`;
 }
 
 export function resolveClusterThreadLinkState(
   state: LinkState | undefined,
-  aliasIndex: ClusterThreadAliasIndex | null | undefined,
+  aliasInput: MeshThreadAliasInput,
+  knownRefs?: ReadonlyArray<ScopedThreadRef>,
 ): LinkState | undefined {
-  if (!state || !aliasIndex) return state;
+  if (!state) return state;
+  const resolution = toMeshThreadAliasResolution(aliasInput);
+  const allKnownRefs = combineKnownRefs(resolution.knownLinkRefs, knownRefs);
   let changed = false;
   const nextRoutes: Array<LinkRoute> = [];
   for (const route of state.routes) {
     let updatedRoute = route;
     if (isLinkState(route.state)) {
-      const nested = resolveClusterThreadLinkState(route.state, aliasIndex);
+      const nested = resolveClusterThreadLinkState(route.state, resolution, knownRefs);
       if (nested === undefined) return undefined;
       if (nested !== route.state) {
         updatedRoute = { ...route, state: nested };
@@ -216,14 +259,13 @@ export function resolveClusterThreadLinkState(
         const rawEnv = readStringParam(params.environmentId);
         const rawThread = readStringParam(params.threadId);
         if (rawEnv !== null && rawThread !== null) {
-          const resolved = resolveThreadLinkRef(
-            { environmentId: EnvironmentId.make(rawEnv), threadId: ThreadId.make(rawThread) },
-            { resolveAlias: aliasIndex.resolveScopedRef },
-          );
-          if (
-            resolved !== null &&
-            (resolved.environmentId !== rawEnv || resolved.threadId !== rawThread)
-          ) {
+          const rawRef = {
+            environmentId: EnvironmentId.make(rawEnv),
+            threadId: ThreadId.make(rawThread),
+          };
+          const resolved = resolveScopedDeepLinkRef(rawRef, resolution);
+          if (resolved === null) return undefined;
+          if (resolved.environmentId !== rawEnv || resolved.threadId !== rawThread) {
             updatedRoute = {
               ...updatedRoute,
               params: {
@@ -235,11 +277,12 @@ export function resolveClusterThreadLinkState(
             changed = true;
           }
         } else if (rawEnv !== null && rawThread === null) {
+          if (allKnownRefs.length === 0) return undefined;
           const resolved = resolveThreadLinkRef(
             { environmentId: null, threadId: ThreadId.make(rawEnv) },
             {
-              knownRefs: aliasIndex.knownLinkRefs(),
-              resolveAlias: aliasIndex.resolveScopedRef,
+              knownRefs: allKnownRefs,
+              resolveAlias: resolution.resolveAlias,
             },
           );
           if (resolved === null) return undefined;
@@ -253,11 +296,12 @@ export function resolveClusterThreadLinkState(
           };
           changed = true;
         } else if (rawEnv === null && rawThread !== null) {
+          if (allKnownRefs.length === 0) return undefined;
           const resolved = resolveThreadLinkRef(
             { environmentId: null, threadId: ThreadId.make(rawThread) },
             {
-              knownRefs: aliasIndex.knownLinkRefs(),
-              resolveAlias: aliasIndex.resolveScopedRef,
+              knownRefs: allKnownRefs,
+              resolveAlias: resolution.resolveAlias,
             },
           );
           if (resolved === null) return undefined;

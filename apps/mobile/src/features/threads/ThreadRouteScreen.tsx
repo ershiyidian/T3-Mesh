@@ -32,7 +32,6 @@ import {
   EnvironmentId,
   isProviderNativeSubagentThread,
   MessageId,
-  ThreadId,
   type ProjectScript,
 } from "@t3tools/contracts";
 import {
@@ -261,11 +260,11 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   useAndroidWorkspaceBack();
   const connectionsReady = useConnectionsReady();
   const { connectionState } = useRemoteConnectionStatus();
-  const { selectedThread } = useThreadSelection();
+  const { selectedThread, selectedThreadRef } = useThreadSelection();
   const params = props.route.params ?? {};
   const environmentIdRaw = firstRouteParam(params.environmentId);
   const threadIdRaw = firstRouteParam(params.threadId);
-  const environmentId = environmentIdRaw ? EnvironmentId.make(environmentIdRaw) : null;
+  const environmentId = selectedThreadRef?.environmentId ?? null;
   const routeEnvironmentRuntime = useRemoteEnvironmentRuntime(environmentId);
   const routeEnvironmentShellState = useEnvironmentShellReadiness(environmentId);
   const { onReconnectEnvironment } = useRemoteConnections();
@@ -274,8 +273,8 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   const routeConnectionState =
     routeEnvironmentRuntime?.connectionState ?? (environmentId ? "available" : connectionState);
   const routeThreadKey =
-    environmentId !== null && threadIdRaw !== null
-      ? scopedThreadKey(environmentId, ThreadId.make(threadIdRaw))
+    selectedThreadRef !== null
+      ? scopedThreadKey(selectedThreadRef.environmentId, selectedThreadRef.threadId)
       : null;
   const selectedThreadKey =
     selectedThread === null
@@ -302,7 +301,7 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
       content
     );
 
-  if (environmentId === null || threadIdRaw === null) {
+  if (environmentIdRaw === null || threadIdRaw === null) {
     return withInspectorHeader(<OpeningThreadLoadingScreen />);
   }
 
@@ -339,6 +338,7 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
   if (
     routeName === "Thread" &&
     !props.inspectorPresentation &&
+    environmentId !== null &&
     threadRouteOpensDraft({
       connectionState: routeConnectionState,
       detailStatus: selectedThreadDetailState.status,
@@ -353,7 +353,7 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
         routeEnvironmentRuntime === null ? gt("Manage environments") : gt("Reconnect environment")
       }
       onAction={() => {
-        if (routeEnvironmentRuntime !== null) {
+        if (routeEnvironmentRuntime !== null && environmentId !== null) {
           onReconnectEnvironment(environmentId);
           return;
         }
@@ -374,6 +374,7 @@ function ThreadRouteContent(
   const { connectionState } = useRemoteConnectionStatus();
   const { onReconnectEnvironment } = useRemoteConnections();
   const {
+    selectedThreadRef,
     selectedThread,
     selectedThreadCreation,
     selectedThreadDetailRef,
@@ -501,11 +502,10 @@ function ThreadRouteContent(
     });
   };
   const params = props.route.params ?? {};
-  const environmentIdRaw = firstRouteParam(params.environmentId);
-  const environmentId = environmentIdRaw ? EnvironmentId.make(environmentIdRaw) : null;
-  const threadId = firstRouteParam(params.threadId);
+  const environmentId = selectedThreadRef?.environmentId ?? null;
+  const threadId = selectedThreadRef?.threadId ?? null;
   const routeThreadIdentity =
-    environmentIdRaw !== null && threadId !== null ? `${environmentIdRaw}:${threadId}` : null;
+    environmentId !== null && threadId !== null ? `${environmentId}:${threadId}` : null;
   // The chosen mode survives thread switches; "route" only applies while the route
   // supplies an inspector, which is also the default whenever it does.
   const [chosenInspectorMode, setChosenInspectorMode] = useState<ThreadInspectorMode | null>(null);
@@ -821,7 +821,7 @@ function ThreadRouteContent(
     });
   };
   const threadGitControlProps = {
-    environmentId: environmentIdRaw ?? "",
+    environmentId: environmentId ?? "",
     threadId: threadId ?? "",
     onOpenFilesInspector: selectedThreadCwd !== null ? handleOpenFilesInspector : undefined,
     onOpenGitInspector: handleOpenGitInspector,

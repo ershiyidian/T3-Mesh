@@ -28,8 +28,21 @@ vi.mock(import("../native/ProjectChipIconImages"), () => ({
   projectGlyphImageAtom: (() => null) as never,
   projectGlyphKey: (() => "") as never,
 }));
+vi.mock(import("./mesh"), async () => {
+  const { Atom } = await import("effect/reactivity");
+  const { EMPTY_MESH_THREAD_ALIAS_RESOLUTION } = await import("./meshThreadAliases");
+  return {
+    meshThreadAliasResolutionAtom: Atom.make(EMPTY_MESH_THREAD_ALIAS_RESOLUTION),
+    setMeshThreadAliasOverride: () => {},
+  } as never;
+});
 
-import { createClusterThreadAliasIndexFromSnapshot, resolveThreadLink } from "./entities";
+import {
+  createClusterThreadAliasIndexFromSnapshot,
+  isAmbiguousV1ThreadLink,
+  resolveThreadLink,
+} from "./entities";
+import { createMeshThreadAliasResolutionFromSnapshot } from "./meshThreadAliases";
 
 function setup() {
   const reply = Atom.make<
@@ -141,4 +154,54 @@ it("resolves MeshViewSnapshot threadAliases without mis-jumping on ambiguous v1 
   expect(
     resolveThreadLink(read, unknownOrigin, EnvironmentId.make("cluster-alpha"), aliasIndex),
   ).toEqual(unknownOrigin);
+});
+
+it("guards conflicting legacy refs and detects ambiguous v1 links with writerRef resolution", () => {
+  const { registry } = setup();
+  using _registry = { [Symbol.dispose]: () => registry.dispose() };
+  const resolution = createMeshThreadAliasResolutionFromSnapshot({
+    threadAliases: [
+      {
+        clusterId: "cluster-alpha",
+        logicalThreadId: ThreadId.make("logical-1"),
+        legacyRefs: [
+          { environmentId: EnvironmentId.make("env-a"), threadId: ThreadId.make("conflict") },
+          { environmentId: EnvironmentId.make("env-a"), threadId: ThreadId.make("dup") },
+        ],
+        writerRef: {
+          environmentId: EnvironmentId.make("env-b"),
+          threadId: ThreadId.make("writer-1"),
+        },
+      },
+      {
+        clusterId: "cluster-alpha",
+        logicalThreadId: ThreadId.make("logical-2"),
+        legacyRefs: [
+          { environmentId: EnvironmentId.make("env-a"), threadId: ThreadId.make("conflict") },
+          { environmentId: EnvironmentId.make("env-c"), threadId: ThreadId.make("dup") },
+        ],
+        writerRef: {
+          environmentId: EnvironmentId.make("env-c"),
+          threadId: ThreadId.make("dup"),
+        },
+      },
+    ],
+  });
+  const read = registry.get.bind(registry);
+
+  expect(
+    resolveThreadLink(
+      read,
+      { environmentId: EnvironmentId.make("env-a"), threadId: ThreadId.make("conflict") },
+      EnvironmentId.make("cluster-alpha"),
+      resolution,
+    ),
+  ).toBeNull();
+  expect(
+    isAmbiguousV1ThreadLink(
+      read,
+      { environmentId: null, threadId: ThreadId.make("dup") },
+      resolution,
+    ),
+  ).toBe(true);
 });

@@ -292,6 +292,7 @@ import {
   workspaceLinkLookupQuery,
 } from "@t3tools/client-runtime/workspace-basename-lookup";
 import {
+  isAmbiguousV1ThreadLink,
   resolveThreadLink,
   useEnvironmentPreviewTunnelOff,
   useLiveThreadLinkLabels,
@@ -3302,6 +3303,7 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
       props.environmentId,
     );
     if (resolved !== null || link.environmentId !== null) return resolved;
+    if (isAmbiguousV1ThreadLink((atom) => appAtomRegistry.get(atom), link)) return null;
     // A v1 link names no environment, so it falls back to this message's.
     return scopeThreadRef(props.environmentId, link.threadId);
   };
