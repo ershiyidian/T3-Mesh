@@ -63,7 +63,12 @@ export function clearThreadOwnershipFenceCacheForTests(): void {
 
 export function recordThreadOwnershipInMemory(record: ThreadOwnershipRecord): boolean {
   const current = ownershipByThreadId.get(record.threadId);
-  if (current !== undefined && current.ownerEpoch > record.ownerEpoch) {
+  if (
+    current !== undefined &&
+    (current.ownerEpoch > record.ownerEpoch ||
+      (current.ownerEpoch === record.ownerEpoch &&
+        current.ownerEnvironmentId !== record.ownerEnvironmentId))
+  ) {
     return false;
   }
   ownershipByThreadId.set(record.threadId, record);
@@ -79,7 +84,9 @@ export function clearThreadOwnershipInMemory(threadId: ThreadId | string): void 
   verifiedUnfencedThreadIds.add(normalized);
 }
 
-export function getCachedThreadOwnership(threadId: ThreadId | string): ThreadOwnershipRecord | null {
+export function getCachedThreadOwnership(
+  threadId: ThreadId | string,
+): ThreadOwnershipRecord | null {
   return ownershipByThreadId.get(String(threadId)) ?? null;
 }
 
@@ -108,11 +115,13 @@ export function isCommandAllowedWhenThreadFenced(commandType: string): boolean {
 function waitForKvThreadLeases(timeoutMs: number) {
   const immediate = getActiveNatsRuntime()?.kvThreadLeases ?? null;
   if (immediate) return Promise.resolve(immediate);
-  return new Promise<ReturnType<typeof getActiveNatsRuntime> extends infer R
-    ? R extends { readonly kvThreadLeases: infer K }
-      ? K
+  return new Promise<
+    ReturnType<typeof getActiveNatsRuntime> extends infer R
+      ? R extends { readonly kvThreadLeases: infer K }
+        ? K
+        : null
       : null
-    : null>((resolve) => {
+  >((resolve) => {
     let settled = false;
     let off = () => {};
     const timer = setTimeout(() => {
@@ -144,42 +153,36 @@ export async function checkFencedOutThreadOwner(
   if (cached !== undefined) {
     return cached.ownerEnvironmentId !== String(selfId) ? cached : null;
   }
-  if (natsLeaseLookupOverrideForTests !== null) {
-    const res = await natsLeaseLookupOverrideForTests(normalizedThreadId);
-    if (res === LEASE_LOOKUP_FAILED) {
-      if (initialLeaseSyncCompleted && verifiedUnfencedThreadIds.has(normalizedThreadId)) {
-        return null;
-      }
-      return {
-        threadId: normalizedThreadId,
-        ownerEnvironmentId: "fenced-nats-lease-unverified",
-        ownerEpoch: -1,
-      };
+  const resolveLookup = (result: ThreadOwnershipRecord | null | typeof LEASE_LOOKUP_FAILED) => {
+    if (result !== LEASE_LOOKUP_FAILED && result !== null) {
+      if (result.threadId !== normalizedThreadId) return failClosed();
+      recordThreadOwnershipInMemory(result);
     }
-    if (res === null) {
-      verifiedUnfencedThreadIds.add(normalizedThreadId);
-      return null;
-    }
-    recordThreadOwnershipInMemory(res);
-    return res.ownerEnvironmentId !== String(selfId) ? res : null;
+    const current = ownershipByThreadId.get(normalizedThreadId);
+    if (current) return current.ownerEnvironmentId === selfId ? null : current;
+    if (result === LEASE_LOOKUP_FAILED) return failClosed();
+    verifiedUnfencedThreadIds.add(normalizedThreadId);
+    return null;
+  };
+
+  function failClosed(): ThreadOwnershipRecord {
+    return {
+      threadId: normalizedThreadId,
+      ownerEnvironmentId: "fenced-nats-lease-unverified",
+      ownerEpoch: -1,
+    };
   }
 
+  if (initialLeaseSyncCompleted && verifiedUnfencedThreadIds.has(normalizedThreadId)) return null;
+  if (natsLeaseLookupOverrideForTests !== null) {
+    return resolveLookup(await natsLeaseLookupOverrideForTests(normalizedThreadId));
+  }
   if (!getNatsMeshStatus().enabled) {
     return null;
   }
-  if (initialLeaseSyncCompleted && verifiedUnfencedThreadIds.has(normalizedThreadId)) {
-    return null;
-  }
-
-  const failClosed = (): ThreadOwnershipRecord => ({
-    threadId: normalizedThreadId,
-    ownerEnvironmentId: "fenced-nats-lease-unverified",
-    ownerEpoch: -1,
-  });
-
   const kvThreadLeases = await waitForKvThreadLeases(4_000);
   if (!kvThreadLeases) {
-    return failClosed();
+    return resolveLookup(LEASE_LOOKUP_FAILED);
   }
   try {
     const lookupResult = await Promise.race([
@@ -189,26 +192,23 @@ export async function checkFencedOutThreadOwner(
       ),
     ]);
     if (lookupResult === LEASE_LOOKUP_FAILED) {
-      return failClosed();
+      return resolveLookup(LEASE_LOOKUP_FAILED);
     }
     if (!lookupResult || lookupResult.operation !== "PUT" || !lookupResult.value) {
-      verifiedUnfencedThreadIds.add(normalizedThreadId);
-      return null;
+      return resolveLookup(null);
     }
     const decoded = decodeThreadOwnershipLease(sc.decode(lookupResult.value));
     if (Option.isNone(decoded)) {
-      verifiedUnfencedThreadIds.add(normalizedThreadId);
-      return null;
+      return resolveLookup(LEASE_LOOKUP_FAILED);
     }
     const record: ThreadOwnershipRecord = {
       threadId: decoded.value.threadId ?? normalizedThreadId,
       ownerEnvironmentId: decoded.value.ownerEnvironmentId,
       ownerEpoch: decoded.value.ownerEpoch,
     };
-    recordThreadOwnershipInMemory(record);
-    return record.ownerEnvironmentId !== String(selfId) ? record : null;
+    return resolveLookup(record);
   } catch {
-    return failClosed();
+    return resolveLookup(LEASE_LOOKUP_FAILED);
   }
 }
 
@@ -235,8 +235,7 @@ export function startNatsThreadOwnershipWatcher(input: {
         const decoded = decodeThreadOwnershipLease(sc.decode(rawValue));
         if (Option.isNone(decoded)) return;
         const resolvedThreadId =
-          decoded.value.threadId ??
-          (key.startsWith("thread-") ? key.slice("thread-".length) : key);
+          decoded.value.threadId ?? (key.startsWith("thread-") ? key.slice("thread-".length) : key);
         const record: ThreadOwnershipRecord = {
           threadId: resolvedThreadId,
           ownerEnvironmentId: decoded.value.ownerEnvironmentId,

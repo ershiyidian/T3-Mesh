@@ -11,7 +11,6 @@ import {
   type MeshContinuationExportInput,
   type MeshContinuationRestoreInput,
   type MeshOfflineThreadForkInput,
-  type MeshOfflineThreadForkResult,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -128,7 +127,7 @@ export function nextThreadOwnershipEpoch(input: {
 
 function formatPortableOfflineHistory(projection: OrchestrationV2ThreadProjection): string {
   const lines: Array<string> = [
-    `[Mesh Offline Thread Takeover — Source Thread "${projection.thread.title}" (${projection.thread.id})]`,
+    `[Mesh Offline Thread Takeover, Source Thread "${projection.thread.title}" (${projection.thread.id})]`,
     "The original node hosting this conversation is currently offline. Below is the replicated conversation transcript up to its last committed event:",
     "",
   ];
@@ -136,7 +135,8 @@ function formatPortableOfflineHistory(projection: OrchestrationV2ThreadProjectio
   const tailMessages = projection.messages.slice(-40);
   for (const msg of tailMessages) {
     const roleLabel = msg.role === "user" ? "User" : "Assistant";
-    const snippet = msg.text.length > 4_000 ? `${msg.text.slice(0, 4_000)}\n...[truncated]` : msg.text;
+    const snippet =
+      msg.text.length > 4_000 ? `${msg.text.slice(0, 4_000)}\n...[truncated]` : msg.text;
     const entry = `### ${roleLabel}\n${snippet}\n`;
     if (entry.length > budgetChars) break;
     budgetChars -= entry.length;
@@ -163,9 +163,7 @@ const make = Effect.gen(function* () {
   const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const peerLinksOption = yield* Effect.serviceOption(PeerLinks.PeerLinks);
   const providerRegistryOption = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
-  const replicationOption = yield* Effect.serviceOption(
-    MeshEventReplication.MeshEventReplication,
-  );
+  const replicationOption = yield* Effect.serviceOption(MeshEventReplication.MeshEventReplication);
   const localEnvId = yield* identity.getEnvironmentId;
   setLocalThreadFenceEnvironment(localEnvId);
 
@@ -200,21 +198,21 @@ const make = Effect.gen(function* () {
                 owner_environment_id = excluded.owner_environment_id,
                 owner_epoch = MAX(mesh_thread_ownership_leases.owner_epoch, excluded.owner_epoch),
                 updated_at = excluded.updated_at
-              WHERE excluded.owner_epoch >= mesh_thread_ownership_leases.owner_epoch
+              WHERE excluded.owner_epoch > mesh_thread_ownership_leases.owner_epoch
             `,
           ),
           Effect.ignore,
         ),
       );
     },
-      onLeaseCleared: async (clearedThreadId) => {
-        await runPromise(
-          sql`
+    onLeaseCleared: async (clearedThreadId) => {
+      await runPromise(
+        sql`
             DELETE FROM mesh_thread_ownership_leases
             WHERE thread_id = ${clearedThreadId}
           `.pipe(Effect.ignore),
-        );
-      },
+      );
+    },
     onLocalThreadFencedOut: async (record) => {
       const tid = ThreadId.make(record.threadId);
       await runPromise(
@@ -224,7 +222,9 @@ const make = Effect.gen(function* () {
           yield* threads
             .dispatch({
               type: "thread.stop",
-              commandId: CommandId.make(`mesh-fence-stop:${record.threadId}:epoch-${record.ownerEpoch}`),
+              commandId: CommandId.make(
+                `mesh-fence-stop:${record.threadId}:epoch-${record.ownerEpoch}`,
+              ),
               threadId: tid,
             })
             .pipe(Effect.ignore);
@@ -236,25 +236,24 @@ const make = Effect.gen(function* () {
 
   const leaseKey = (threadId: ThreadId) => threadOwnershipLeaseKey(threadId);
 
-  const copyNonGitWorkspaceTree = (
+  const copyNonGitWorkspaceTree = Effect.fn("MeshContinuation.copyNonGitWorkspaceTree")(function* (
     sourceRoot: string,
     destinationRoot: string,
-  ): Effect.Effect<void, MeshContinuationError> =>
-    Effect.gen(function* () {
-      const entries = yield* fs.readDirectory(sourceRoot).pipe(Effect.mapError(fromError));
-      yield* fs.makeDirectory(destinationRoot, { recursive: true }).pipe(Effect.mapError(fromError));
-      for (const entry of entries) {
-        if (EXCLUDED_ARCHIVE_DIRS.has(entry) || entry.startsWith(".t3-")) continue;
-        const srcPath = path.join(sourceRoot, entry);
-        const dstPath = path.join(destinationRoot, entry);
-        const info = yield* fs.stat(srcPath).pipe(Effect.mapError(fromError));
-        if (info.type === "Directory") {
-          yield* copyNonGitWorkspaceTree(srcPath, dstPath);
-        } else if (info.type === "File") {
-          yield* fs.copyFile(srcPath, dstPath).pipe(Effect.mapError(fromError));
-        }
+  ): Effect.fn.Return<void, MeshContinuationError> {
+    const entries = yield* fs.readDirectory(sourceRoot).pipe(Effect.mapError(fromError));
+    yield* fs.makeDirectory(destinationRoot, { recursive: true }).pipe(Effect.mapError(fromError));
+    for (const entry of entries) {
+      if (EXCLUDED_ARCHIVE_DIRS.has(entry) || entry.startsWith(".t3-")) continue;
+      const srcPath = path.join(sourceRoot, entry);
+      const dstPath = path.join(destinationRoot, entry);
+      const info = yield* fs.stat(srcPath).pipe(Effect.mapError(fromError));
+      if (info.type === "Directory") {
+        yield* copyNonGitWorkspaceTree(srcPath, dstPath);
+      } else if (info.type === "File") {
+        yield* fs.copyFile(srcPath, dstPath).pipe(Effect.mapError(fromError));
       }
-    });
+    }
+  });
 
   const acquireOrBumpThreadOwnership = Effect.fn("MeshContinuation.acquireOrBumpThreadOwnership")(
     function* (input: {
@@ -316,19 +315,28 @@ const make = Effect.gen(function* () {
         `;
         ownerEpoch = rows[0]!.owner_epoch;
       }
-      yield* sql`
+      const applied = yield* sql<{ readonly owner_epoch: number }>`
         INSERT INTO mesh_thread_ownership_leases(thread_id, owner_environment_id, owner_epoch, updated_at)
         VALUES (${input.threadId}, ${input.targetEnvironmentId}, ${ownerEpoch}, ${now})
         ON CONFLICT(thread_id) DO UPDATE SET
           owner_environment_id = excluded.owner_environment_id,
-          owner_epoch = MAX(mesh_thread_ownership_leases.owner_epoch, excluded.owner_epoch),
+          owner_epoch = excluded.owner_epoch,
           updated_at = excluded.updated_at
+        WHERE excluded.owner_epoch > mesh_thread_ownership_leases.owner_epoch
+           OR (excluded.owner_epoch = mesh_thread_ownership_leases.owner_epoch
+               AND excluded.owner_environment_id = mesh_thread_ownership_leases.owner_environment_id)
+        RETURNING owner_epoch
       `;
-      recordThreadOwnershipInMemory({
-        threadId: String(input.threadId),
-        ownerEnvironmentId: input.targetEnvironmentId,
-        ownerEpoch,
-      });
+      if (
+        applied.length === 0 ||
+        !recordThreadOwnershipInMemory({
+          threadId: String(input.threadId),
+          ownerEnvironmentId: input.targetEnvironmentId,
+          ownerEpoch,
+        })
+      ) {
+        return yield* fail("Thread ownership changed during takeover.");
+      }
       return { ownerEnvironmentId: input.targetEnvironmentId, ownerEpoch };
     },
   );
@@ -752,9 +760,9 @@ const make = Effect.gen(function* () {
               return;
             if (installed) yield* fs.remove(destination).pipe(Effect.ignore({ log: true }));
             if (isolatedNonGitDir !== undefined) {
-              yield* fs.remove(isolatedNonGitDir, { recursive: true }).pipe(
-                Effect.ignore({ log: true }),
-              );
+              yield* fs
+                .remove(isolatedNonGitDir, { recursive: true })
+                .pipe(Effect.ignore({ log: true }));
             } else if (worktree !== undefined) {
               yield* workflows
                 .removeWorktree({ cwd, path: worktree.path, force: true })
@@ -847,11 +855,9 @@ const make = Effect.gen(function* () {
         );
         const natsReachable = yield* Effect.promise(async () => {
           try {
-            const msg = await runtime.nc.request(
-              `t3.gateway.http.${sanitized}`,
-              probePayload,
-              { timeout: 1_200 },
-            );
+            const msg = await runtime.nc.request(`t3.gateway.http.${sanitized}`, probePayload, {
+              timeout: 1_200,
+            });
             const decoded = decodeNatsHealthProbeResponse(leaseCodec.decode(msg.data));
             return (
               Option.isSome(decoded) &&
@@ -951,16 +957,15 @@ const make = Effect.gen(function* () {
           runtimeProviders.find((entry) =>
             isProviderLocallyReady(runtimeProviders, entry.instanceId),
           );
-        const allInstances = yield* instances.listInstances.pipe(
-          Effect.orElseSucceed(() => []),
-        );
+        const allInstances = yield* instances.listInstances.pipe(Effect.orElseSucceed(() => []));
         const fallbackInstance =
           (readyRuntimeProvider
             ? allInstances.find((entry) => entry.instanceId === readyRuntimeProvider.instanceId)
             : undefined) ??
           allInstances.find(
             (entry) => entry.enabled && entry.instanceId === MESH_CODEX.instanceId,
-          ) ?? allInstances.find((entry) => entry.enabled);
+          ) ??
+          allInstances.find((entry) => entry.enabled);
         if (fallbackInstance) {
           const matchingRuntime = runtimeProviders.find(
             (entry) => entry.instanceId === fallbackInstance.instanceId,

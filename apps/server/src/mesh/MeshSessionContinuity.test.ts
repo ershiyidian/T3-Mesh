@@ -3,7 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it } from "@effect/vitest";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
@@ -147,6 +147,27 @@ describe("ClusterConfigSync & Session-Only Failover (Step 4)", () => {
     clearThreadOwnershipFenceCacheForTests();
   });
 
+  it("keeps the observed owner when a stale lookup completes after handoff", async () => {
+    clearThreadOwnershipFenceCacheForTests();
+    const newer = { threadId: "handoff", ownerEnvironmentId: "target", ownerEpoch: 2 };
+    try {
+      for (const result of [null, { ...newer, ownerEnvironmentId: "source", ownerEpoch: 1 }]) {
+        clearThreadOwnershipFenceCacheForTests();
+        setNatsLeaseLookupOverrideForTests(async () => {
+          recordThreadOwnershipInMemory(newer);
+          return result;
+        });
+        expect(await checkFencedOutThreadOwner(newer.threadId, "source")).toEqual(newer);
+        expect(recordThreadOwnershipInMemory({ ...newer, ownerEnvironmentId: "source" })).toBe(
+          false,
+        );
+        expect(await checkFencedOutThreadOwner(newer.threadId, "target")).toBeNull();
+      }
+    } finally {
+      clearThreadOwnershipFenceCacheForTests();
+    }
+  });
+
   it("fails closed on cold-start or NATS lease lookup timeout and clears on DEL/PURGE", async () => {
     clearThreadOwnershipFenceCacheForTests();
     const selfEnv = EnvironmentId.make("env-old-owner");
@@ -178,117 +199,119 @@ describe("ClusterConfigSync & Session-Only Failover (Step 4)", () => {
     clearThreadOwnershipFenceCacheForTests();
   });
 
-  it("rejects fork-offline when origin node is still online or when fenceSourceThread is false", async () => {
-    clearThreadOwnershipFenceCacheForTests();
-    const localEnv = EnvironmentId.make("env-local-takeover");
-    const onlineOrigin = EnvironmentId.make("env-origin-online");
-    const offlineOrigin = EnvironmentId.make("env-origin-offline");
-    const sourceThreadId = ThreadId.make("thread:offline-source-1");
-    const targetProjectId = ProjectId.make("proj:local-1");
-    let launchedCount = 0;
+  it.effect(
+    "rejects fork-offline when origin node is still online or when fenceSourceThread is false",
+    () =>
+      Effect.gen(function* () {
+        clearThreadOwnershipFenceCacheForTests();
+        const localEnv = EnvironmentId.make("env-local-takeover");
+        const onlineOrigin = EnvironmentId.make("env-origin-online");
+        const offlineOrigin = EnvironmentId.make("env-origin-offline");
+        const sourceThreadId = ThreadId.make("thread:offline-source-1");
+        const targetProjectId = ProjectId.make("proj:local-1");
+        let launchedCount = 0;
 
-    const testLayer = MeshContinuationService.layer.pipe(
-      Layer.provideMerge(
-        Layer.mergeAll(
-          NodeServices.layer,
-          EventStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
-          Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
-            getEnvironmentId: Effect.succeed(localEnv),
-          }),
-          Layer.succeed(ThreadManagement.ThreadManagementService, {
-            getThreadShell: () => Effect.succeed(null),
-          } as never),
-          Layer.succeed(ThreadLaunch.ThreadLaunchService, {
-            launch: () =>
-              Effect.sync(() => {
-                launchedCount += 1;
+        const testLayer = MeshContinuationService.layer.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              NodeServices.layer,
+              EventStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+              Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
+                getEnvironmentId: Effect.succeed(localEnv),
               }),
-          } as never),
-          Layer.succeed(AgentSessionImporter.AgentSessionImporter, {} as never),
-          Layer.succeed(ProjectService.ProjectService, {
-            getById: (id: ProjectId) =>
-              Effect.succeed(
-                id === targetProjectId
-                  ? Option.some({ id: targetProjectId, workspaceRoot: "/tmp/proj" } as never)
-                  : Option.none(),
-              ),
-          } as never),
-          Layer.succeed(ProviderInstances.ProviderInstanceRegistry, {
-            getInstance: () =>
-              Effect.succeed({ instanceId: "codex", enabled: true, driverKind: "codex" } as never),
-            listInstances: Effect.succeed([]),
-          } as never),
-          Layer.succeed(GitVcsDriver.GitVcsDriver, {} as never),
-          Layer.succeed(GitWorkflow.GitWorkflowService, {} as never),
-          Layer.succeed(CheckpointStore.CheckpointStore, {} as never),
-          Layer.succeed(MeshEventReplication.MeshEventReplication, {
-            readCachedThreadProjection: (_env: EnvironmentId, tid: ThreadId) =>
-              Effect.succeed({
-                thread: {
-                  id: tid,
-                  title: "Source Conversation",
-                  modelSelection: { instanceId: "codex", model: "gpt-5.4" },
-                  runtimeMode: "full-access",
-                  interactionMode: "default",
-                },
-                messages: [
-                  { role: "user", text: "Hello" },
-                  { role: "assistant", text: "Hi there" },
-                ],
-                runs: [],
+              Layer.succeed(ThreadManagement.ThreadManagementService, {
+                getThreadShell: () => Effect.succeed(null),
               } as never),
-          } as never),
-        ),
-      ),
-    );
+              Layer.succeed(ThreadLaunch.ThreadLaunchService, {
+                launch: () =>
+                  Effect.sync(() => {
+                    launchedCount += 1;
+                  }),
+              } as never),
+              Layer.succeed(AgentSessionImporter.AgentSessionImporter, {} as never),
+              Layer.succeed(ProjectService.ProjectService, {
+                getById: (id: ProjectId) =>
+                  Effect.succeed(
+                    id === targetProjectId
+                      ? Option.some({ id: targetProjectId, workspaceRoot: "/tmp/proj" } as never)
+                      : Option.none(),
+                  ),
+              } as never),
+              Layer.succeed(ProviderInstances.ProviderInstanceRegistry, {
+                getInstance: () =>
+                  Effect.succeed({
+                    instanceId: "codex",
+                    enabled: true,
+                    driverKind: "codex",
+                  } as never),
+                listInstances: Effect.succeed([]),
+              } as never),
+              Layer.succeed(GitVcsDriver.GitVcsDriver, {} as never),
+              Layer.succeed(GitWorkflow.GitWorkflowService, {} as never),
+              Layer.succeed(CheckpointStore.CheckpointStore, {} as never),
+              Layer.succeed(MeshEventReplication.MeshEventReplication, {
+                readCachedThreadProjection: (_env: EnvironmentId, tid: ThreadId) =>
+                  Effect.succeed({
+                    thread: {
+                      id: tid,
+                      title: "Source Conversation",
+                      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+                      runtimeMode: "full-access",
+                      interactionMode: "default",
+                    },
+                    messages: [
+                      { role: "user", text: "Hello" },
+                      { role: "assistant", text: "Hi there" },
+                    ],
+                    runs: [],
+                  } as never),
+              } as never),
+            ),
+          ),
+        );
 
-    setOriginOnlineProbeOverrideForTests((envId) => envId === onlineOrigin);
-    try {
-      const onlineAttempt = await Effect.runPromise(
-        Effect.gen(function* () {
-          const svc = yield* MeshContinuationService.MeshContinuationService;
-          return yield* svc
-            .forkContinueOfflineThread({
-              originEnvironmentId: onlineOrigin,
-              sourceThreadId,
-              projectId: ProjectId.make("proj:invalid-should-not-even-be-checked"),
-            })
-            .pipe(Effect.flip);
-        }).pipe(Effect.provide(testLayer)),
-      );
-      expect(onlineAttempt.message).toContain("currently online");
+        setOriginOnlineProbeOverrideForTests((envId) => envId === onlineOrigin);
+        try {
+          const onlineAttempt = yield* Effect.gen(function* () {
+            const svc = yield* MeshContinuationService.MeshContinuationService;
+            return yield* svc
+              .forkContinueOfflineThread({
+                originEnvironmentId: onlineOrigin,
+                sourceThreadId,
+                projectId: ProjectId.make("proj:invalid-should-not-even-be-checked"),
+              })
+              .pipe(Effect.flip);
+          }).pipe(Effect.provide(testLayer));
+          expect(onlineAttempt.message).toContain("currently online");
 
-      const unfencedAttempt = await Effect.runPromise(
-        Effect.gen(function* () {
-          const svc = yield* MeshContinuationService.MeshContinuationService;
-          return yield* svc
-            .forkContinueOfflineThread({
+          const unfencedAttempt = yield* Effect.gen(function* () {
+            const svc = yield* MeshContinuationService.MeshContinuationService;
+            return yield* svc
+              .forkContinueOfflineThread({
+                originEnvironmentId: offlineOrigin,
+                sourceThreadId,
+                projectId: targetProjectId,
+                fenceSourceThread: false,
+              })
+              .pipe(Effect.flip);
+          }).pipe(Effect.provide(testLayer));
+          expect(unfencedAttempt.message).toContain("fenceSourceThread cannot be false");
+
+          const validTakeover = yield* Effect.gen(function* () {
+            const svc = yield* MeshContinuationService.MeshContinuationService;
+            return yield* svc.forkContinueOfflineThread({
               originEnvironmentId: offlineOrigin,
               sourceThreadId,
               projectId: targetProjectId,
-              fenceSourceThread: false,
-            })
-            .pipe(Effect.flip);
-        }).pipe(Effect.provide(testLayer)),
-      );
-      expect(unfencedAttempt.message).toContain("fenceSourceThread cannot be false");
-
-      const validTakeover = await Effect.runPromise(
-        Effect.gen(function* () {
-          const svc = yield* MeshContinuationService.MeshContinuationService;
-          return yield* svc.forkContinueOfflineThread({
-            originEnvironmentId: offlineOrigin,
-            sourceThreadId,
-            projectId: targetProjectId,
-          });
-        }).pipe(Effect.provide(testLayer)),
-      );
-      expect(validTakeover.ownerEpoch).toBe(1);
-      expect(validTakeover.replicatedMessageCount).toBe(2);
-      expect(launchedCount).toBe(1);
-    } finally {
-      setOriginOnlineProbeOverrideForTests(null);
-      clearThreadOwnershipFenceCacheForTests();
-    }
-  });
+            });
+          }).pipe(Effect.provide(testLayer));
+          expect(validTakeover.ownerEpoch).toBe(1);
+          expect(validTakeover.replicatedMessageCount).toBe(2);
+          expect(launchedCount).toBe(1);
+        } finally {
+          setOriginOnlineProbeOverrideForTests(null);
+          clearThreadOwnershipFenceCacheForTests();
+        }
+      }),
+  );
 });
