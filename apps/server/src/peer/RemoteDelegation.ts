@@ -80,6 +80,16 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
   failureMode: "return",
 });
 
+export function remoteTaskCompleteCommandId(input: {
+  readonly parentThreadId: ThreadId;
+  readonly taskId: NodeId;
+  readonly phase: string;
+}): CommandId {
+  return CommandId.make(
+    `command:remote-task-complete:${encodeURIComponent(input.parentThreadId)}:${encodeURIComponent(input.taskId)}:${encodeURIComponent(input.phase)}`,
+  );
+}
+
 /**
  * `delegate_task` to a linked environment. The task's child is an ordinary
  * thread there, launched through the link; the parent here records the task
@@ -554,14 +564,14 @@ const make = Effect.gen(function* () {
     status: "completed" | "failed" | "cancelled" | "interrupted",
     result: string,
     stoppedThere: "ran-out" | "stopped" | undefined,
+    phase: string,
     stopCount?: number,
     executedModel?: string,
   ) {
-    const attempt = yield* random.uuidV4();
     yield* threads
       .dispatch({
         type: "delegated_task.remote.complete",
-        commandId: CommandId.make(`command:remote-task-complete:${taskId}:${attempt}`),
+        commandId: remoteTaskCompleteCommandId({ parentThreadId, taskId, phase }),
         parentThreadId,
         taskId,
         status,
@@ -573,7 +583,14 @@ const make = Effect.gen(function* () {
       .pipe(
         Effect.catch((error) =>
           readTask(parentThreadId, taskId).pipe(
-            Effect.flatMap(({ task }) => (task?.result != null ? Effect.void : Effect.fail(error))),
+            Effect.flatMap(({ task }) =>
+              task?.result != null &&
+              (stoppedThere !== "stopped" ||
+                task.remoteChild?.stoppedThere === true ||
+                (task.remoteChild?.stopCount ?? 0) !== (stopCount ?? 0))
+                ? Effect.void
+                : Effect.fail(error),
+            ),
           ),
         ),
       );
@@ -752,7 +769,15 @@ const make = Effect.gen(function* () {
             // Gone there, or no link to reach it by: nothing left to stop there.
             const { task } = yield* readTask(parentThreadId, taskId);
             const stopCount = task?.remoteChild?.stopCount;
-            yield* complete(parentThreadId, taskId, "failed", reason, "stopped", stopCount);
+            yield* complete(
+              parentThreadId,
+              taskId,
+              "failed",
+              reason,
+              "stopped",
+              `final-error:${stopCount ?? 0}`,
+              stopCount,
+            );
           }),
         }),
         Effect.tapError(() => noDefect),
@@ -771,7 +796,7 @@ const make = Effect.gen(function* () {
               // A task with its result keeps it; completing it again would owe another stop there.
               if (remote === undefined || task?.result !== null) return;
               const result = `Following the thread ${remote.threadId} in ${remote.label} failed repeatedly, so it may still run there (task_cancel stops it).`;
-              yield* complete(parentThreadId, taskId, "failed", result, undefined);
+              yield* complete(parentThreadId, taskId, "failed", result, undefined, "gave-up");
             },
             failOnDefect,
             Effect.retry(followRetry),
@@ -826,6 +851,7 @@ const make = Effect.gen(function* () {
           terminalStatus(task.status),
           task.result,
           "stopped",
+          `stopped:${remote.stopCount ?? 0}`,
           remote.stopCount,
         );
         return yield* settled(parentThreadId, taskId);
@@ -874,6 +900,7 @@ const make = Effect.gen(function* () {
         reply.text === undefined ? "failed" : "completed",
         reply.text ?? "The thread in the linked environment has no run to follow.",
         "ran-out",
+        "result:no-run",
       );
       return yield* settled(parentThreadId, taskId);
     }
@@ -916,6 +943,7 @@ const make = Effect.gen(function* () {
       terminalStatus(resultRun.status),
       result.text ?? noReply,
       "ran-out",
+      `result:${resultRun.runId}`,
       undefined,
       result.executedModel,
     );
@@ -994,6 +1022,7 @@ const make = Effect.gen(function* () {
               terminalStatus(task.status),
               task.result,
               "stopped",
+              `stopped:${remote.stopCount ?? 0}`,
               remote.stopCount,
             ),
           ),
@@ -1022,6 +1051,7 @@ const make = Effect.gen(function* () {
           ? cancelled
           : `${cancelled} It could not be stopped in ${remote.label} and may still run there: ${unstopped}`,
         unstopped === undefined ? "stopped" : undefined,
+        `cancel:${remote.stopCount ?? 0}:${unstopped === undefined ? "stopped" : "pending"}`,
         remote.stopCount,
       ).pipe(
         Effect.tapError((cause) =>

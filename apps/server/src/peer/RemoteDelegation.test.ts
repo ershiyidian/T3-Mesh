@@ -582,7 +582,10 @@ const boxToolkitLayer = (thread: BoxThread) => {
     Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
     Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
     Layer.provide(
-      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/p" }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+        namedProjectsRoot: "/p",
+        scratchRoot: Effect.succeedNone,
+      }),
     ),
     Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
     Layer.provide(Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({})),
@@ -2784,4 +2787,94 @@ it.effect("a local task runs in this thread's project", () =>
       expect(JSON.stringify(result.content)).toContain("invalid_request");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "reuses a deterministic completion commandId across redelivery with one side effect and preserves source linkage",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const firstId = RemoteDelegation.remoteTaskCompleteCommandId({
+          parentThreadId,
+          taskId: NodeId.make("node:task-1"),
+          phase: "result:run-1",
+        });
+        expect(firstId).toBe(
+          RemoteDelegation.remoteTaskCompleteCommandId({
+            parentThreadId,
+            taskId: NodeId.make("node:task-1"),
+            phase: "result:run-1",
+          }),
+        );
+        expect(firstId).not.toBe(
+          RemoteDelegation.remoteTaskCompleteCommandId({
+            parentThreadId,
+            taskId: NodeId.make("node:task-1"),
+            phase: "stopped:0",
+          }),
+        );
+
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const a = yield* makeLaptop(database, offers);
+        yield* linkTo(a.links, b, "full-access");
+        yield* seedParent(a);
+
+        const delegated = yield* delegateToBox(a);
+        yield* Ref.set(thread.reply, "Finished once.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+
+        const completed = yield* taskResult(a, delegated.taskId);
+        expect(completed).toMatchObject({
+          status: "completed",
+          result: "Finished once.",
+        });
+        expect(completed?.remoteChild).toMatchObject({
+          environmentId: box.environmentId,
+          stoppedThere: true,
+        });
+        const remoteRunId = completed?.remoteChild?.runId;
+        expect(remoteRunId).toBeDefined();
+
+        yield* SubscriptionRef.changes(offers).pipe(
+          Stream.filter((seen) => seen.some((offer) => offer.threadId === parentThreadId)),
+          Stream.runHead,
+        );
+
+        const expectedCommandId = RemoteDelegation.remoteTaskCompleteCommandId({
+          parentThreadId,
+          taskId: delegated.taskId,
+          phase: `result:${remoteRunId}`,
+        });
+        expect(yield* a.threads.hasReceipt(expectedCommandId)).toBe(true);
+
+        const sequenceBeforeReplay = yield* a.threads.getThreadEventSequence(parentThreadId);
+        const offersBeforeReplay = (yield* SubscriptionRef.get(offers)).length;
+
+        const replayed = yield* a.threads.dispatch({
+          type: "delegated_task.remote.complete",
+          commandId: expectedCommandId,
+          parentThreadId,
+          taskId: delegated.taskId,
+          status: "completed",
+          result: "Finished once.",
+          stoppedThere: "ran-out",
+        });
+        expect(replayed.sequence).toBe(sequenceBeforeReplay);
+        expect(
+          replayed.storedEvents.every((stored) => stored.sequence <= sequenceBeforeReplay),
+        ).toBe(true);
+        expect(yield* a.threads.getThreadEventSequence(parentThreadId)).toBe(sequenceBeforeReplay);
+        expect((yield* SubscriptionRef.get(offers)).length).toBe(offersBeforeReplay);
+
+        const afterReplay = yield* taskResult(a, delegated.taskId);
+        expect(afterReplay?.remoteChild).toEqual(completed?.remoteChild);
+        expect(afterReplay?.result).toBe("Finished once.");
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
