@@ -11,6 +11,7 @@ import { unknownThreadLinkLabel } from "@t3tools/shared/threadLinksCopy";
 import { configuredHostedAppUrl } from "../../hostedPairing";
 import { useThreadRefs, useThreadShell } from "../../state/entities";
 import { useEnvironmentIdentities } from "../../state/environments";
+import { useMeshThreadAliasResolution } from "../../state/mesh";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { UnresolvedChip } from "../contextChipParts";
@@ -24,7 +25,12 @@ export function MarkdownThreadLink(props: {
 }) {
   const gt = useGT();
   const messages = useMessages();
-  const candidates = threadLinkCandidates(props.link, props.environmentId);
+  const aliasResolution = useMeshThreadAliasResolution();
+  const candidates = threadLinkCandidates(
+    props.link,
+    props.environmentId,
+    aliasResolution.resolveAlias,
+  );
   const writtenRef = candidates[0]!;
   const written = useThreadShell(writtenRef);
   // A linked machine's threads are reachable only through its server, not from this client.
@@ -53,7 +59,10 @@ export function MarkdownThreadLink(props: {
   const remoteRef = guess
     ? guessThreadLinkRef(
         props.link,
-        refs.filter((ref) => ref.environmentId !== writtenRef.environmentId),
+        [...refs, ...aliasResolution.knownLinkRefs].filter(
+          (ref) => ref.environmentId !== writtenRef.environmentId,
+        ),
+        aliasResolution.resolveAlias,
       )
     : null;
   const remote = useThreadShell(remoteRef);

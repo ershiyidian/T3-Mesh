@@ -18,10 +18,12 @@ import {
   useQuietThreadShell,
 } from "../state/entities";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { useMeshThreadAliasResolution } from "../state/mesh";
 import { useEnvironmentShellStatus } from "../state/shell";
 import { environmentThreadShells, threadFamilies, useEnvironmentThread } from "../state/threads";
 import {
   buildThreadRouteParams,
+  isThreadRefDifferent,
   isThreadRouteSnapshotAuthoritative,
   resolveThreadRouteRenderState,
   type ThreadRouteTarget,
@@ -59,6 +61,7 @@ export function ThreadRouteView({
   background?: boolean;
 }) {
   const navigate = useNavigate();
+  const aliasResolution = useMeshThreadAliasResolution();
   const draftId = target.kind === "draft" ? target.draftId : null;
   const draftSession = useComposerDraftStore((store) =>
     draftId === null ? null : store.getDraftSession(draftId),
@@ -67,6 +70,14 @@ export function ThreadRouteView({
     draftId === null ? null : store.getPromotedDraftRedirect(draftId),
   );
   const serverThreadRef = target.kind === "server" ? target.threadRef : null;
+  const canonicalServerThreadRef =
+    serverThreadRef === null ? null : aliasResolution.resolveCanonicalRef(serverThreadRef);
+  const aliasRedirectRef =
+    serverThreadRef !== null &&
+    canonicalServerThreadRef !== null &&
+    isThreadRefDifferent(serverThreadRef, canonicalServerThreadRef)
+      ? canonicalServerThreadRef
+      : null;
   const serverThreadShell = useQuietThreadShell(serverThreadRef);
   const shellStatus = useEnvironmentShellStatus(serverThreadRef?.environmentId ?? null);
   const environmentThreadRefs = useEnvironmentThreadRefs(serverThreadRef?.environmentId ?? null);
@@ -142,7 +153,7 @@ export function ThreadRouteView({
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears pending file drops and navigates the router home once a server thread is confirmed missing
   useEffect(() => {
-    if (target.kind !== "server" || !bootstrapComplete) {
+    if (target.kind !== "server" || !bootstrapComplete || aliasRedirectRef !== null) {
       return;
     }
     if (renderState === "missing") {
@@ -152,7 +163,15 @@ export function ThreadRouteView({
         void navigate({ to: "/", replace: true });
       }
     }
-  }, [background, bootstrapComplete, environmentHasAnyThreads, navigate, renderState, target]);
+  }, [
+    aliasRedirectRef,
+    background,
+    bootstrapComplete,
+    environmentHasAnyThreads,
+    navigate,
+    renderState,
+    target,
+  ]);
 
   let view: React.ReactNode = null;
   let redirect: React.ReactNode = null;
@@ -208,6 +227,15 @@ export function ThreadRouteView({
     } else {
       redirect = <Navigate to="/" replace />;
     }
+  } else if (aliasRedirectRef !== null) {
+    redirect = (
+      <Navigate
+        to="/$environmentId/$threadId"
+        params={buildThreadRouteParams(aliasRedirectRef)}
+        search
+        replace
+      />
+    );
   } else if (hiddenByTagFilter) {
     redirect = <Navigate to="/" replace />;
   } else if (offShellBlocked) {

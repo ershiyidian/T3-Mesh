@@ -157,6 +157,7 @@ import {
 import { environmentPresentations } from "../state/presentation";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { environmentProjects } from "../state/projects";
+import { readMeshThreadAliasResolution, useMeshThreadAliasResolution } from "../state/mesh";
 import { threadEnvironment } from "../state/threads";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../state/olderSettledShelf";
 import { useThreadSearch } from "../state/queries";
@@ -898,7 +899,9 @@ function readRouteThreadKey(router: AnyRouter): string | null {
     target?.kind === "draft"
       ? useComposerDraftStore.getState().getDraftSession(target.draftId)
       : null;
-  const ref = resolveActiveThreadRouteRef(target, draft);
+  const activeRef = resolveActiveThreadRouteRef(target, draft);
+  const ref =
+    activeRef === null ? null : readMeshThreadAliasResolution().resolveCanonicalRef(activeRef);
   return ref === null ? null : scopedThreadKey(ref);
 }
 
@@ -1064,11 +1067,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const snoozingThreadKeysRef = useRef(new Set<string>());
   const removeFromSelection = useThreadSelectionStore((s) => s.removeFromSelection);
   const openAddProjectCommandPalette = () => openCommandPalette({ open: "add-project" });
-  const routeThreadRef = resolveActiveThreadRouteRef(
+  const aliasResolution = useMeshThreadAliasResolution();
+  const rawRouteThreadRef = resolveActiveThreadRouteRef(
     routeTarget,
     routeDraftThread,
     routeDraftRedirect,
   );
+  const routeThreadRef =
+    rawRouteThreadRef === null ? null : aliasResolution.resolveCanonicalRef(rawRouteThreadRef);
   const routeThreadKey = routeThreadRef ? scopedThreadKey(routeThreadRef) : null;
 
   // A selection made under one scope can hold threads the next scope hides.
@@ -1449,34 +1455,36 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   })();
 
   const navigateToThread = (threadRef: ScopedThreadRef) => {
+    const canonicalRef = readMeshThreadAliasResolution().resolveCanonicalRef(threadRef);
     if (useThreadSelectionStore.getState().selectedThreadKeys.size > 0) {
       clearSelection();
     }
-    setSelectionAnchor(scopedThreadKey(threadRef));
+    setSelectionAnchor(scopedThreadKey(canonicalRef));
     if (isMobile) {
       setOpenMobile(false);
     }
     return router.navigate({
       to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(threadRef),
+      params: buildThreadRouteParams(canonicalRef),
     });
   };
 
   const handleThreadFileDrop = async (threadRef: ScopedThreadRef, files: File[]) => {
-    const dropId = queuePendingFileDrop({ threadRef, files });
+    const canonicalRef = readMeshThreadAliasResolution().resolveCanonicalRef(threadRef);
+    const dropId = queuePendingFileDrop({ threadRef: canonicalRef, files });
     const landedBefore =
       router.buildLocation({
         to: "/$environmentId/$threadId",
-        params: buildThreadRouteParams(threadRef),
+        params: buildThreadRouteParams(canonicalRef),
       }).pathname === router.state.location.pathname;
     if (landedBefore) return;
 
     try {
-      await navigateToThread(threadRef);
+      await navigateToThread(canonicalRef);
       const landed =
         router.buildLocation({
           to: "/$environmentId/$threadId",
-          params: buildThreadRouteParams(threadRef),
+          params: buildThreadRouteParams(canonicalRef),
         }).pathname === router.state.location.pathname;
       if (!landed) clearPendingFileDrop(dropId);
     } catch {

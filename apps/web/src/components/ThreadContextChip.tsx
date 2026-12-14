@@ -7,6 +7,7 @@ import { useGT } from "gt-react";
 import { resolveThreadOpenRoute } from "~/lib/sideChatPane";
 import { buildThreadRouteParams } from "~/threadRoutes";
 import { useProject, useThreadShell } from "~/state/entities";
+import { useMeshThreadAliasResolution } from "~/state/mesh";
 import { orchestrationEnvironment } from "~/state/orchestration";
 import { useEnvironmentQuery } from "~/state/query";
 import { ContextChip, ContextChipLabel } from "./ContextChip";
@@ -20,7 +21,11 @@ export function ThreadContextChip(props: {
   unreadable?: boolean;
 }) {
   const gt = useGT();
-  const { environmentId, threadId } = props.record;
+  const aliasResolution = useMeshThreadAliasResolution();
+  const { environmentId, threadId } = aliasResolution.resolveCanonicalRef({
+    environmentId: props.record.environmentId,
+    threadId: props.record.threadId,
+  });
   const shell = useThreadShell({ environmentId, threadId });
   const lookup = useEnvironmentQuery(
     shell === null && props.projectId === undefined
