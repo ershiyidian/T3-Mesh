@@ -161,3 +161,36 @@ follow replacement sessions. After a transport failure they wait for the
 supervisor; an expected domain failure may resubscribe on the same healthy
 session. Reconnection does not automatically replay mutations, whose retry and
 idempotency rules belong to the operation.
+## Mesh thread identity and recovery
+
+A cluster thread reference pairs the cluster ID with a logical thread ID. The
+[alias index](../../packages/client-runtime/src/state/entities.ts) keeps existing
+assignments. For legacy records without an assignment it namespaces the original
+thread ID by the length and value of the originating environment ID. Two gateways
+can discover the same projects in opposite orders, or one at a time, and still
+derive the same references. Pass the original identity through handoff. Rebuilding
+the alias from the current writer would change bookmarks on every move.
+
+A v1 link lacks a source. Provide both canonical references and original aliases
+to [link resolution](../../packages/shared/src/threadLinks.ts). When two different
+threads match outside the message's own environment, leave the link unresolved.
+Scoped links never fall back to a different origin.
+
+The writer owns the sequence space. Start a new subscription from an authoritative
+snapshot when changing writers, even when its sequence is smaller. Discard events
+from the previous subscription. The [sync tests](../../packages/client-runtime/src/state/threads-sync.test.ts)
+exercise the snapshot reset and subsequent reconnect cursor.
+
+## Codex execution environments
+
+The [protocol overlay](../../packages/effect-codex-app-server/src/_internal/experimental.ts)
+isolates experimental methods omitted from generated schemas. Codex 0.177.4
+accepts environments on thread start and turn start. Supply them again at turn
+start after resume. Resolved endpoints belong to the local adapter connection.
+Forwarding them to another runtime could expose its credentials or direct the
+worker to its own loopback address.
+
+A completion notification can contain items newer than the installed client.
+Keep decodable items and deliver the terminal event. An unrecognized outcome is
+reported as a protocol failure so the UI cannot mistakenly claim success.
+This does not establish whether a remote command already changed files.
