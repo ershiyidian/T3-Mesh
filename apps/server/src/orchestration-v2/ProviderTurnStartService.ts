@@ -34,6 +34,7 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
+import { MeshExecutionTargets, resolveExecutionTargets } from "../mesh/MeshExecutionTargets.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
@@ -293,6 +294,7 @@ export const layer: Layer.Layer<
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
+    const executionTargets = yield* Effect.serviceOption(MeshExecutionTargets);
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
 
@@ -896,6 +898,26 @@ export const layer: Layer.Layer<
         return;
       }
       const resolvedRuntimePolicy = resolvedPolicy.success;
+      let meshEnvironments: ReadonlyArray<ProviderAdapter.ProviderExecutionEnvironment> | undefined;
+      if (
+        run.providerInstanceId === MESH_CODEX.instanceId &&
+        Option.isSome(executionTargets) &&
+        (projection.thread.primaryWorkspace != null ||
+          projection.thread.additionalWorkspaces?.length)
+      ) {
+        const targets = yield* Effect.result(
+          resolveExecutionTargets(executionTargets.value, projection.thread, checkpointScope.cwd),
+        );
+        if (targets._tag === "Failure") {
+          yield* settleStartFailure({
+            signal: "workspace-unavailable",
+            title: "Workspace unavailable",
+            error: targets.failure,
+          });
+          return;
+        }
+        meshEnvironments = targets.success;
+      }
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
@@ -966,6 +988,7 @@ export const layer: Layer.Layer<
         !(yield* providerSessions.isLive(providerSessionId));
       const sessionResult = yield* Effect.result(
         providerSessions.open({
+          ...(meshEnvironments && { meshEnvironments }),
           threadId: projection.thread.id,
           providerSessionId,
           modelSelection: run.modelSelection,
@@ -2249,6 +2272,7 @@ export const layer: Layer.Layer<
           Effect.orElseSucceed(() => false),
         ));
       return runExecution.startRootRun({
+        ...(meshEnvironments && { meshEnvironments }),
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
         autoWorkspace,
