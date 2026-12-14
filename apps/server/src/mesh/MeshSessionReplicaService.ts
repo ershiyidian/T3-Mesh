@@ -12,6 +12,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import {
   boundariesEqual,
+  compareBoundaries,
   isHomeEnvironment,
   MeshSessionReplicaError,
   ReplicaBoundary,
@@ -29,7 +30,9 @@ import {
 import {
   buildRolloutChunkFrames,
   inspectRolloutFile,
-  planRolloutTransfer,
+  planRolloutTransferFromSnapshot,
+  validateRolloutBytes,
+  type RolloutNativeSummary,
   type RolloutTransferCursor,
   type RolloutTransferPlan,
 } from "./MeshSessionReplicaRollout.ts";
@@ -93,10 +96,17 @@ export interface MeshSessionReplicaServiceConfig {
   readonly maxResumeRounds?: number;
 }
 
+export interface FrozenRolloutSnapshot {
+  readonly rolloutFile: RolloutFileName;
+  readonly bytes: Uint8Array;
+  readonly summary?: RolloutNativeSummary;
+}
+
 export interface ReplicateCompletedTurnInput {
   readonly threadId: ThreadId;
   readonly nativeThreadId: NativeThreadId;
   readonly rolloutFilePath: string;
+  readonly rolloutSnapshot?: FrozenRolloutSnapshot;
   readonly runStatus: "completed" | "running" | "failed" | "interrupted";
   readonly t3History: ReplicaT3HistoryRecord;
   readonly candidates: ReadonlyArray<ReplicaCandidateNode>;
@@ -236,6 +246,39 @@ export const makeMeshSessionReplicaService = Effect.fn("MeshSessionReplicaServic
     );
   });
 
+  const updateThreadRecord = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    updater: (current: PersistedSenderThreadRecord | undefined) => PersistedSenderThreadRecord,
+  ) {
+    return yield* mutex.withPermit(
+      Effect.gen(function* () {
+        const freshState = yield* loadAllState();
+        const nextRecord = updater(freshState.threads[threadId]);
+        yield* saveAllState({
+          ...freshState,
+          threads: { ...freshState.threads, [threadId]: nextRecord },
+        });
+        return nextRecord;
+      }),
+    );
+  });
+
+  const mergeLocalWatermarks = (
+    current: PersistedSenderThreadRecord | undefined,
+    fallback: PersistedSenderThreadRecord,
+  ): PersistedSenderThreadRecord => {
+    if (current === undefined) return fallback;
+    return {
+      ...fallback,
+      localCompletedRunOrdinal: Math.max(
+        current.localCompletedRunOrdinal,
+        fallback.localCompletedRunOrdinal,
+      ),
+      localEventSequence: Math.max(current.localEventSequence, fallback.localEventSequence),
+      localRolloutBytes: Math.max(current.localRolloutBytes, fallback.localRolloutBytes),
+    };
+  };
+
   const replicateCompletedTurn = Effect.fn("MeshSessionReplicaService.replicateCompletedTurn")(
     function* (
       input: ReplicateCompletedTurnInput,
@@ -255,137 +298,169 @@ export const makeMeshSessionReplicaService = Effect.fn("MeshSessionReplicaServic
         });
       }
 
-      const inspected = yield* inspectRolloutFile({
-        filePath: input.rolloutFilePath,
-        expectedNativeThreadId: input.nativeThreadId,
-      }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.provideService(Path.Path, path),
-      );
-
-      const allState = yield* loadAllState();
-      const existingRecord: PersistedSenderThreadRecord = allState.threads[input.threadId] ?? {
-        threadId: input.threadId,
-        targetEnvironmentId: null,
-        rolloutFile: null,
-        generation: 0,
-        confirmedBytes: 0,
-        confirmedSha256: null,
-        confirmedBoundary: null,
-        inFlightTransfer: null,
-        localCompletedRunOrdinal: -1,
-        localEventSequence: 0,
-        localRolloutBytes: 0,
-        lastSyncedAt: null,
-        lastError: null,
-      };
-
-      const combinedHomes = new Set<EnvironmentId>([
-        ...(config.homeEnvironmentIds ?? []),
-        ...(input.homeEnvironmentIds ?? []),
-      ]);
-
-      const currentTargetStillEligible =
-        existingRecord.targetEnvironmentId !== null &&
-        input.candidates.some(
-          (candidate) =>
-            candidate.environmentId === existingRecord.targetEnvironmentId &&
-            candidate.online &&
-            candidate.fullAccess &&
-            candidate.hasNativeProvider &&
-            !isHomeEnvironment({
-              environmentId: candidate.environmentId,
-              role: candidate.role,
-              ...(candidate.isHome === undefined ? {} : { isHome: candidate.isHome }),
-              homeEnvironmentIds: combinedHomes,
-            }),
-        );
-
-      const selectedTarget: EnvironmentId | null = currentTargetStillEligible
-        ? existingRecord.targetEnvironmentId
-        : (selectReplicaComputeTargets({
-            selfEnvironmentId: config.localEnvironmentId,
-            candidates: input.candidates,
-            homeEnvironmentIds: combinedHomes,
-            ...(input.preferredNodes === undefined ? {} : { preferredNodes: input.preferredNodes }),
-            replicaCount: 1,
-          })[0] ?? null);
-
-      const baseLocalRecord: PersistedSenderThreadRecord = {
-        ...existingRecord,
-        targetEnvironmentId: selectedTarget,
-        localCompletedRunOrdinal: Math.max(
-          existingRecord.localCompletedRunOrdinal,
-          input.t3History.boundary.runOrdinal,
-        ),
-        localEventSequence: Math.max(
-          existingRecord.localEventSequence,
-          input.t3History.boundary.eventSequence,
-        ),
-        localRolloutBytes: inspected.bytes.byteLength,
-      };
-
-      if (selectedTarget === null) {
-        const localOnlyRecord: PersistedSenderThreadRecord = {
-          ...baseLocalRecord,
-          lastError: null,
-        };
-        yield* saveAllState({
-          ...allState,
-          threads: { ...allState.threads, [input.threadId]: localOnlyRecord },
-        });
-        return {
-          status: "local_only",
-          lag: computeLagStatus(localOnlyRecord),
-        };
-      }
-
-      if (isHomeEnvironment({ environmentId: selectedTarget, homeEnvironmentIds: combinedHomes })) {
-        return yield* new MeshSessionReplicaError({
-          stage: "select",
-          reason: "Refused to replicate raw rollout to a Home node.",
-          threadId: input.threadId,
-          targetEnvironmentId: selectedTarget,
-        });
-      }
-
-      const targetChanged = existingRecord.targetEnvironmentId !== selectedTarget;
-      const activeCursor: RolloutTransferCursor | null =
-        !targetChanged &&
-        existingRecord.rolloutFile !== null &&
-        existingRecord.confirmedSha256 !== null &&
-        existingRecord.generation > 0
+      const inspected =
+        input.rolloutSnapshot !== undefined
           ? {
-              rolloutFile: existingRecord.rolloutFile,
-              generation: existingRecord.generation,
-              confirmedBytes: existingRecord.confirmedBytes,
-              confirmedSha256: existingRecord.confirmedSha256,
+              rolloutFile: input.rolloutSnapshot.rolloutFile,
+              bytes: input.rolloutSnapshot.bytes,
+              summary:
+                input.rolloutSnapshot.summary ??
+                (yield* validateRolloutBytes(input.rolloutSnapshot.bytes, input.nativeThreadId)),
             }
-          : null;
+          : yield* inspectRolloutFile({
+              filePath: input.rolloutFilePath,
+              expectedNativeThreadId: input.nativeThreadId,
+            }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fs),
+              Effect.provideService(Path.Path, path),
+            );
 
-      let planned = yield* planRolloutTransfer({
-        filePath: input.rolloutFilePath,
-        expectedNativeThreadId: input.nativeThreadId,
-        cursor: activeCursor,
-      }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.provideService(Path.Path, path),
-      );
-      let resetReason: RolloutTransferPlan["resetReason"] | "receiver_requested" =
-        planned.plan.resetReason;
-
-      const workingRecord: PersistedSenderThreadRecord = targetChanged
-        ? {
-            ...baseLocalRecord,
+      const prepared = yield* mutex.withPermit(
+        Effect.gen(function* () {
+          const allState = yield* loadAllState();
+          const existingRecord: PersistedSenderThreadRecord = allState.threads[input.threadId] ?? {
+            threadId: input.threadId,
+            targetEnvironmentId: null,
             rolloutFile: null,
             generation: 0,
             confirmedBytes: 0,
             confirmedSha256: null,
             confirmedBoundary: null,
             inFlightTransfer: null,
+            localCompletedRunOrdinal: -1,
+            localEventSequence: 0,
+            localRolloutBytes: 0,
+            lastSyncedAt: null,
             lastError: null,
+          };
+
+          const combinedHomes = new Set<EnvironmentId>([
+            ...(config.homeEnvironmentIds ?? []),
+            ...(input.homeEnvironmentIds ?? []),
+          ]);
+
+          const currentTargetStillEligible =
+            existingRecord.targetEnvironmentId !== null &&
+            input.candidates.some(
+              (candidate) =>
+                candidate.environmentId === existingRecord.targetEnvironmentId &&
+                candidate.online &&
+                candidate.fullAccess &&
+                candidate.hasNativeProvider &&
+                !isHomeEnvironment({
+                  environmentId: candidate.environmentId,
+                  role: candidate.role,
+                  ...(candidate.isHome === undefined ? {} : { isHome: candidate.isHome }),
+                  homeEnvironmentIds: combinedHomes,
+                }),
+            );
+
+          const selectedTarget: EnvironmentId | null = currentTargetStillEligible
+            ? existingRecord.targetEnvironmentId
+            : (selectReplicaComputeTargets({
+                selfEnvironmentId: config.localEnvironmentId,
+                candidates: input.candidates,
+                homeEnvironmentIds: combinedHomes,
+                ...(input.preferredNodes === undefined
+                  ? {}
+                  : { preferredNodes: input.preferredNodes }),
+                replicaCount: 1,
+              })[0] ?? null);
+
+          const baseLocalRecord: PersistedSenderThreadRecord = {
+            ...existingRecord,
+            targetEnvironmentId: selectedTarget,
+            localCompletedRunOrdinal: Math.max(
+              existingRecord.localCompletedRunOrdinal,
+              input.t3History.boundary.runOrdinal,
+            ),
+            localEventSequence: Math.max(
+              existingRecord.localEventSequence,
+              input.t3History.boundary.eventSequence,
+            ),
+            localRolloutBytes: inspected.bytes.byteLength,
+          };
+
+          if (selectedTarget === null) {
+            const localOnlyRecord: PersistedSenderThreadRecord = {
+              ...baseLocalRecord,
+              lastError: null,
+            };
+            yield* saveAllState({
+              ...allState,
+              threads: { ...allState.threads, [input.threadId]: localOnlyRecord },
+            });
+            return {
+              kind: "local_only" as const,
+              result: {
+                status: "local_only",
+                lag: computeLagStatus(localOnlyRecord),
+              } satisfies ReplicateCompletedTurnResult,
+            };
           }
-        : { ...baseLocalRecord, lastError: null };
+
+          if (
+            isHomeEnvironment({ environmentId: selectedTarget, homeEnvironmentIds: combinedHomes })
+          ) {
+            return yield* new MeshSessionReplicaError({
+              stage: "select",
+              reason: "Refused to replicate raw rollout to a Home node.",
+              threadId: input.threadId,
+              targetEnvironmentId: selectedTarget,
+            });
+          }
+
+          const targetChanged = existingRecord.targetEnvironmentId !== selectedTarget;
+          const activeCursor: RolloutTransferCursor | null =
+            !targetChanged &&
+            existingRecord.rolloutFile !== null &&
+            existingRecord.confirmedSha256 !== null &&
+            existingRecord.generation > 0
+              ? {
+                  rolloutFile: existingRecord.rolloutFile,
+                  generation: existingRecord.generation,
+                  confirmedBytes: existingRecord.confirmedBytes,
+                  confirmedSha256: existingRecord.confirmedSha256,
+                }
+              : null;
+
+          const planned = planRolloutTransferFromSnapshot({
+            rolloutFile: inspected.rolloutFile,
+            bytes: inspected.bytes,
+            summary: inspected.summary,
+            cursor: activeCursor,
+          });
+
+          const workingRecord: PersistedSenderThreadRecord = targetChanged
+            ? {
+                ...baseLocalRecord,
+                rolloutFile: null,
+                generation: 0,
+                confirmedBytes: 0,
+                confirmedSha256: null,
+                confirmedBoundary: null,
+                inFlightTransfer: null,
+                lastError: null,
+              }
+            : { ...baseLocalRecord, lastError: null };
+
+          return {
+            kind: "ready" as const,
+            selectedTarget,
+            planned,
+            workingRecord,
+          };
+        }),
+      );
+
+      if (prepared.kind === "local_only") {
+        return prepared.result;
+      }
+
+      const { selectedTarget, workingRecord } = prepared;
+      let planned = prepared.planned;
+      let resetReason: RolloutTransferPlan["resetReason"] | "receiver_requested" =
+        planned.plan.resetReason;
       let activeInFlight: InFlightTransferState | null = workingRecord.inFlightTransfer;
 
       let chunksSent = 0;
@@ -428,8 +503,8 @@ export const makeMeshSessionReplicaService = Effect.fn("MeshSessionReplicaServic
             config.transport.sendChunk(selectedTarget, frame),
           );
           if (Result.isFailure(sendResult)) {
-            const failedRecord: PersistedSenderThreadRecord = {
-              ...workingRecord,
+            yield* updateThreadRecord(input.threadId, (current) => ({
+              ...mergeLocalWatermarks(current, workingRecord),
               inFlightTransfer: {
                 transferId,
                 targetEnvironmentId: selectedTarget,
@@ -440,11 +515,7 @@ export const makeMeshSessionReplicaService = Effect.fn("MeshSessionReplicaServic
                 confirmedOffset: resumeOffset,
               },
               lastError: sendResult.failure.reason,
-            };
-            yield* saveAllState({
-              ...allState,
-              threads: { ...allState.threads, [input.threadId]: failedRecord },
-            });
+            }));
             return yield* sendResult.failure;
           }
 
@@ -454,16 +525,12 @@ export const makeMeshSessionReplicaService = Effect.fn("MeshSessionReplicaServic
           bytesTransferred += frame.chunkLengthBytes;
 
           if (ack.status === "rejected_home") {
-            const rejectedRecord: PersistedSenderThreadRecord = {
-              ...workingRecord,
+            yield* updateThreadRecord(input.threadId, (current) => ({
+              ...mergeLocalWatermarks(current, workingRecord),
               targetEnvironmentId: null,
               inFlightTransfer: null,
               lastError: ack.reason ?? "Target rejected raw rollout as a Home node.",
-            };
-            yield* saveAllState({
-              ...allState,
-              threads: { ...allState.threads, [input.threadId]: rejectedRecord },
-            });
+            }));
             return yield* new MeshSessionReplicaError({
               stage: "send",
               reason: ack.reason ?? "Target rejected raw rollout as a Home node.",
@@ -513,13 +580,10 @@ export const makeMeshSessionReplicaService = Effect.fn("MeshSessionReplicaServic
               finalSha256: currentPlan.finalSha256,
               confirmedOffset: resumeOffset,
             };
-            yield* saveAllState({
-              ...allState,
-              threads: {
-                ...allState.threads,
-                [input.threadId]: { ...workingRecord, inFlightTransfer: activeInFlight },
-              },
-            });
+            yield* updateThreadRecord(input.threadId, (current) => ({
+              ...mergeLocalWatermarks(current, workingRecord),
+              inFlightTransfer: activeInFlight,
+            }));
             if (!ack.accepted) {
               restartRound = true;
               break;
@@ -528,15 +592,11 @@ export const makeMeshSessionReplicaService = Effect.fn("MeshSessionReplicaServic
           }
 
           if (ack.status === "rejected_invalid") {
-            const invalidRecord: PersistedSenderThreadRecord = {
-              ...workingRecord,
+            yield* updateThreadRecord(input.threadId, (current) => ({
+              ...mergeLocalWatermarks(current, workingRecord),
               inFlightTransfer: null,
               lastError: ack.reason ?? "Replica target rejected rollout chunk.",
-            };
-            yield* saveAllState({
-              ...allState,
-              threads: { ...allState.threads, [input.threadId]: invalidRecord },
-            });
+            }));
             return yield* new MeshSessionReplicaError({
               stage: "send",
               reason: ack.reason ?? "Replica target rejected rollout chunk.",
@@ -564,29 +624,21 @@ export const makeMeshSessionReplicaService = Effect.fn("MeshSessionReplicaServic
         config.transport.sendT3History(selectedTarget, input.t3History),
       );
       if (Result.isFailure(historyAckResult)) {
-        const failedRecord: PersistedSenderThreadRecord = {
-          ...workingRecord,
+        yield* updateThreadRecord(input.threadId, (current) => ({
+          ...mergeLocalWatermarks(current, workingRecord),
           inFlightTransfer: null,
           lastError: historyAckResult.failure.reason,
-        };
-        yield* saveAllState({
-          ...allState,
-          threads: { ...allState.threads, [input.threadId]: failedRecord },
-        });
+        }));
         return yield* historyAckResult.failure;
       }
 
       const finalAck = historyAckResult.success;
       if (!finalAck.accepted) {
-        const rejectedRecord: PersistedSenderThreadRecord = {
-          ...workingRecord,
+        yield* updateThreadRecord(input.threadId, (current) => ({
+          ...mergeLocalWatermarks(current, workingRecord),
           inFlightTransfer: null,
           lastError: finalAck.reason ?? "Target rejected T3 history record.",
-        };
-        yield* saveAllState({
-          ...allState,
-          threads: { ...allState.threads, [input.threadId]: rejectedRecord },
-        });
+        }));
         return yield* new MeshSessionReplicaError({
           stage: "send",
           reason: finalAck.reason ?? "Target rejected T3 history record.",
@@ -600,9 +652,22 @@ export const makeMeshSessionReplicaService = Effect.fn("MeshSessionReplicaServic
         finalAck.committedBoundary !== null &&
         boundariesEqual(finalAck.committedBoundary, input.t3History.boundary);
 
-      const nextRecord: PersistedSenderThreadRecord = boundaryCommitted
-        ? {
-            ...workingRecord,
+      const nextRecord = yield* updateThreadRecord(input.threadId, (current) => {
+        const mergedBase = mergeLocalWatermarks(current, workingRecord);
+        if (boundaryCommitted && finalAck.committedBoundary !== null) {
+          if (
+            current?.confirmedBoundary != null &&
+            compareBoundaries(finalAck.committedBoundary, current.confirmedBoundary) < 0
+          ) {
+            return {
+              ...current,
+              localCompletedRunOrdinal: mergedBase.localCompletedRunOrdinal,
+              localEventSequence: mergedBase.localEventSequence,
+              localRolloutBytes: mergedBase.localRolloutBytes,
+            };
+          }
+          return {
+            ...mergedBase,
             targetEnvironmentId: selectedTarget,
             rolloutFile: planned.plan.rolloutFile,
             generation: finalAck.generation > 0 ? finalAck.generation : planned.plan.generation,
@@ -612,20 +677,17 @@ export const makeMeshSessionReplicaService = Effect.fn("MeshSessionReplicaServic
             inFlightTransfer: null,
             lastSyncedAt: now,
             lastError: null,
-          }
-        : {
-            ...workingRecord,
-            targetEnvironmentId: selectedTarget,
-            inFlightTransfer: null,
-            lastError:
-              finalAck.status === "staged_history" || finalAck.status === "staged_rollout"
-                ? null
-                : (finalAck.reason ?? null),
           };
-
-      yield* saveAllState({
-        ...allState,
-        threads: { ...allState.threads, [input.threadId]: nextRecord },
+        }
+        return {
+          ...mergedBase,
+          targetEnvironmentId: selectedTarget,
+          inFlightTransfer: null,
+          lastError:
+            finalAck.status === "staged_history" || finalAck.status === "staged_rollout"
+              ? null
+              : (finalAck.reason ?? null),
+        };
       });
 
       return {
@@ -640,7 +702,6 @@ export const makeMeshSessionReplicaService = Effect.fn("MeshSessionReplicaServic
         lag: computeLagStatus(nextRecord),
       };
     },
-    mutex.withPermit,
   );
 
   const getLagStatus = Effect.fn("MeshSessionReplicaService.getLagStatus")(function* (

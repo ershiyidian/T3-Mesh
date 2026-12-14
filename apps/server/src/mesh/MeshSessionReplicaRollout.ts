@@ -293,6 +293,104 @@ export const inspectRolloutFile = Effect.fn("MeshSessionReplica.inspectRolloutFi
   },
 );
 
+export function planRolloutTransferFromSnapshot(input: {
+  readonly rolloutFile: RolloutFileName;
+  readonly bytes: Uint8Array;
+  readonly summary: RolloutNativeSummary;
+  readonly cursor: RolloutTransferCursor | null;
+}): { readonly plan: RolloutTransferPlan; readonly bytes: Uint8Array } {
+  const { rolloutFile, bytes, summary, cursor } = input;
+  if (cursor === null) {
+    return {
+      plan: {
+        rolloutFile,
+        mode: "baseline",
+        generation: 1,
+        baseOffsetBytes: 0,
+        basePrefixSha256: EMPTY_SHA256,
+        payloadStartOffset: 0,
+        payloadLength: bytes.byteLength,
+        totalBytes: bytes.byteLength,
+        finalSha256: summary.sha256,
+        summary,
+        resetReason: "initial",
+      } satisfies RolloutTransferPlan,
+      bytes,
+    };
+  }
+  if (cursor.rolloutFile !== rolloutFile) {
+    return {
+      plan: {
+        rolloutFile,
+        mode: "baseline",
+        generation: cursor.generation + 1,
+        baseOffsetBytes: 0,
+        basePrefixSha256: EMPTY_SHA256,
+        payloadStartOffset: 0,
+        payloadLength: bytes.byteLength,
+        totalBytes: bytes.byteLength,
+        finalSha256: summary.sha256,
+        summary,
+        resetReason: "file_changed",
+      } satisfies RolloutTransferPlan,
+      bytes,
+    };
+  }
+  if (bytes.byteLength < cursor.confirmedBytes) {
+    return {
+      plan: {
+        rolloutFile,
+        mode: "baseline",
+        generation: cursor.generation + 1,
+        baseOffsetBytes: 0,
+        basePrefixSha256: EMPTY_SHA256,
+        payloadStartOffset: 0,
+        payloadLength: bytes.byteLength,
+        totalBytes: bytes.byteLength,
+        finalSha256: summary.sha256,
+        summary,
+        resetReason: "truncated",
+      } satisfies RolloutTransferPlan,
+      bytes,
+    };
+  }
+  const actualPrefixSha256 = sha256Hex(bytes.subarray(0, cursor.confirmedBytes));
+  if (actualPrefixSha256 !== cursor.confirmedSha256) {
+    return {
+      plan: {
+        rolloutFile,
+        mode: "baseline",
+        generation: cursor.generation + 1,
+        baseOffsetBytes: 0,
+        basePrefixSha256: EMPTY_SHA256,
+        payloadStartOffset: 0,
+        payloadLength: bytes.byteLength,
+        totalBytes: bytes.byteLength,
+        finalSha256: summary.sha256,
+        summary,
+        resetReason: "prefix_mismatch",
+      } satisfies RolloutTransferPlan,
+      bytes,
+    };
+  }
+  return {
+    plan: {
+      rolloutFile,
+      mode: "delta",
+      generation: cursor.generation,
+      baseOffsetBytes: cursor.confirmedBytes,
+      basePrefixSha256: cursor.confirmedSha256,
+      payloadStartOffset: cursor.confirmedBytes,
+      payloadLength: bytes.byteLength - cursor.confirmedBytes,
+      totalBytes: bytes.byteLength,
+      finalSha256: summary.sha256,
+      summary,
+      resetReason: null,
+    } satisfies RolloutTransferPlan,
+    bytes,
+  };
+}
+
 export const planRolloutTransfer = Effect.fn("MeshSessionReplica.planRolloutTransfer")(
   function* (input: {
     readonly filePath: string;
@@ -303,96 +401,12 @@ export const planRolloutTransfer = Effect.fn("MeshSessionReplica.planRolloutTran
       filePath: input.filePath,
       expectedNativeThreadId: input.expectedNativeThreadId,
     });
-    const cursor = input.cursor;
-    if (cursor === null) {
-      return {
-        plan: {
-          rolloutFile,
-          mode: "baseline",
-          generation: 1,
-          baseOffsetBytes: 0,
-          basePrefixSha256: EMPTY_SHA256,
-          payloadStartOffset: 0,
-          payloadLength: bytes.byteLength,
-          totalBytes: bytes.byteLength,
-          finalSha256: summary.sha256,
-          summary,
-          resetReason: "initial",
-        } satisfies RolloutTransferPlan,
-        bytes,
-      };
-    }
-    if (cursor.rolloutFile !== rolloutFile) {
-      return {
-        plan: {
-          rolloutFile,
-          mode: "baseline",
-          generation: cursor.generation + 1,
-          baseOffsetBytes: 0,
-          basePrefixSha256: EMPTY_SHA256,
-          payloadStartOffset: 0,
-          payloadLength: bytes.byteLength,
-          totalBytes: bytes.byteLength,
-          finalSha256: summary.sha256,
-          summary,
-          resetReason: "file_changed",
-        } satisfies RolloutTransferPlan,
-        bytes,
-      };
-    }
-    if (bytes.byteLength < cursor.confirmedBytes) {
-      return {
-        plan: {
-          rolloutFile,
-          mode: "baseline",
-          generation: cursor.generation + 1,
-          baseOffsetBytes: 0,
-          basePrefixSha256: EMPTY_SHA256,
-          payloadStartOffset: 0,
-          payloadLength: bytes.byteLength,
-          totalBytes: bytes.byteLength,
-          finalSha256: summary.sha256,
-          summary,
-          resetReason: "truncated",
-        } satisfies RolloutTransferPlan,
-        bytes,
-      };
-    }
-    const actualPrefixSha256 = sha256Hex(bytes.subarray(0, cursor.confirmedBytes));
-    if (actualPrefixSha256 !== cursor.confirmedSha256) {
-      return {
-        plan: {
-          rolloutFile,
-          mode: "baseline",
-          generation: cursor.generation + 1,
-          baseOffsetBytes: 0,
-          basePrefixSha256: EMPTY_SHA256,
-          payloadStartOffset: 0,
-          payloadLength: bytes.byteLength,
-          totalBytes: bytes.byteLength,
-          finalSha256: summary.sha256,
-          summary,
-          resetReason: "prefix_mismatch",
-        } satisfies RolloutTransferPlan,
-        bytes,
-      };
-    }
-    return {
-      plan: {
-        rolloutFile,
-        mode: "delta",
-        generation: cursor.generation,
-        baseOffsetBytes: cursor.confirmedBytes,
-        basePrefixSha256: cursor.confirmedSha256,
-        payloadStartOffset: cursor.confirmedBytes,
-        payloadLength: bytes.byteLength - cursor.confirmedBytes,
-        totalBytes: bytes.byteLength,
-        finalSha256: summary.sha256,
-        summary,
-        resetReason: null,
-      } satisfies RolloutTransferPlan,
+    return planRolloutTransferFromSnapshot({
+      rolloutFile,
       bytes,
-    };
+      summary,
+      cursor: input.cursor,
+    });
   },
 );
 

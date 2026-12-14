@@ -20,7 +20,7 @@ import * as NodeHttp from "node:http";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts";
+import { EnvironmentHttpApi, MESH_CODEX, type RepositoryIdentity } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -29,6 +29,9 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Queue from "effect/Queue";
+import { makeReplicaQueue } from "./mesh/MeshReplicaQueue.ts";
 import { FetchHttpClient, HttpRouter, HttpServer } from "effect/http";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
@@ -947,22 +950,47 @@ const layerMakeRoutes = Layer.mergeAll(
         const coordinator = yield* MeshSessionReplicaRuntime.MeshSessionReplicaCoordinator;
         if (coordinator.isHomeRejected) return;
         const threads = yield* ThreadManagement.ThreadManagementService;
+        const identity = yield* ServerEnvironment.ServerEnvironmentIdentity;
+        const pending = makeReplicaQueue(
+          yield* SqlClient.SqlClient,
+          yield* identity.getEnvironmentId,
+        );
+        const wake = yield* Queue.sliding<void>(1);
         yield* threads.streamDomainEvents.pipe(
           Stream.runForEach((event) =>
-            event.type === "run.updated" && event.payload.status === "completed"
-              ? coordinator
-                  .onCompletedTurn({ threadId: event.threadId, runId: event.payload.id })
-                  .pipe(
-                    Effect.catchCause(() =>
-                      Effect.logWarning("Session replica could not be updated", {
-                        threadId: event.threadId,
-                      }),
-                    ),
-                  )
+            event.type === "run.updated" &&
+            event.payload.status === "completed" &&
+            event.payload.providerInstanceId === MESH_CODEX.instanceId
+              ? pending.enqueue(event.threadId, event.payload.id).pipe(
+                  Effect.andThen(Queue.offer(wake, undefined)),
+                  Effect.catchCause(() =>
+                    Effect.logWarning("Could not enqueue completed session", {
+                      threadId: event.threadId,
+                    }),
+                  ),
+                )
               : Effect.void,
           ),
           Effect.forkScoped,
         );
+        yield* pending
+          .drain((input) =>
+            coordinator
+              .onCompletedTurn(input)
+              .pipe(
+                Effect.map(
+                  (result) =>
+                    result.status === "replicated" ||
+                    (result.status === "skipped" && !result.retryable),
+                ),
+              ),
+          )
+          .pipe(
+            Effect.catchCause(() => Effect.logWarning("Could not read pending session replicas")),
+            Effect.andThen(Queue.take(wake).pipe(Effect.timeoutOption("1 minute"))),
+            Effect.forever,
+            Effect.forkScoped,
+          );
       }),
     ),
   ).pipe(Layer.provide(MeshSessionReplicaRuntime.layerMeshSessionReplicaLive())),

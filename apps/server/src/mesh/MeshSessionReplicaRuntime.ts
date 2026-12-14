@@ -3,6 +3,8 @@ import {
   EnvironmentId,
   MESH_CODEX,
   MeshContinuationNativeId,
+  OrchestrationV2DomainEventJson,
+  type ProjectId,
   type RunId,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -16,11 +18,14 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as ApplicationEvents from "../persistence/OrchestrationEventStore.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderInstances from "../provider/ProviderInstanceRegistry.ts";
 import { readKnownNodeTrustGuard } from "./MeshKnownNodeStore.ts";
 import * as MeshSessionReplicaHttp from "./MeshSessionReplicaHttp.ts";
@@ -37,19 +42,31 @@ import {
   type ReplicaPendingWorkItem,
   type ReplicaT3HistoryRecord,
   type ReplicaWorkspaceBinding,
+  type RolloutFileName,
 } from "./MeshSessionReplicaProtocol.ts";
-import { sha256Hex } from "./MeshSessionReplicaRollout.ts";
+import {
+  inspectRolloutFile,
+  sha256Hex,
+  type RolloutNativeSummary,
+} from "./MeshSessionReplicaRollout.ts";
 import * as MeshSessionReplicaService from "./MeshSessionReplicaService.ts";
 import * as MeshSessionReplicaStore from "./MeshSessionReplicaStore.ts";
 
 const matchNativeId = Schema.is(MeshContinuationNativeId);
 const encodeUnknownJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const encodeApplicationEvent = Schema.encodeEffect(
+  Schema.fromJsonString(OrchestrationV2DomainEventJson),
+);
 
 interface ReceiptRow {
   readonly command_id: string;
   readonly result_sequence: number;
   readonly status: string;
   readonly accepted_at: string;
+}
+
+interface ProjectWorkspaceRow {
+  readonly workspace_root: string;
 }
 
 export interface MeshSessionReplicaLiveOptions {
@@ -78,7 +95,10 @@ export interface CompletedTurnHookInput {
 export interface CollectedCompletedTurnSnapshot {
   readonly threadId: ThreadId;
   readonly nativeThreadId: NativeThreadId;
+  readonly rolloutFile: RolloutFileName;
   readonly rolloutFilePath: string;
+  readonly rolloutBytes: Uint8Array;
+  readonly rolloutSummary: RolloutNativeSummary;
   readonly codexHome: string;
   readonly t3History: ReplicaT3HistoryRecord;
 }
@@ -86,6 +106,7 @@ export interface CollectedCompletedTurnSnapshot {
 export type CompletedTurnHookResult =
   | {
       readonly status: "skipped";
+      readonly retryable?: boolean;
       readonly reason: string;
     }
   | MeshSessionReplicaService.ReplicateCompletedTurnResult;
@@ -112,6 +133,7 @@ function computeProjectionDigest(input: {
   readonly title: string;
   readonly boundary: ReplicaBoundary;
   readonly messages: ReadonlyArray<ReplicaHistoryMessage>;
+  readonly applicationEvents: ReadonlyArray<string>;
   readonly commandReceipts: ReadonlyArray<ReplicaCommandReceipt>;
   readonly pendingWork: ReadonlyArray<ReplicaPendingWorkItem>;
   readonly workspaceBindings: ReadonlyArray<ReplicaWorkspaceBinding>;
@@ -172,10 +194,115 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
     const store = yield* MeshSessionReplicaStore.MeshSessionReplicaStore;
     const service = yield* MeshSessionReplicaService.MeshSessionReplicaService;
     const sqlOpt = yield* Effect.serviceOption(SqlClient.SqlClient);
+    const eventStoreOpt = yield* Effect.serviceOption(ApplicationEvents.OrchestrationEventStore);
+    const projectServiceOpt = yield* Effect.serviceOption(ProjectService.ProjectService);
     const localEnvironmentId = yield* identity.getEnvironmentId;
     const threadLocks = yield* KeyedLock.make<ThreadId>();
 
     const configuredHomes = new Set<EnvironmentId>(options?.homeEnvironmentIds ?? []);
+
+    const isSameOrInsidePath = (candidatePath: string, forbiddenRoot: string): boolean => {
+      const resolvedCandidate = path.resolve(candidatePath);
+      const resolvedRoot = path.resolve(forbiddenRoot);
+      const relative = path.relative(resolvedRoot, resolvedCandidate);
+      return (
+        relative === "" ||
+        (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative))
+      );
+    };
+
+    const sanitizeWorkspaceCwd = (
+      candidate: string | null | undefined,
+      forbiddenRoots: ReadonlyArray<string>,
+    ): string | null => {
+      const trimmed = candidate?.trim() ?? "";
+      if (trimmed.length === 0) return null;
+      if (forbiddenRoots.some((root) => isSameOrInsidePath(trimmed, root))) {
+        return null;
+      }
+      return trimmed;
+    };
+
+    const resolveProjectWorkspaceRoot = Effect.fnUntraced(function* (projectId: ProjectId) {
+      if (Option.isSome(projectServiceOpt)) {
+        const found = yield* projectServiceOpt.value
+          .getById(projectId)
+          .pipe(Effect.orElseSucceed(() => Option.none()));
+        if (Option.isSome(found) && found.value.workspaceRoot.trim().length > 0) {
+          return found.value.workspaceRoot;
+        }
+      }
+      if (Option.isSome(sqlOpt)) {
+        const rows = yield* sqlOpt.value<ProjectWorkspaceRow>`
+          SELECT workspace_root
+          FROM projection_projects
+          WHERE project_id = ${projectId} AND deleted_at IS NULL
+          LIMIT 1
+        `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ProjectWorkspaceRow>));
+        const root = rows[0]?.workspace_root?.trim() ?? "";
+        if (root.length > 0) return root;
+      }
+      return null;
+    });
+
+    const loadApplicationEvents = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      throughSequence: number,
+    ): Effect.fn.Return<ReadonlyArray<string>, MeshSessionReplicaError> {
+      const readRows = Option.isSome(eventStoreOpt)
+        ? eventStoreOpt.value.readAgentEvents({ threadId, throughSequence }).pipe(Stream.runCollect)
+        : Option.isSome(sqlOpt)
+          ? Effect.gen(function* () {
+              const events = yield* ApplicationEvents.OrchestrationEventStore;
+              return yield* events
+                .readAgentEvents({ threadId, throughSequence })
+                .pipe(Stream.runCollect);
+            }).pipe(
+              Effect.provide(ApplicationEvents.layer),
+              Effect.provideService(SqlClient.SqlClient, sqlOpt.value),
+            )
+          : null;
+      if (readRows === null) {
+        return yield* new MeshSessionReplicaError({
+          stage: "inspect",
+          threadId,
+          reason: "Application event storage is unavailable.",
+        });
+      }
+      const rows = yield* readRows.pipe(
+        Effect.mapError(
+          (cause) =>
+            new MeshSessionReplicaError({
+              stage: "inspect",
+              threadId,
+              reason: "Could not load application events.",
+              cause,
+            }),
+        ),
+      );
+      if (
+        rows.length === 0 ||
+        rows[0]?.event.type !== "thread.created" ||
+        rows.some((row) => row.event.threadId !== threadId)
+      ) {
+        return yield* new MeshSessionReplicaError({
+          stage: "inspect",
+          threadId,
+          reason: "Application event history is missing or incomplete.",
+        });
+      }
+      return yield* Effect.forEach(rows, (row) => encodeApplicationEvent(row.event)).pipe(
+        Effect.mapError(
+          (cause) =>
+            new MeshSessionReplicaError({
+              stage: "inspect",
+              threadId,
+              reason: "Could not encode application events.",
+              cause,
+            }),
+        ),
+      );
+    });
 
     const loadCommandReceipts = Effect.fnUntraced(function* (
       threadId: ThreadId,
@@ -230,14 +357,12 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
       return instance.workspaceTools;
     });
 
-    const collectCompletedTurnSnapshot = Effect.fn(
-      "MeshSessionReplicaCoordinator.collectCompletedTurnSnapshot",
-    )(function* (input: {
+    const captureCompletedTurnSnapshot = Effect.fnUntraced(function* (input: {
       readonly threadId: ThreadId;
       readonly runId?: RunId;
     }): Effect.fn.Return<
       | { readonly ok: true; readonly snapshot: CollectedCompletedTurnSnapshot }
-      | { readonly ok: false; readonly reason: string },
+      | { readonly ok: false; readonly retryable?: boolean; readonly reason: string },
       MeshSessionReplicaError
     > {
       const records = yield* threads
@@ -296,7 +421,11 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
 
       const tools = yield* resolveLocalCodexTools(input.threadId);
       if (tools === null) {
-        return { ok: false, reason: "Managed Codex workspace tools are unavailable." };
+        return {
+          ok: false,
+          retryable: true,
+          reason: "Managed Codex workspace tools are unavailable.",
+        };
       }
       const rolloutPathRaw = yield* tools.nativeThreadPath(nativeThreadId).pipe(
         Effect.mapError(
@@ -310,7 +439,11 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
         ),
       );
       if (!rolloutPathRaw) {
-        return { ok: false, reason: "Codex rollout file does not exist for native thread." };
+        return {
+          ok: false,
+          retryable: true,
+          reason: "Codex rollout file does not exist for native thread.",
+        };
       }
       const [sessionsRoot, sourcePath] = yield* Effect.all([
         fs.realPath(path.join(tools.codexHome, "sessions")),
@@ -326,6 +459,10 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
             }),
         ),
       );
+      const resolvedCodexHome = yield* fs
+        .realPath(tools.codexHome)
+        .pipe(Effect.orElseSucceed(() => path.resolve(tools.codexHome)));
+      const forbiddenCodexRoots = [tools.codexHome, resolvedCodexHome];
       const relative = path.relative(sessionsRoot, sourcePath);
       if (
         relative === "" ||
@@ -341,20 +478,18 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
       }
 
       const completedAt = DateTime.toEpochMillis(targetRun.completedAt ?? targetRun.requestedAt);
+      const snapshotMeta = yield* threads.getThreadSnapshot(input.threadId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new MeshSessionReplicaError({
+              stage: "inspect",
+              threadId: input.threadId,
+              reason: "Could not read thread snapshot.",
+              cause,
+            }),
+        ),
+      );
       const commandReceipts = yield* loadCommandReceipts(input.threadId, completedAt);
-      const snapshotMeta = yield* threads
-        .getThreadSnapshot(input.threadId)
-        .pipe(
-          Effect.mapError(
-            (cause) =>
-              new MeshSessionReplicaError({
-                stage: "inspect",
-                threadId: input.threadId,
-                reason: "Could not read thread snapshot.",
-                cause,
-              }),
-          ),
-        );
       if (
         !snapshotMeta ||
         !Number.isSafeInteger(snapshotMeta.snapshotSequence) ||
@@ -367,6 +502,66 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
           reason: "Thread snapshot does not cover the command receipts.",
         });
       const eventSequence = snapshotMeta.snapshotSequence;
+      const applicationEvents = yield* loadApplicationEvents(input.threadId, eventSequence);
+
+      const statBefore = yield* fs.stat(sourcePath).pipe(
+        Effect.mapError(
+          (cause) =>
+            new MeshSessionReplicaError({
+              stage: "inspect",
+              threadId: input.threadId,
+              reason: "Could not stat Codex rollout file before reading.",
+              cause,
+            }),
+        ),
+      );
+      const inspected = yield* inspectRolloutFile({
+        filePath: sourcePath,
+        expectedNativeThreadId: nativeThreadId,
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
+      const statAfter = yield* fs.stat(sourcePath).pipe(
+        Effect.mapError(
+          (cause) =>
+            new MeshSessionReplicaError({
+              stage: "inspect",
+              threadId: input.threadId,
+              reason: "Could not stat Codex rollout file after reading.",
+              cause,
+            }),
+        ),
+      );
+      if (
+        statBefore.size !== BigInt(inspected.bytes.byteLength) ||
+        statAfter.size !== BigInt(inspected.bytes.byteLength)
+      ) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: "Rollout file changed while capturing completed turn boundary.",
+        };
+      }
+      const snapshotAfter = yield* threads.getThreadSnapshot(input.threadId).pipe(
+        Effect.mapError(
+          (cause) =>
+            new MeshSessionReplicaError({
+              stage: "inspect",
+              threadId: input.threadId,
+              reason: "Could not verify thread snapshot stability.",
+              cause,
+            }),
+        ),
+      );
+      if (!snapshotAfter || snapshotAfter.snapshotSequence !== eventSequence) {
+        return {
+          ok: false,
+          retryable: true,
+          reason: "Thread state advanced while capturing completed turn boundary.",
+        };
+      }
+
       const boundary: ReplicaBoundary = {
         runId: targetRun.id,
         runOrdinal: targetRun.ordinal,
@@ -429,11 +624,38 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
 
       const workspaceBindings: Array<ReplicaWorkspaceBinding> = [];
       const seenBindings = new Set<string>();
-      const defaultCwd =
-        records.thread.worktreePath ??
+      const checkpointCwd =
         records.checkpointScopes.find((scope) => scope.runId === targetRun.id)?.cwd ??
         records.checkpointScopes[0]?.cwd ??
-        tools.codexHome;
+        null;
+
+      const resolveBindingCwd = Effect.fnUntraced(function* (binding: {
+        readonly environmentId: EnvironmentId;
+        readonly projectId: ProjectId;
+        readonly isThreadProject: boolean;
+      }) {
+        if (binding.environmentId !== localEnvironmentId) {
+          return null;
+        }
+        if (binding.isThreadProject) {
+          const fromWorktree = sanitizeWorkspaceCwd(
+            records.thread.worktreePath,
+            forbiddenCodexRoots,
+          );
+          if (fromWorktree !== null) return fromWorktree;
+          const fromCheckpoint = sanitizeWorkspaceCwd(checkpointCwd, forbiddenCodexRoots);
+          if (fromCheckpoint !== null) return fromCheckpoint;
+        }
+        const fromProject = sanitizeWorkspaceCwd(
+          yield* resolveProjectWorkspaceRoot(binding.projectId),
+          forbiddenCodexRoots,
+        );
+        if (fromProject !== null) return fromProject;
+        if (binding.isThreadProject) {
+          return sanitizeWorkspaceCwd(inspected.summary.cwd, forbiddenCodexRoots);
+        }
+        return null;
+      });
 
       const addBinding = (binding: ReplicaWorkspaceBinding) => {
         const key = `${binding.environmentId}:${binding.projectId}:${binding.cwd}`;
@@ -442,29 +664,46 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
         workspaceBindings.push(binding);
       };
 
-      if (records.thread.primaryWorkspace != null) {
+      const primaryTarget =
+        records.thread.primaryWorkspace != null
+          ? {
+              environmentId: records.thread.primaryWorkspace.environmentId,
+              projectId: records.thread.primaryWorkspace.projectId,
+              isThreadProject:
+                records.thread.primaryWorkspace.environmentId === localEnvironmentId &&
+                records.thread.primaryWorkspace.projectId === records.thread.projectId,
+            }
+          : {
+              environmentId: localEnvironmentId,
+              projectId: records.thread.projectId,
+              isThreadProject: true,
+            };
+      const primaryCwd = yield* resolveBindingCwd(primaryTarget);
+      if (primaryCwd !== null) {
         addBinding({
-          environmentId: records.thread.primaryWorkspace.environmentId,
-          projectId: records.thread.primaryWorkspace.projectId,
-          cwd: defaultCwd,
-          isPrimary: true,
-        });
-      } else {
-        addBinding({
-          environmentId: localEnvironmentId,
-          projectId: records.thread.projectId,
-          cwd: defaultCwd,
+          environmentId: primaryTarget.environmentId,
+          projectId: primaryTarget.projectId,
+          cwd: primaryCwd,
           isPrimary: true,
         });
       }
 
       for (const extra of records.thread.additionalWorkspaces ?? []) {
-        addBinding({
+        const extraCwd = yield* resolveBindingCwd({
           environmentId: extra.environmentId,
           projectId: extra.projectId,
-          cwd: defaultCwd,
-          isPrimary: false,
+          isThreadProject:
+            extra.environmentId === localEnvironmentId &&
+            extra.projectId === records.thread.projectId,
         });
+        if (extraCwd !== null) {
+          addBinding({
+            environmentId: extra.environmentId,
+            projectId: extra.projectId,
+            cwd: extraCwd,
+            isPrimary: false,
+          });
+        }
       }
 
       const attachmentDependencies = [...attachmentDependenciesMap.values()];
@@ -473,6 +712,7 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
         title: records.thread.title,
         boundary,
         messages,
+        applicationEvents,
         commandReceipts,
         pendingWork,
         workspaceBindings,
@@ -487,6 +727,7 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
         modelSelection: targetRun.modelSelection,
         boundary,
         messages,
+        applicationEvents,
         projectionDigest,
         commandReceipts,
         pendingWork,
@@ -499,11 +740,27 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
         snapshot: {
           threadId: records.thread.id,
           nativeThreadId,
+          rolloutFile: inspected.rolloutFile,
           rolloutFilePath: sourcePath,
+          rolloutBytes: inspected.bytes,
+          rolloutSummary: inspected.summary,
           codexHome: tools.codexHome,
           t3History,
         },
       };
+    });
+
+    const collectCompletedTurnSnapshot = Effect.fn(
+      "MeshSessionReplicaCoordinator.collectCompletedTurnSnapshot",
+    )(function* (input: {
+      readonly threadId: ThreadId;
+      readonly runId?: RunId;
+    }): Effect.fn.Return<
+      | { readonly ok: true; readonly snapshot: CollectedCompletedTurnSnapshot }
+      | { readonly ok: false; readonly retryable?: boolean; readonly reason: string },
+      MeshSessionReplicaError
+    > {
+      return yield* threadLocks.withLock(input.threadId, captureCompletedTurnSnapshot(input));
     });
 
     const discoverComputeCandidates = Effect.fnUntraced(function* (
@@ -559,48 +816,52 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
           reason: "Local node is a Home node and does not replicate raw native rollouts.",
         };
       }
-      return yield* threadLocks.withLock(
+      const combinedHomes = [
+        ...new Set<EnvironmentId>([...configuredHomes, ...(input.homeEnvironmentIds ?? [])]),
+      ];
+      const candidates =
+        input.candidatesOverride ?? (yield* discoverComputeCandidates(combinedHomes));
+      if (
+        !candidates.some(
+          (candidate) => candidate.online && candidate.fullAccess && candidate.hasNativeProvider,
+        )
+      ) {
+        return {
+          status: "skipped",
+          retryable: true,
+          reason: "No eligible replica peer.",
+        } satisfies CompletedTurnHookResult;
+      }
+      const captured = yield* threadLocks.withLock(
         input.threadId,
-        Effect.gen(function* () {
-          const combinedHomes = [
-            ...new Set<EnvironmentId>([...configuredHomes, ...(input.homeEnvironmentIds ?? [])]),
-          ];
-          const candidates =
-            input.candidatesOverride ?? (yield* discoverComputeCandidates(combinedHomes));
-          if (
-            !candidates.some(
-              (candidate) =>
-                candidate.online && candidate.fullAccess && candidate.hasNativeProvider,
-            )
-          ) {
-            return {
-              status: "skipped",
-              reason: "No eligible replica peer.",
-            } satisfies CompletedTurnHookResult;
-          }
-          const captured = yield* collectCompletedTurnSnapshot({
-            threadId: input.threadId,
-            ...(input.runId === undefined ? {} : { runId: input.runId }),
-          });
-          if (!captured.ok) {
-            return {
-              status: "skipped",
-              reason: captured.reason,
-            } satisfies CompletedTurnHookResult;
-          }
-          const preferredNodes = input.preferredNodes ?? options?.preferredNodes;
-          return yield* service.replicateCompletedTurn({
-            threadId: captured.snapshot.threadId,
-            nativeThreadId: captured.snapshot.nativeThreadId,
-            rolloutFilePath: captured.snapshot.rolloutFilePath,
-            runStatus: "completed",
-            t3History: captured.snapshot.t3History,
-            candidates,
-            ...(preferredNodes === undefined ? {} : { preferredNodes }),
-            ...(combinedHomes.length === 0 ? {} : { homeEnvironmentIds: combinedHomes }),
-          });
+        captureCompletedTurnSnapshot({
+          threadId: input.threadId,
+          ...(input.runId === undefined ? {} : { runId: input.runId }),
         }),
       );
+      if (!captured.ok) {
+        return {
+          status: "skipped",
+          reason: captured.reason,
+          ...(captured.retryable ? { retryable: true } : {}),
+        } satisfies CompletedTurnHookResult;
+      }
+      const preferredNodes = input.preferredNodes ?? options?.preferredNodes;
+      return yield* service.replicateCompletedTurn({
+        threadId: captured.snapshot.threadId,
+        nativeThreadId: captured.snapshot.nativeThreadId,
+        rolloutFilePath: captured.snapshot.rolloutFilePath,
+        rolloutSnapshot: {
+          rolloutFile: captured.snapshot.rolloutFile,
+          bytes: captured.snapshot.rolloutBytes,
+          summary: captured.snapshot.rolloutSummary,
+        },
+        runStatus: "completed",
+        t3History: captured.snapshot.t3History,
+        candidates,
+        ...(preferredNodes === undefined ? {} : { preferredNodes }),
+        ...(combinedHomes.length === 0 ? {} : { homeEnvironmentIds: combinedHomes }),
+      });
     });
 
     const recoverReplicaForContinuation = Effect.fn(

@@ -2,24 +2,32 @@
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MESH_CODEX,
   MessageId,
+  OrchestrationV2DomainEventJson,
   ProjectId,
+  ProviderDriverKind,
+  ProviderThreadId,
   RunId,
   ThreadId,
+  type OrchestrationV2AppThread,
 } from "@t3tools/contracts";
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as NodeCrypto from "node:crypto";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as SqlClient from "effect/sql/SqlClient";
 import { describe, expect, it } from "@effect/vitest";
@@ -37,6 +45,9 @@ import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import * as ServerSecretStoreModule from "../auth/ServerSecretStore.ts";
 import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
 import { PeerLinks } from "../peer/PeerLinks.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
+import * as ApplicationEvents from "../persistence/OrchestrationEventStore.ts";
+import { ProjectService } from "../project/ProjectService.ts";
 import {
   MESH_SESSION_REPLICA_STATUS_PATH,
   MeshSessionReplicaError,
@@ -1830,18 +1841,12 @@ describe("MeshSessionReplica (C1)", () => {
           });
           yield* Effect.gen(function* () {
             const sql = yield* SqlClient.SqlClient;
-            yield* sql`
-              CREATE TABLE orchestration_command_receipts (
-                command_id TEXT PRIMARY KEY,
-                aggregate_kind TEXT NOT NULL,
-                aggregate_id TEXT NOT NULL,
-                command_type TEXT NOT NULL,
-                accepted_at TEXT NOT NULL,
-                result_sequence INTEGER NOT NULL,
-                status TEXT NOT NULL,
-                error TEXT
-              )
-            `;
+            yield* seedRealApplicationEvents({
+              sql,
+              threadId: threadAlpha,
+              projectId: ProjectId.make("proj-coord"),
+            });
+            yield* sql`DELETE FROM orchestration_command_receipts`;
             yield* sql`
               INSERT INTO orchestration_command_receipts (
                 command_id, aggregate_kind, aggregate_id, command_type,
@@ -2108,6 +2113,8 @@ describe("MeshSessionReplica (C1)", () => {
             });
             expect(yield* fs.readFileString(recovered.rolloutPath)).toBe(rolloutContent);
             expect(recovered.t3History.messages).toHaveLength(2);
+            expect(recovered.t3History.applicationEvents).toBeDefined();
+            expect((recovered.t3History.applicationEvents ?? []).length).toBeGreaterThanOrEqual(3);
             expect(recovered.t3History.attachmentDependencies).toHaveLength(1);
             expect(recovered.t3History.attachmentDependencies[0]?.mediaId).toBe("att-1");
             expect(recovered.t3History.commandReceipts).toHaveLength(2);
@@ -2124,6 +2131,547 @@ describe("MeshSessionReplica (C1)", () => {
         } finally {
           yield* Effect.promise(() => receiverWeb.dispose());
         }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  const decodeApplicationEvent = Schema.decodeSync(
+    Schema.fromJsonString(OrchestrationV2DomainEventJson),
+  );
+
+  const seedRealApplicationEvents = Effect.fn("test.seedRealApplicationEvents")(function* (input: {
+    readonly sql: SqlClient.SqlClient;
+    readonly threadId: ThreadId;
+    readonly projectId: ProjectId;
+  }) {
+    yield* runMigrations().pipe(Effect.provideService(SqlClient.SqlClient, input.sql));
+    const now = DateTime.makeUnsafe("2026-12-14T10:00:00.000Z");
+    const driver = ProviderDriverKind.make("codex");
+    const threadPayload: OrchestrationV2AppThread = {
+      id: input.threadId,
+      projectId: input.projectId,
+      title: "Coordinator Thread",
+      providerInstanceId: MESH_CODEX.instanceId,
+      modelSelection: { instanceId: MESH_CODEX.instanceId, model: "gpt-5.4" },
+      createdBy: "user",
+      creationSource: "web",
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: ProviderThreadId.make("pt-coord-1"),
+      lineage: { rootThreadId: input.threadId, parentThreadId: null, relationshipToParent: null },
+      forkedFrom: null,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      deletedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      lastVisitedAt: now,
+    };
+    const appended = yield* Effect.gen(function* () {
+      const store = yield* ApplicationEvents.OrchestrationEventStore;
+      return yield* store.appendAgentEvents({
+        commandId: CommandId.make("cmd-app-1"),
+        events: [
+          {
+            id: EventId.make("evt-e3-1"),
+            threadId: input.threadId,
+            occurredAt: now,
+            type: "thread.created",
+            payload: threadPayload,
+          },
+          {
+            id: EventId.make("evt-e3-2"),
+            threadId: input.threadId,
+            occurredAt: now,
+            type: "message.updated",
+            payload: {
+              id: MessageId.make("msg-1"),
+              threadId: input.threadId,
+              runId: null,
+              nodeId: null,
+              role: "user",
+              text: "Replicate this completed turn",
+              attachments: [],
+              streaming: false,
+              createdAt: now,
+              updatedAt: now,
+              createdBy: "user",
+              creationSource: "web",
+            },
+          },
+          {
+            id: EventId.make("evt-e3-3"),
+            threadId: input.threadId,
+            occurredAt: now,
+            type: "provider-thread.updated",
+            payload: {
+              id: ProviderThreadId.make("pt-coord-1"),
+              driver,
+              providerInstanceId: MESH_CODEX.instanceId,
+              providerSessionId: null,
+              appThreadId: input.threadId,
+              ownerNodeId: null,
+              nativeThreadRef: { driver, nativeId: nativeIdAlpha, strength: "strong" },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              pendingBackgroundTasks: [],
+              contextUsage: null,
+              nativeMetadata: null,
+              goal: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+    }).pipe(
+      Effect.provide(ApplicationEvents.layer),
+      Effect.provideService(SqlClient.SqlClient, input.sql),
+    );
+    const boundarySequence = appended.at(-1)!.sequence;
+    yield* input.sql`
+      INSERT INTO orchestration_command_receipts (
+        command_id, aggregate_kind, aggregate_id, command_type,
+        accepted_at, result_sequence, status, error
+      ) VALUES (
+        'cmd-app-1', 'thread', ${input.threadId}, 'thread.turn.start',
+        '2026-12-14T10:00:00.000Z', ${boundarySequence}, 'accepted', NULL
+      )
+    `;
+    const laterEvents = yield* Effect.gen(function* () {
+      const store = yield* ApplicationEvents.OrchestrationEventStore;
+      return yield* store.appendAgentEvents({
+        commandId: CommandId.make("cmd-app-future"),
+        events: [
+          {
+            id: EventId.make("evt-e3-future"),
+            threadId: input.threadId,
+            occurredAt: now,
+            type: "message.updated",
+            payload: {
+              id: MessageId.make("msg-future"),
+              threadId: input.threadId,
+              runId: null,
+              nodeId: null,
+              role: "user",
+              text: "Next turn event beyond boundary",
+              attachments: [],
+              streaming: false,
+              createdAt: now,
+              updatedAt: now,
+              createdBy: "user",
+              creationSource: "web",
+            },
+          },
+        ],
+      });
+    }).pipe(
+      Effect.provide(ApplicationEvents.layer),
+      Effect.provideService(SqlClient.SqlClient, input.sql),
+    );
+    return { boundarySequence, futureSequence: laterEvents[0]!.sequence };
+  });
+
+  it.live(
+    "preserves real bounded applicationEvents during regular replication and avoids next-turn rollout tearing while keeping locks free during network I/O",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "mesh-replica-e3-integrity-" });
+        const sourceStateDir = path.join(dir, "source-state");
+        const receiverStateDir = path.join(dir, "receiver-state");
+        const sourceCodexHome = path.join(dir, "source-codex");
+        const recoveryCodexHome = path.join(dir, "recovery-codex");
+        const sessionsDir = path.join(sourceCodexHome, "sessions", "2026", "12", "14");
+        yield* fs.makeDirectory(sessionsDir, { recursive: true });
+        const sourceRolloutPath = path.join(sessionsDir, rolloutFilenameAlpha);
+        const turn1Rollout = makeTurn1Rollout();
+        yield* fs.writeFileString(sourceRolloutPath, turn1Rollout);
+
+        const sqliteLayer = NodeSqliteClient.layer({
+          filename: path.join(dir, "orchestration.sqlite"),
+        });
+        const projectId = ProjectId.make("proj-e3-integrity");
+        const { boundarySequence } = yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* seedRealApplicationEvents({ sql, threadId: threadAlpha, projectId });
+        }).pipe(Effect.provide(sqliteLayer));
+
+        const receiverStore = yield* makeMeshSessionReplicaStore({
+          rootDir: receiverStateDir,
+          localEnvironmentId: envS2,
+          localRole: "compute",
+          encryptionKey: testKey,
+        });
+        const chunkStarted = yield* Deferred.make<void>();
+        const releaseChunk = yield* Deferred.make<void>();
+        let blockedFirstChunk = false;
+
+        const pausingTransport: MeshSessionReplicaTransport = {
+          sendChunk: (_target, frame) =>
+            Effect.gen(function* () {
+              if (!blockedFirstChunk) {
+                blockedFirstChunk = true;
+                yield* Deferred.succeed(chunkStarted, undefined);
+                yield* Deferred.await(releaseChunk);
+              }
+              return yield* receiverStore.receiveChunk(frame);
+            }),
+          sendT3History: (_target, record) => receiverStore.receiveT3History(record),
+        };
+
+        const threadManagementMock = {
+          getThreadRecords: (threadId: ThreadId) =>
+            threadId === threadAlpha
+              ? Effect.succeed({
+                  thread: {
+                    id: threadAlpha,
+                    projectId,
+                    title: "Coordinator Thread",
+                    deletedAt: null,
+                    branch: "mesh/e3",
+                    worktreePath: "/workspace/e3-wt",
+                  },
+                  runtimeRequests: [],
+                  subagents: [],
+                  checkpointScopes: [{ runId: RunId.make("run-e3-1"), cwd: "/workspace/e3-wt" }],
+                  runs: [
+                    {
+                      id: RunId.make("run-e3-1"),
+                      ordinal: 1,
+                      status: "completed" as const,
+                      providerInstanceId: MESH_CODEX.instanceId,
+                      modelSelection: { instanceId: MESH_CODEX.instanceId, model: "gpt-5.4" },
+                      providerThreadId: "pt-coord-1",
+                      completedAt: DateTime.makeUnsafe("2026-12-14T10:01:00.000Z"),
+                    },
+                  ],
+                  providerThreads: [
+                    {
+                      id: "pt-coord-1",
+                      providerInstanceId: MESH_CODEX.instanceId,
+                      nativeThreadRef: { nativeId: nativeIdAlpha },
+                    },
+                  ],
+                  messages: [
+                    {
+                      id: MessageId.make("msg-1"),
+                      role: "user" as const,
+                      text: "Replicate this completed turn",
+                      turnId: null,
+                      streaming: false,
+                      createdAt: DateTime.makeUnsafe("2026-12-14T10:00:00.000Z"),
+                      updatedAt: DateTime.makeUnsafe("2026-12-14T10:00:00.000Z"),
+                    },
+                  ],
+                })
+              : Effect.succeed(null),
+          getThreadSnapshot: (threadId: ThreadId) =>
+            threadId === threadAlpha
+              ? Effect.succeed({ id: threadAlpha, snapshotSequence: boundarySequence, projectId })
+              : Effect.succeed(null),
+        } as unknown as ThreadManagementService["Service"];
+
+        const providerRegistryMock = {
+          getInstance: (instanceId: string) =>
+            instanceId === MESH_CODEX.instanceId
+              ? Effect.succeed({
+                  enabled: true,
+                  workspaceTools: {
+                    codexHome: sourceCodexHome,
+                    nativeThreadPath: (nativeId: string) =>
+                      Effect.succeed(nativeId === nativeIdAlpha ? sourceRolloutPath : null),
+                  },
+                })
+              : Effect.succeed(null),
+        } as unknown as ProviderInstanceRegistry["Service"];
+
+        const peerLinksMock = {
+          enabled: Effect.succeed(true),
+          listStored: Effect.succeed([]),
+        } as unknown as PeerLinks["Service"];
+
+        const sourceBaseLayer = Layer.mergeAll(
+          NodeServices.layer,
+          testCryptoLayer,
+          sqliteLayer,
+          Layer.succeed(ServerConfig, {
+            stateDir: sourceStateDir,
+            secretsDir: path.join(sourceStateDir, "secrets"),
+          } as unknown as ServerConfig["Service"]),
+          Layer.succeed(ServerEnvironmentIdentity, {
+            getEnvironmentId: Effect.succeed(envLaptop),
+          } as unknown as ServerEnvironmentIdentity["Service"]),
+          Layer.succeed(ThreadManagementService, threadManagementMock),
+          Layer.succeed(ProviderInstanceRegistry, providerRegistryMock),
+          Layer.succeed(PeerLinks, peerLinksMock),
+          FetchHttpClient.layer,
+        );
+        const sourceSecretLayer = ServerSecretStoreModule.layer.pipe(
+          Layer.provideMerge(sourceBaseLayer),
+        );
+        const sourceCoordLayer = layerMeshSessionReplicaLive({
+          localRole: "compute",
+          chunkSizeBytes: 512,
+          transportOverride: pausingTransport,
+        }).pipe(Layer.provideMerge(sourceSecretLayer));
+
+        const candidates: ReadonlyArray<ReplicaCandidateNode> = [
+          {
+            environmentId: envS2,
+            role: "compute",
+            online: true,
+            fullAccess: true,
+            hasNativeProvider: true,
+            priority: 100,
+          },
+        ];
+
+        yield* Effect.gen(function* () {
+          const coordinator = yield* MeshSessionReplicaCoordinator;
+          const fiber = yield* Effect.forkChild(
+            coordinator.onCompletedTurn({
+              threadId: threadAlpha,
+              runId: RunId.make("run-e3-1"),
+              candidatesOverride: candidates,
+            }),
+          );
+          yield* Effect.gen(function* () {
+            yield* Deferred.await(chunkStarted);
+
+            const tornTurn2Rollout = turn1Rollout + makeTurn2Delta();
+            yield* fs.writeFileString(sourceRolloutPath, tornTurn2Rollout);
+
+            const concurrentLag = yield* coordinator
+              .getLagStatus(threadAlpha)
+              .pipe(Effect.timeoutOption("500 millis"));
+            expect(Option.isSome(concurrentLag)).toBe(true);
+
+            const concurrentCapture = yield* coordinator
+              .collectCompletedTurnSnapshot({
+                threadId: threadAlpha,
+                runId: RunId.make("run-e3-1"),
+              })
+              .pipe(Effect.timeoutOption("500 millis"));
+            expect(Option.isSome(concurrentCapture)).toBe(true);
+
+            yield* Deferred.succeed(releaseChunk, undefined);
+            const replicated = yield* Fiber.join(fiber);
+            expect(replicated.status).toBe("replicated");
+          }).pipe(Effect.ensuring(Deferred.succeed(releaseChunk, undefined)));
+        }).pipe(Effect.provide(sourceCoordLayer));
+
+        const recovered = yield* receiverStore.recoverReplica({
+          sourceEnvironmentId: envLaptop,
+          threadId: threadAlpha,
+          targetCodexHome: recoveryCodexHome,
+        });
+        expect(yield* fs.readFileString(recovered.rolloutPath)).toBe(turn1Rollout);
+        expect(recovered.t3History.applicationEvents).toBeDefined();
+        const decodedEvents = (recovered.t3History.applicationEvents ?? []).map((line) =>
+          decodeApplicationEvent(line),
+        );
+        expect(decodedEvents.map((event) => event.id)).toEqual([
+          EventId.make("evt-e3-1"),
+          EventId.make("evt-e3-2"),
+          EventId.make("evt-e3-3"),
+        ]);
+        expect(decodedEvents[0]?.type).toBe("thread.created");
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "never copies CODEX_HOME into workspaceBindings and resolves real project workspace roots instead",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "mesh-replica-e3-cwd-" });
+        const sourceStateDir = path.join(dir, "source-state");
+        const sourceCodexHome = path.join(dir, "source-codex");
+        const sessionsDir = path.join(sourceCodexHome, "sessions", "2026", "12", "14");
+        yield* fs.makeDirectory(sessionsDir, { recursive: true });
+        const sourceRolloutPath = path.join(sessionsDir, rolloutFilenameAlpha);
+        const rolloutWithCodexCwd =
+          [
+            JSON.stringify({
+              timestamp: "2026-12-14T10:00:00.000Z",
+              type: "session_meta",
+              payload: { id: nativeIdAlpha, cwd: sourceCodexHome },
+            }),
+            JSON.stringify({
+              timestamp: "2026-12-14T10:00:01.000Z",
+              type: "event_msg",
+              payload: { type: "turn_complete", turn_id: "turn-1" },
+            }),
+          ].join("\n") + "\n";
+        yield* fs.writeFileString(sourceRolloutPath, rolloutWithCodexCwd);
+
+        const sqliteLayer = NodeSqliteClient.layer({
+          filename: path.join(dir, "orchestration.sqlite"),
+        });
+        const primaryProjectId = ProjectId.make("proj-e3-primary");
+        const extraProjectId = ProjectId.make("proj-e3-extra");
+        const { boundarySequence } = yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          return yield* seedRealApplicationEvents({
+            sql,
+            threadId: threadAlpha,
+            projectId: primaryProjectId,
+          });
+        }).pipe(Effect.provide(sqliteLayer));
+
+        let projectRoots = new Map<ProjectId, string>();
+        let threadWorktreePath: string | null = null;
+        let checkpointScopeCwd: string | null = null;
+
+        const threadManagementMock = {
+          getThreadRecords: (threadId: ThreadId) =>
+            threadId === threadAlpha
+              ? Effect.succeed({
+                  thread: {
+                    id: threadAlpha,
+                    projectId: primaryProjectId,
+                    title: "No Worktree Thread",
+                    deletedAt: null,
+                    branch: null,
+                    worktreePath: threadWorktreePath,
+                    additionalWorkspaces: [{ environmentId: envLaptop, projectId: extraProjectId }],
+                  },
+                  runtimeRequests: [],
+                  subagents: [],
+                  checkpointScopes:
+                    checkpointScopeCwd === null
+                      ? []
+                      : [{ runId: RunId.make("run-cwd-1"), cwd: checkpointScopeCwd }],
+                  runs: [
+                    {
+                      id: RunId.make("run-cwd-1"),
+                      ordinal: 1,
+                      status: "completed" as const,
+                      providerInstanceId: MESH_CODEX.instanceId,
+                      modelSelection: { instanceId: MESH_CODEX.instanceId, model: "gpt-5.4" },
+                      providerThreadId: "pt-coord-1",
+                      completedAt: DateTime.makeUnsafe("2026-12-14T10:01:00.000Z"),
+                    },
+                  ],
+                  providerThreads: [
+                    {
+                      id: "pt-coord-1",
+                      providerInstanceId: MESH_CODEX.instanceId,
+                      nativeThreadRef: { nativeId: nativeIdAlpha },
+                    },
+                  ],
+                  messages: [],
+                })
+              : Effect.succeed(null),
+          getThreadSnapshot: (threadId: ThreadId) =>
+            threadId === threadAlpha
+              ? Effect.succeed({
+                  id: threadAlpha,
+                  snapshotSequence: boundarySequence,
+                  projectId: primaryProjectId,
+                })
+              : Effect.succeed(null),
+        } as unknown as ThreadManagementService["Service"];
+
+        const projectServiceMock = {
+          getById: (id: ProjectId) => {
+            const root = projectRoots.get(id);
+            return Effect.succeed(
+              root === undefined ? Option.none() : Option.some({ id, workspaceRoot: root }),
+            );
+          },
+        } as unknown as ProjectService["Service"];
+
+        const providerRegistryMock = {
+          getInstance: (instanceId: string) =>
+            instanceId === MESH_CODEX.instanceId
+              ? Effect.succeed({
+                  enabled: true,
+                  workspaceTools: {
+                    codexHome: sourceCodexHome,
+                    nativeThreadPath: (nativeId: string) =>
+                      Effect.succeed(nativeId === nativeIdAlpha ? sourceRolloutPath : null),
+                  },
+                })
+              : Effect.succeed(null),
+        } as unknown as ProviderInstanceRegistry["Service"];
+
+        const peerLinksMock = {
+          enabled: Effect.succeed(false),
+          listStored: Effect.succeed([]),
+        } as unknown as PeerLinks["Service"];
+
+        const sourceBaseLayer = Layer.mergeAll(
+          NodeServices.layer,
+          testCryptoLayer,
+          sqliteLayer,
+          Layer.succeed(ServerConfig, {
+            stateDir: sourceStateDir,
+            secretsDir: path.join(sourceStateDir, "secrets"),
+          } as unknown as ServerConfig["Service"]),
+          Layer.succeed(ServerEnvironmentIdentity, {
+            getEnvironmentId: Effect.succeed(envLaptop),
+          } as unknown as ServerEnvironmentIdentity["Service"]),
+          Layer.succeed(ThreadManagementService, threadManagementMock),
+          Layer.succeed(ProjectService, projectServiceMock),
+          Layer.succeed(ProviderInstanceRegistry, providerRegistryMock),
+          Layer.succeed(PeerLinks, peerLinksMock),
+          FetchHttpClient.layer,
+        );
+        const sourceSecretLayer = ServerSecretStoreModule.layer.pipe(
+          Layer.provideMerge(sourceBaseLayer),
+        );
+        const sourceCoordLayer = layerMeshSessionReplicaLive({
+          localRole: "compute",
+        }).pipe(Layer.provideMerge(sourceSecretLayer));
+
+        yield* Effect.gen(function* () {
+          const coordinator = yield* MeshSessionReplicaCoordinator;
+
+          const withoutProjectRoot = yield* coordinator.collectCompletedTurnSnapshot({
+            threadId: threadAlpha,
+            runId: RunId.make("run-cwd-1"),
+          });
+          expect(withoutProjectRoot.ok).toBe(true);
+          if (!withoutProjectRoot.ok) return;
+          expect(withoutProjectRoot.snapshot.t3History.workspaceBindings).toEqual([]);
+
+          threadWorktreePath = path.join(sourceCodexHome, "sessions");
+          checkpointScopeCwd = sourceCodexHome;
+          projectRoots = new Map([
+            [primaryProjectId, "/workspace/real-primary"],
+            [extraProjectId, "/workspace/real-extra"],
+          ]);
+          const withProjectRoots = yield* coordinator.collectCompletedTurnSnapshot({
+            threadId: threadAlpha,
+            runId: RunId.make("run-cwd-1"),
+          });
+          expect(withProjectRoots.ok).toBe(true);
+          if (!withProjectRoots.ok) return;
+          expect(withProjectRoots.snapshot.t3History.workspaceBindings).toEqual([
+            {
+              environmentId: envLaptop,
+              projectId: primaryProjectId,
+              cwd: "/workspace/real-primary",
+              isPrimary: true,
+            },
+            {
+              environmentId: envLaptop,
+              projectId: extraProjectId,
+              cwd: "/workspace/real-extra",
+              isPrimary: false,
+            },
+          ]);
+        }).pipe(Effect.provide(sourceCoordLayer));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });
