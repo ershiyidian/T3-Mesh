@@ -1990,11 +1990,13 @@ export const layerWsRpc = (
           ...liveReplicatedSources,
         ];
         const observedAt = yield* Clock.currentTimeMillis;
+        const trust = readKnownNodeTrustGuard(config.stateDir);
         return mergeMeshShellSnapshots(
           sources,
           observedAt,
           remote.unavailableEnvironments.filter((envId) => !liveReplicatedIds.has(envId)),
           offlineCachedSnapshots,
+          trust.caPublicKeyPem ? trust.clusterId : undefined,
         );
       });
 

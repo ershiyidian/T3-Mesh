@@ -5,6 +5,8 @@ import type {
   OrchestrationV2ShellSnapshot,
 } from "@t3tools/contracts";
 
+import { deriveLegacyLogicalThreadId } from "./MeshHomeQaArchive.ts";
+
 export interface OwnedShellSnapshot {
   readonly environmentId: EnvironmentId;
   readonly snapshot: OrchestrationV2ShellSnapshot;
@@ -16,6 +18,7 @@ export interface OwnedShellSnapshot {
  * (e.g. A:5+B:5 vs A:10+B:offline, or unavailable-only changes) never collide.
  */
 function computeMeshViewRevision(input: {
+  readonly clusterId?: string;
   readonly nodes: ReadonlyArray<{
     readonly environmentId: EnvironmentId;
     readonly snapshotSequence: number;
@@ -23,6 +26,7 @@ function computeMeshViewRevision(input: {
   readonly unavailableEnvironments: ReadonlyArray<EnvironmentId>;
 }): number {
   const canonical = JSON.stringify({
+    clusterId: input.clusterId,
     nodes: input.nodes.map((node) => [node.environmentId, node.snapshotSequence]),
     unavailable: input.unavailableEnvironments,
   });
@@ -39,6 +43,7 @@ export function mergeMeshShellSnapshots(
   observedAt: number,
   unavailableEnvironments: ReadonlyArray<EnvironmentId> = [],
   offlineCachedSnapshots: ReadonlyArray<OwnedShellSnapshot> = [],
+  clusterId?: string,
 ): MeshViewSnapshot {
   const byOwner = new Map<EnvironmentId, OwnedShellSnapshot>();
   for (const source of sources) {
@@ -77,11 +82,19 @@ export function mergeMeshShellSnapshots(
   );
   const normalizedUnavailable = [...unavailable].sort();
   const revision = computeMeshViewRevision({
+    ...(clusterId && { clusterId }),
     nodes,
     unavailableEnvironments: normalizedUnavailable,
   });
   return {
     revision,
+    ...(clusterId && {
+      threadAliases: threads.map((ref) => ({
+        clusterId,
+        logicalThreadId: deriveLegacyLogicalThreadId(ref.environmentId, ref.threadId),
+        legacyRefs: [ref],
+      })),
+    }),
     observedAt,
     nodes,
     unavailableEnvironments: normalizedUnavailable,

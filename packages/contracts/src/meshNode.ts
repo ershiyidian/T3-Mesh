@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-import { EnvironmentId, ProjectId, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, ProjectId, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ScopedProjectRef, ScopedThreadRef } from "./environment.ts";
 import { HostResourcesSnapshot } from "./resourceTelemetry.ts";
 import {
@@ -86,7 +86,15 @@ export const MeshViewNodeSnapshot = Schema.Struct({
 });
 export type MeshViewNodeSnapshot = typeof MeshViewNodeSnapshot.Type;
 
+export const MeshThreadAlias = Schema.Struct({
+  clusterId: TrimmedNonEmptyString,
+  logicalThreadId: ThreadId,
+  legacyRefs: Schema.Array(ScopedThreadRef),
+});
+export type MeshThreadAlias = typeof MeshThreadAlias.Type;
+
 export const MeshViewSnapshot = Schema.Struct({
+  threadAliases: Schema.optionalKey(Schema.Array(MeshThreadAlias)),
   revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   observedAt: Schema.Number,
   nodes: Schema.Array(MeshViewNodeSnapshot),

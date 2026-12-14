@@ -231,3 +231,7 @@ Codex environment registrations belong to one app-server connection. A reconnect
 ### Workspace rollback
 
 A Git checkpoint belongs to a scope, node, project and ordinal. Comparing snapshots catches edits from shell commands as well as patches. The coordinator keeps the batch index in SQLite so a service restart does not erase the association. Before restoring a changed workspace, compare its current files and Git history with the end of the turn. A failed comparison cannot establish that restoring is safe. Report it for that workspace and leave its files intact. Changes made concurrently within the turn cannot reliably be attributed to a particular writer.
+
+### Home archive
+
+The archive carries user messages, final answers and deletion markers. Streaming drafts, tool results, attachments and native transcripts stay out of the archive. An archive is suitable for reading a conversation but cannot resume a provider. Existing full-projection cache rows remain available to legacy readers and may be stale. Publication is serialized across reconnect and event notifications so an older flush cannot overwrite a newer outbox cursor.
