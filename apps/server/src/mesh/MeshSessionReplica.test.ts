@@ -3,18 +3,42 @@ import {
   CommandId,
   EnvironmentId,
   MESH_CODEX,
+  MessageId,
   ProjectId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as NodeCrypto from "node:crypto";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as SqlClient from "effect/sql/SqlClient";
 import { describe, expect, it } from "@effect/vitest";
+import { ServerConfig } from "../config.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { McpClientAuthenticator } from "../mcp/McpHttpServer.ts";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import {
+  LINK_EXPIRES_AT_HEADER,
+  MODE_LIMIT_HEADER,
+  type McpInvocationScope,
+} from "../mcp/McpInvocationContext.ts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
+import * as ServerSecretStoreModule from "../auth/ServerSecretStore.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+import { PeerLinks } from "../peer/PeerLinks.ts";
+import {
+  MESH_SESSION_REPLICA_STATUS_PATH,
   MeshSessionReplicaError,
   selectReplicaComputeTargets,
   type ReplicaBoundary,
@@ -24,10 +48,24 @@ import {
 } from "./MeshSessionReplicaProtocol.ts";
 import { inspectRolloutFile, sha256Hex } from "./MeshSessionReplicaRollout.ts";
 import {
+  layerMeshSessionReplicaHttp,
+  makePeerLinksReplicaTransport,
+} from "./MeshSessionReplicaHttp.ts";
+import {
+  MeshSessionReplicaCoordinator,
+  layerMeshSessionReplicaLive,
+} from "./MeshSessionReplicaRuntime.ts";
+import {
   makeMeshSessionReplicaService,
   type MeshSessionReplicaTransport,
 } from "./MeshSessionReplicaService.ts";
-import { makeMeshSessionReplicaStore } from "./MeshSessionReplicaStore.ts";
+import {
+  MESH_SESSION_REPLICA_ENCRYPTION_SECRET_NAME,
+  MeshSessionReplicaStore,
+  layerMeshSessionReplicaStore,
+  layerMeshSessionReplicaStoreLive,
+  makeMeshSessionReplicaStore,
+} from "./MeshSessionReplicaStore.ts";
 
 const envLaptop = EnvironmentId.make("env-laptop");
 const envS1 = EnvironmentId.make("env-s1");
@@ -38,6 +76,16 @@ const nativeIdAlpha = "11111111-2222-4333-8444-555555555555";
 const rolloutFilenameAlpha =
   "rollout-2026-12-14T10-00-00-11111111-2222-4333-8444-555555555555.jsonl";
 const testKey = NodeCrypto.createHash("sha256").update("mesh-session-replica-test-key").digest();
+const testCryptoLayer = NodePlatformCrypto.layer;
+const testPeerTransferSupportLayer = Layer.mergeAll(
+  Layer.succeed(McpSessionRegistry.McpSessionRegistry, {
+    resolve: () => Effect.void,
+  } as unknown as McpSessionRegistry.McpSessionRegistry["Service"]),
+  Layer.succeed(ServerSettingsService, {
+    managedPolicy: undefined,
+    getSettings: Effect.succeed({ linkedEnvironmentsEnabled: true }),
+  } as unknown as ServerSettingsService["Service"]),
+);
 
 function jsonl(records: ReadonlyArray<Record<string, unknown>>): string {
   return `${records.map((record) => JSON.stringify(record)).join("\n")}\n`;
@@ -745,12 +793,14 @@ describe("MeshSessionReplica (C1)", () => {
         );
         expect(Result.isFailure(failedAttempt)).toBe(true);
         expect(seenOffsetsRun1).toEqual([0, 256]);
-        const parts = (yield* fs.readDirectory(storeRoot, { recursive: true })).filter((name) =>
-          name.endsWith(".part"),
+        const stagedChunks = (yield* fs.readDirectory(storeRoot, { recursive: true })).filter(
+          (name) => name.endsWith(".enc") && name.includes("chunk-"),
         );
-        expect(parts).toHaveLength(1);
-        const part = yield* fs.readFile(path.join(storeRoot, parts[0]!));
-        expect(new TextDecoder().decode(part)).not.toContain("session_meta");
+        expect(stagedChunks.length).toBeGreaterThanOrEqual(1);
+        for (const rel of stagedChunks) {
+          const stagedChunk = yield* fs.readFile(path.join(storeRoot, rel));
+          expect(new TextDecoder().decode(stagedChunk)).not.toContain("session_meta");
+        }
 
         const lagAfterCrash = yield* senderBeforeCrash.getLagStatus(threadAlpha);
         expect(lagAfterCrash?.state).toBe("degraded");
@@ -1119,6 +1169,937 @@ describe("MeshSessionReplica (C1)", () => {
         expect(r2.mode).toBe("baseline");
         expect(r2.lag.state).toBe("caught_up");
         expect(r2.lag.replicatedRunOrdinal).toBe(2);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "stages each chunk independently without full-file rewrite and assembles cleanly on the final chunk",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "mesh-replica-chunk-staging-" });
+        const storeRoot = path.join(dir, "replica-store");
+        const store = yield* makeMeshSessionReplicaStore({
+          rootDir: storeRoot,
+          localEnvironmentId: envS2,
+          localRole: "compute",
+          encryptionKey: testKey,
+        });
+
+        const chunkSize = 128;
+        const payload = makeTurn1Rollout();
+        const payloadBytes = new TextEncoder().encode(payload);
+        expect(payloadBytes.byteLength).toBeGreaterThan(chunkSize * 4);
+        const totalChunks = Math.ceil(payloadBytes.byteLength / chunkSize);
+        const sha = sha256Hex(payloadBytes);
+        const b1: ReplicaBoundary = {
+          runId: RunId.make("run-staging-1"),
+          runOrdinal: 1,
+          eventSequence: 12,
+          completedAt: 1_765_700_600_000,
+        };
+
+        for (let i = 0; i < totalChunks - 1; i++) {
+          const offset = i * chunkSize;
+          const slice = payloadBytes.subarray(
+            offset,
+            Math.min(offset + chunkSize, payloadBytes.byteLength),
+          );
+          const ack = yield* store.receiveChunk({
+            version: 1,
+            transferId: "transfer-staging-1",
+            sourceEnvironmentId: envLaptop,
+            threadId: threadAlpha,
+            nativeThreadId: nativeIdAlpha,
+            rolloutFile: rolloutFilenameAlpha,
+            generation: 1,
+            mode: "baseline",
+            boundary: b1,
+            baseOffsetBytes: 0,
+            basePrefixSha256: sha256Hex(new Uint8Array(0)),
+            chunkOffsetBytes: offset,
+            chunkLengthBytes: slice.byteLength,
+            totalBytes: payloadBytes.byteLength,
+            finalSha256: sha,
+            chunkSha256: sha256Hex(slice),
+            isLastChunk: false,
+            dataBase64: Buffer.from(slice).toString("base64"),
+          });
+          expect(ack.status).toBe("need_chunk");
+        }
+
+        const stagedFiles = (yield* fs.readDirectory(storeRoot, { recursive: true })).filter(
+          (name) => name.endsWith(".enc") && name.includes("chunk-"),
+        );
+        expect(stagedFiles).toHaveLength(totalChunks - 1);
+        for (const rel of stagedFiles) {
+          const info = yield* fs.stat(path.join(storeRoot, rel));
+          expect(Number(info.size)).toBeLessThan(chunkSize + 128);
+        }
+
+        const lastOffset = (totalChunks - 1) * chunkSize;
+        const lastSlice = payloadBytes.subarray(lastOffset);
+        const finalAck = yield* store.receiveChunk({
+          version: 1,
+          transferId: "transfer-staging-1",
+          sourceEnvironmentId: envLaptop,
+          threadId: threadAlpha,
+          nativeThreadId: nativeIdAlpha,
+          rolloutFile: rolloutFilenameAlpha,
+          generation: 1,
+          mode: "baseline",
+          boundary: b1,
+          baseOffsetBytes: 0,
+          basePrefixSha256: sha256Hex(new Uint8Array(0)),
+          chunkOffsetBytes: lastOffset,
+          chunkLengthBytes: lastSlice.byteLength,
+          totalBytes: payloadBytes.byteLength,
+          finalSha256: sha,
+          chunkSha256: sha256Hex(lastSlice),
+          isLastChunk: true,
+          dataBase64: Buffer.from(lastSlice).toString("base64"),
+        });
+        expect(finalAck.status).toBe("staged_rollout");
+
+        const remainingChunks = (yield* fs.readDirectory(storeRoot, { recursive: true })).filter(
+          (name) => name.endsWith(".enc") && name.includes("chunk-"),
+        );
+        expect(remainingChunks).toHaveLength(0);
+
+        yield* store.receiveT3History(makeT3History(b1, 12));
+        const recovered = yield* store.recoverReplica({
+          sourceEnvironmentId: envLaptop,
+          threadId: threadAlpha,
+          targetCodexHome: path.join(dir, "recovered-codex"),
+        });
+        const recoveredContent = yield* fs.readFileString(recovered.rolloutPath);
+        expect(recoveredContent).toBe(payload);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "provisions and reuses ServerSecretStore encryption key via layerMeshSessionReplicaStoreLive and blocks Home role",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "mesh-replica-secret-store-" });
+        const stateDir = path.join(dir, "state");
+
+        const baseEnvLayer = Layer.mergeAll(
+          NodeServices.layer,
+          testCryptoLayer,
+          Layer.succeed(ServerConfig, {
+            stateDir,
+            secretsDir: path.join(stateDir, "secrets"),
+          } as unknown as ServerConfig["Service"]),
+          Layer.succeed(ServerEnvironmentIdentity, {
+            getEnvironmentId: Effect.succeed(envS2),
+          } as unknown as ServerEnvironmentIdentity["Service"]),
+        );
+        const secretLayer = ServerSecretStoreModule.layer.pipe(Layer.provideMerge(baseEnvLayer));
+        const liveStoreLayer = layerMeshSessionReplicaStoreLive({ localRole: "compute" }).pipe(
+          Layer.provideMerge(secretLayer),
+        );
+
+        const rolloutText = makeTurn1Rollout();
+        const rolloutBytes = new TextEncoder().encode(rolloutText);
+        const b1: ReplicaBoundary = {
+          runId: RunId.make("run-secret-1"),
+          runOrdinal: 1,
+          eventSequence: 8,
+          completedAt: 1_765_700_700_000,
+        };
+
+        const firstKeyHex = yield* Effect.gen(function* () {
+          const secretStore = yield* ServerSecretStoreModule.ServerSecretStore;
+          const store = yield* MeshSessionReplicaStore;
+          const ack = yield* store.receiveChunk({
+            version: 1,
+            transferId: "transfer-secret-1",
+            sourceEnvironmentId: envLaptop,
+            threadId: threadAlpha,
+            nativeThreadId: nativeIdAlpha,
+            rolloutFile: rolloutFilenameAlpha,
+            generation: 1,
+            mode: "baseline",
+            boundary: b1,
+            baseOffsetBytes: 0,
+            basePrefixSha256: sha256Hex(new Uint8Array(0)),
+            chunkOffsetBytes: 0,
+            chunkLengthBytes: rolloutBytes.byteLength,
+            totalBytes: rolloutBytes.byteLength,
+            finalSha256: sha256Hex(rolloutBytes),
+            chunkSha256: sha256Hex(rolloutBytes),
+            isLastChunk: true,
+            dataBase64: Buffer.from(rolloutBytes).toString("base64"),
+          });
+          expect(ack.status).toBe("staged_rollout");
+          yield* store.receiveT3History(makeT3History(b1, 2));
+          const keyBytes = yield* secretStore.get(MESH_SESSION_REPLICA_ENCRYPTION_SECRET_NAME);
+          expect(Option.isSome(keyBytes)).toBe(true);
+          return Buffer.from(Option.getOrThrow(keyBytes)).toString("hex");
+        }).pipe(Effect.provide(liveStoreLayer));
+
+        yield* Effect.gen(function* () {
+          const secretStore = yield* ServerSecretStoreModule.ServerSecretStore;
+          const store = yield* MeshSessionReplicaStore;
+          const keyBytes = yield* secretStore.get(MESH_SESSION_REPLICA_ENCRYPTION_SECRET_NAME);
+          expect(Buffer.from(Option.getOrThrow(keyBytes)).toString("hex")).toBe(firstKeyHex);
+          const recovered = yield* store.recoverReplica({
+            sourceEnvironmentId: envLaptop,
+            threadId: threadAlpha,
+            targetCodexHome: path.join(dir, "recovered-after-restart"),
+          });
+          expect(yield* fs.readFileString(recovered.rolloutPath)).toBe(rolloutText);
+        }).pipe(Effect.provide(liveStoreLayer));
+
+        const homeStoreLayer = layerMeshSessionReplicaStoreLive({ localRole: "home" }).pipe(
+          Layer.provideMerge(secretLayer),
+        );
+        yield* Effect.gen(function* () {
+          const homeStore = yield* MeshSessionReplicaStore;
+          expect(homeStore.isHomeRejected).toBe(true);
+          const ack = yield* homeStore.receiveChunk({
+            version: 1,
+            transferId: "transfer-home-deny",
+            sourceEnvironmentId: envLaptop,
+            threadId: threadAlpha,
+            nativeThreadId: nativeIdAlpha,
+            rolloutFile: rolloutFilenameAlpha,
+            generation: 1,
+            mode: "baseline",
+            boundary: b1,
+            baseOffsetBytes: 0,
+            basePrefixSha256: sha256Hex(new Uint8Array(0)),
+            chunkOffsetBytes: 0,
+            chunkLengthBytes: rolloutBytes.byteLength,
+            totalBytes: rolloutBytes.byteLength,
+            finalSha256: sha256Hex(rolloutBytes),
+            chunkSha256: sha256Hex(rolloutBytes),
+            isLastChunk: true,
+            dataBase64: Buffer.from(rolloutBytes).toString("base64"),
+          });
+          expect(ack.status).toBe("rejected_home");
+        }).pipe(Effect.provide(homeStoreLayer));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "serves standalone replica HTTP routes with PeerLinks auth, rejects Home/read-only/unlinked, and completes round-trip",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "mesh-replica-http-" });
+        const computeRoot = path.join(dir, "compute-store");
+        const homeRoot = path.join(dir, "home-store");
+        const sourceRollout = path.join(dir, rolloutFilenameAlpha);
+        const rolloutContent = makeTurn1Rollout();
+        yield* fs.writeFileString(sourceRollout, rolloutContent);
+
+        const authLayer = Layer.succeed(McpClientAuthenticator, {
+          authenticate: (request) => {
+            const authHeader = request.headers.authorization ?? "";
+            const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+            if (["tok-linked-full", "tok-linked-readonly", "tok-unlinked"].includes(token)) {
+              return Effect.succeed({
+                environmentId: envS2,
+                capabilities: new Set(),
+                issuedAt: 0,
+                requestNamespace: "replica",
+                thread: undefined,
+                client: {
+                  sessionId: "peer-session",
+                  label: "Laptop",
+                  linked: token !== "tok-unlinked",
+                  access: token === "tok-linked-readonly" ? "read-only" : "full-access",
+                  linkExpiresAt: DateTime.makeUnsafe("2027-01-01T00:00:00.000Z"),
+                },
+              } satisfies McpInvocationScope);
+            }
+            return Effect.undefined;
+          },
+        });
+
+        const computeWeb = HttpRouter.toWebHandler(
+          Layer.mergeAll(
+            layerMeshSessionReplicaHttp.pipe(
+              Layer.provide(
+                layerMeshSessionReplicaStore({
+                  rootDir: computeRoot,
+                  localEnvironmentId: envS2,
+                  localRole: "compute",
+                  encryptionKey: testKey,
+                }),
+              ),
+              Layer.provide(
+                Layer.succeed(ServerEnvironmentIdentity, {
+                  getEnvironmentId: Effect.succeed(envS2),
+                } as unknown as ServerEnvironmentIdentity["Service"]),
+              ),
+              Layer.provide(testPeerTransferSupportLayer),
+              Layer.provide(testCryptoLayer),
+              Layer.provide(authLayer),
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        );
+
+        const homeWeb = HttpRouter.toWebHandler(
+          Layer.mergeAll(
+            layerMeshSessionReplicaHttp.pipe(
+              Layer.provide(
+                layerMeshSessionReplicaStore({
+                  rootDir: homeRoot,
+                  localEnvironmentId: envHome,
+                  localRole: "home",
+                  encryptionKey: testKey,
+                }),
+              ),
+              Layer.provide(
+                Layer.succeed(ServerEnvironmentIdentity, {
+                  getEnvironmentId: Effect.succeed(envHome),
+                } as unknown as ServerEnvironmentIdentity["Service"]),
+              ),
+              Layer.provide(testPeerTransferSupportLayer),
+              Layer.provide(testCryptoLayer),
+              Layer.provide(authLayer),
+              Layer.provide(NodeServices.layer),
+            ),
+          ),
+        );
+
+        try {
+          const unauthRes = yield* Effect.promise(() =>
+            computeWeb.handler(new Request(`http://s2.local${MESH_SESSION_REPLICA_STATUS_PATH}`)),
+          );
+          expect(unauthRes.status).toBe(401);
+
+          const unlinkedRes = yield* Effect.promise(() =>
+            computeWeb.handler(
+              new Request(`http://s2.local${MESH_SESSION_REPLICA_STATUS_PATH}`, {
+                headers: {
+                  authorization: "Bearer tok-unlinked",
+                  [MODE_LIMIT_HEADER]: "full-access/default",
+                },
+              }),
+            ),
+          );
+          expect(unlinkedRes.status).toBe(403);
+
+          const readonlyRes = yield* Effect.promise(() =>
+            computeWeb.handler(
+              new Request(`http://s2.local${MESH_SESSION_REPLICA_STATUS_PATH}`, {
+                headers: {
+                  authorization: "Bearer tok-linked-readonly",
+                  [MODE_LIMIT_HEADER]: "full-access/default",
+                },
+              }),
+            ),
+          );
+          expect(readonlyRes.status).toBe(403);
+
+          const homeStatusRes = yield* Effect.promise(() =>
+            homeWeb.handler(
+              new Request(`http://home.local${MESH_SESSION_REPLICA_STATUS_PATH}`, {
+                headers: {
+                  authorization: "Bearer tok-linked-full",
+                  [MODE_LIMIT_HEADER]: "full-access/default",
+                },
+              }),
+            ),
+          );
+          expect(homeStatusRes.status).toBe(403);
+          const homeStatusBody = (yield* Effect.promise(() => homeStatusRes.json())) as {
+            isHomeRejected?: boolean;
+          };
+          expect(homeStatusBody.isHomeRejected).toBe(true);
+
+          const recordedOutcomes: Array<{ envId: string; outcome: string }> = [];
+          const recordedExpiries: Array<{ envId: string; expiresAt: string }> = [];
+
+          const peerLinksMock = {
+            get: (envId: EnvironmentId) =>
+              envId === envS2
+                ? Effect.succeedSome({
+                    environmentId: envS2,
+                    name: "Server 2",
+                    url: "http://s2.local",
+                    clientId: "peer-s2",
+                    access: "full-access" as const,
+                    linkedAt: "2026-12-14T00:00:00.000Z",
+                    expiresAt: null,
+                  })
+                : Effect.succeedNone,
+            resolve: (envId: EnvironmentId) =>
+              envId === envS2
+                ? Effect.succeed({ url: "http://s2.local", token: "tok-linked-full" })
+                : Effect.die("unknown peer"),
+            recordOutcome: (envId: EnvironmentId, outcome: { ok?: boolean; error?: string }) =>
+              Effect.sync(() => {
+                recordedOutcomes.push({
+                  envId,
+                  outcome: outcome.error ? outcome.error : "ok",
+                });
+              }),
+            recordExpiry: (envId: EnvironmentId, expiresAt: string) =>
+              Effect.sync(() => {
+                recordedExpiries.push({ envId, expiresAt });
+              }),
+          } as unknown as PeerLinks["Service"];
+
+          let misrouted = true;
+          let posted = 0;
+          const customFetch: typeof globalThis.fetch = async (input, init) => {
+            const req = input instanceof Request ? input : new Request(String(input), init);
+            if (req.method === "POST") posted++;
+            const res = await (misrouted ? homeWeb : computeWeb).handler(req);
+            const headers = new Headers(res.headers);
+            headers.set(LINK_EXPIRES_AT_HEADER, "2027-01-01T00:00:00.000Z");
+            return new Response(await res.arrayBuffer(), {
+              status: res.status,
+              headers,
+            });
+          };
+
+          const transport = yield* makePeerLinksReplicaTransport({
+            stateDir: dir,
+          }).pipe(
+            Effect.provide(
+              Layer.mergeAll(
+                Layer.succeed(PeerLinks, peerLinksMock),
+                FetchHttpClient.layer.pipe(
+                  Layer.provide(Layer.succeed(FetchHttpClient.Fetch, customFetch)),
+                ),
+              ),
+            ),
+          );
+
+          const sender = yield* makeMeshSessionReplicaService({
+            localEnvironmentId: envLaptop,
+            rootDir: path.join(dir, "sender"),
+            chunkSizeBytes: 384,
+            transport,
+          });
+
+          const b1: ReplicaBoundary = {
+            runId: RunId.make("run-http-1"),
+            runOrdinal: 1,
+            eventSequence: 10,
+            completedAt: 1_765_700_800_000,
+          };
+          const rejected = yield* Effect.result(
+            transport.sendT3History(envS2, makeT3History(b1, 5)),
+          );
+          expect(rejected._tag).toBe("Failure");
+          expect(posted).toBe(0);
+          misrouted = false;
+          const replicated = yield* sender.replicateCompletedTurn({
+            threadId: threadAlpha,
+            nativeThreadId: nativeIdAlpha,
+            rolloutFilePath: sourceRollout,
+            runStatus: "completed",
+            t3History: makeT3History(b1, 5),
+            candidates: [
+              {
+                environmentId: envS2,
+                role: "compute",
+                online: true,
+                fullAccess: true,
+                hasNativeProvider: true,
+                priority: 80,
+              },
+            ],
+          });
+          expect(replicated.status).toBe("replicated");
+          expect(
+            recordedOutcomes.some((entry) => entry.envId === envS2 && entry.outcome === "ok"),
+          ).toBe(true);
+          expect(recordedExpiries.some((entry) => entry.envId === envS2)).toBe(true);
+
+          const statusRes = yield* transport.queryStatus(envS2, {
+            sourceEnvironmentId: envLaptop,
+            threadId: threadAlpha,
+          });
+          expect(statusRes.isHomeRejected).toBe(false);
+          expect(statusRes.snapshot).not.toBeNull();
+          expect(statusRes.snapshot?.threadId).toBe(threadAlpha);
+          expect(statusRes.snapshot?.committedBoundary.runOrdinal).toBe(1);
+        } finally {
+          yield* Effect.promise(() => computeWeb.dispose());
+          yield* Effect.promise(() => homeWeb.dispose());
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "blocks PeerLinks transport before any network I/O for Home targets, revoked nodes, and read-only peers",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "mesh-replica-guard-" });
+        let fetchCalls = 0;
+        const countingFetch: typeof globalThis.fetch = async () => {
+          fetchCalls += 1;
+          return new Response("unexpected", { status: 500 });
+        };
+
+        const envReadOnly = EnvironmentId.make("env-readonly-compute");
+        const peerLinksMock = {
+          get: (envId: EnvironmentId) => {
+            if (envId === envHome) {
+              return Effect.succeedSome({
+                environmentId: envHome,
+                name: "Home",
+                url: "http://home.local",
+                clientId: "peer-home",
+                access: "full-access" as const,
+                linkedAt: "2026-12-14T00:00:00.000Z",
+                expiresAt: null,
+              });
+            }
+            if (envId === envS1) {
+              return Effect.succeedSome({
+                environmentId: envS1,
+                name: "Revoked S1",
+                url: "http://s1.local",
+                clientId: "peer-s1",
+                access: "full-access" as const,
+                linkedAt: "2026-12-14T00:00:00.000Z",
+                expiresAt: "1969-12-31T00:00:00.000Z",
+              });
+            }
+            if (envId === envReadOnly) {
+              return Effect.succeedSome({
+                environmentId: envReadOnly,
+                name: "RO Compute",
+                url: "http://ro.local",
+                clientId: "peer-ro",
+                access: "read-only" as const,
+                linkedAt: "2026-12-14T00:00:00.000Z",
+                expiresAt: null,
+              });
+            }
+            return Effect.succeedNone;
+          },
+          resolve: () => Effect.succeed({ url: "http://unused.local", token: "tok" }),
+          recordOutcome: () => Effect.void,
+          recordExpiry: () => Effect.void,
+        } as unknown as PeerLinks["Service"];
+
+        const transport = yield* makePeerLinksReplicaTransport({
+          stateDir: dir,
+          homeEnvironmentIds: [envHome],
+        }).pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(PeerLinks, peerLinksMock),
+              FetchHttpClient.layer.pipe(
+                Layer.provide(Layer.succeed(FetchHttpClient.Fetch, countingFetch)),
+              ),
+            ),
+          ),
+        );
+
+        const b1: ReplicaBoundary = {
+          runId: RunId.make("run-guard-1"),
+          runOrdinal: 1,
+          eventSequence: 1,
+          completedAt: 1_765_700_900_000,
+        };
+        const bytes = new TextEncoder().encode('{"type":"session_meta"}\n');
+        const frame: RolloutChunkFrame = {
+          version: 1,
+          transferId: "transfer-guard-1",
+          sourceEnvironmentId: envLaptop,
+          threadId: threadAlpha,
+          nativeThreadId: nativeIdAlpha,
+          rolloutFile: rolloutFilenameAlpha,
+          generation: 1,
+          mode: "baseline",
+          boundary: b1,
+          baseOffsetBytes: 0,
+          basePrefixSha256: sha256Hex(new Uint8Array(0)),
+          chunkOffsetBytes: 0,
+          chunkLengthBytes: bytes.byteLength,
+          totalBytes: bytes.byteLength,
+          finalSha256: sha256Hex(bytes),
+          chunkSha256: sha256Hex(bytes),
+          isLastChunk: true,
+          dataBase64: Buffer.from(bytes).toString("base64"),
+        };
+
+        const homeErr = yield* Effect.result(transport.sendChunk(envHome, frame));
+        expect(Result.isFailure(homeErr)).toBe(true);
+
+        const revokedErr = yield* Effect.result(transport.sendChunk(envS1, frame));
+        expect(Result.isFailure(revokedErr)).toBe(true);
+
+        const roErr = yield* Effect.result(transport.sendChunk(envReadOnly, frame));
+        expect(Result.isFailure(roErr)).toBe(true);
+
+        expect(fetchCalls).toBe(0);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "captures real completed-turn T3 history, SQLite command receipts, and rollout via MeshSessionReplicaCoordinator and recovers for C2",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "mesh-replica-coord-" });
+        const sourceStateDir = path.join(dir, "source-state");
+        const receiverStateDir = path.join(dir, "receiver-state");
+        const sourceCodexHome = path.join(dir, "source-codex");
+        const recoveryCodexHome = path.join(dir, "recovery-codex");
+        const sessionsDir = path.join(sourceCodexHome, "sessions", "2026", "12", "14");
+        yield* fs.makeDirectory(sessionsDir, { recursive: true });
+        const sourceRolloutPath = path.join(sessionsDir, rolloutFilenameAlpha);
+        const rolloutContent = makeTurn1Rollout();
+        yield* fs.writeFileString(sourceRolloutPath, rolloutContent);
+
+        const receiverAuthLayer = Layer.succeed(McpClientAuthenticator, {
+          authenticate: (request) => {
+            const authHeader = request.headers.authorization ?? "";
+            const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+            return token === "tok-coord-full"
+              ? Effect.succeed({
+                  environmentId: envS2,
+                  capabilities: new Set(),
+                  issuedAt: 0,
+                  requestNamespace: "replica",
+                  thread: undefined,
+                  client: {
+                    sessionId: "peer-laptop",
+                    label: "Laptop",
+                    linked: true,
+                    access: "full-access",
+                  },
+                } satisfies McpInvocationScope)
+              : Effect.undefined;
+          },
+        });
+
+        const receiverBaseLayer = Layer.mergeAll(
+          NodeServices.layer,
+          testCryptoLayer,
+          testPeerTransferSupportLayer,
+          Layer.succeed(ServerConfig, {
+            stateDir: receiverStateDir,
+            secretsDir: path.join(receiverStateDir, "secrets"),
+          } as unknown as ServerConfig["Service"]),
+          Layer.succeed(ServerEnvironmentIdentity, {
+            getEnvironmentId: Effect.succeed(envS2),
+          } as unknown as ServerEnvironmentIdentity["Service"]),
+          receiverAuthLayer,
+        );
+        const receiverSecretLayer = ServerSecretStoreModule.layer.pipe(
+          Layer.provideMerge(receiverBaseLayer),
+        );
+        const receiverStoreLayer = layerMeshSessionReplicaStoreLive({
+          localRole: "compute",
+        }).pipe(Layer.provideMerge(receiverSecretLayer));
+
+        const receiverWeb = HttpRouter.toWebHandler(
+          layerMeshSessionReplicaHttp.pipe(Layer.provide(receiverStoreLayer)),
+        );
+
+        try {
+          const sqliteLayer = NodeSqliteClient.layer({
+            filename: path.join(dir, "orchestration.sqlite"),
+          });
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              CREATE TABLE orchestration_command_receipts (
+                command_id TEXT PRIMARY KEY,
+                aggregate_kind TEXT NOT NULL,
+                aggregate_id TEXT NOT NULL,
+                command_type TEXT NOT NULL,
+                accepted_at TEXT NOT NULL,
+                result_sequence INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                error TEXT
+              )
+            `;
+            yield* sql`
+              INSERT INTO orchestration_command_receipts (
+                command_id, aggregate_kind, aggregate_id, command_type,
+                accepted_at, result_sequence, status, error
+              ) VALUES
+                ('cmd-coord-1', 'thread', ${threadAlpha}, 'thread.turn.start', '2026-12-14T10:00:00.000Z', 3, 'accepted', NULL),
+                ('cmd-coord-2', 'thread', ${threadAlpha}, 'thread.approval.respond', '2026-12-14T10:01:00.000Z', 7, 'rejected', 'expired')
+            `;
+          }).pipe(Effect.provide(sqliteLayer));
+
+          const threadManagementMock = {
+            getThreadRecords: (threadId: ThreadId) =>
+              threadId === threadAlpha
+                ? Effect.succeed({
+                    thread: {
+                      id: threadAlpha,
+                      projectId: ProjectId.make("proj-coord"),
+                      title: "Coordinator Thread",
+                      deletedAt: null,
+                      branch: "mesh/c1-replica",
+                      worktreePath: "/workspace/alpha-wt",
+                      workspaceBindings: [
+                        {
+                          environmentId: envLaptop,
+                          workspaceRoot: "/workspace/alpha",
+                          branch: "mesh/c1-replica",
+                          worktreePath: "/workspace/alpha-wt",
+                        },
+                      ],
+                    },
+                    runtimeRequests: [
+                      {
+                        id: "req-1",
+                        kind: "approval" as const,
+                        status: "pending" as const,
+                      },
+                    ],
+                    subagents: [],
+                    checkpointScopes: [
+                      {
+                        runId: RunId.make("run-coord-1"),
+                        cwd: "/workspace/alpha-wt",
+                      },
+                    ],
+                    runs: [
+                      {
+                        id: RunId.make("run-coord-0"),
+                        ordinal: 0,
+                        status: "running" as const,
+                        providerInstanceId: MESH_CODEX.instanceId,
+                        modelSelection: { instanceId: MESH_CODEX.instanceId, model: "gpt-5.4" },
+                        providerThreadId: "pt-coord-1",
+                        completedAt: null,
+                      },
+                      {
+                        id: RunId.make("run-coord-1"),
+                        ordinal: 1,
+                        status: "completed" as const,
+                        providerInstanceId: MESH_CODEX.instanceId,
+                        modelSelection: { instanceId: MESH_CODEX.instanceId, model: "gpt-5.4" },
+                        providerThreadId: "pt-coord-1",
+                        completedAt: DateTime.makeUnsafe("2026-12-14T10:01:00.000Z"),
+                      },
+                    ],
+                    providerThreads: [
+                      {
+                        id: "pt-coord-1",
+                        providerInstanceId: MESH_CODEX.instanceId,
+                        nativeThreadRef: { nativeId: nativeIdAlpha },
+                      },
+                    ],
+                    messages: [
+                      {
+                        id: MessageId.make("msg-1"),
+                        role: "user" as const,
+                        text: "Replicate this completed turn",
+                        turnId: null,
+                        streaming: false,
+                        createdAt: DateTime.makeUnsafe("2026-12-14T10:00:00.000Z"),
+                        updatedAt: DateTime.makeUnsafe("2026-12-14T10:00:00.000Z"),
+                        attachments: [
+                          {
+                            type: "image" as const,
+                            id: "att-1",
+                            name: "diagram.png",
+                            mimeType: "image/png",
+                            sizeBytes: 2048,
+                          },
+                        ],
+                      },
+                      {
+                        id: MessageId.make("msg-2"),
+                        role: "assistant" as const,
+                        text: "Turn completed and ready for replication.",
+                        turnId: null,
+                        streaming: false,
+                        createdAt: DateTime.makeUnsafe("2026-12-14T10:00:05.000Z"),
+                        updatedAt: DateTime.makeUnsafe("2026-12-14T10:00:05.000Z"),
+                      },
+                    ],
+                  })
+                : Effect.succeed(null),
+            getThreadSnapshot: (threadId: ThreadId) =>
+              threadId === threadAlpha
+                ? Effect.succeed({
+                    id: threadAlpha,
+                    projectId: ProjectId.make("proj-coord"),
+                    session: {
+                      providerName: "codex",
+                      providerSessionId: nativeIdAlpha,
+                      status: "ready",
+                    },
+                    pendingWork: {
+                      activeApprovals: [{ requestId: "req-1", status: "pending" }],
+                      activeUserInputs: [],
+                      queuedItems: [],
+                      activePlan: null,
+                      proposedPlans: [],
+                    },
+                  })
+                : Effect.succeed(null),
+          } as unknown as ThreadManagementService["Service"];
+
+          const providerRegistryMock = {
+            getInstance: (instanceId: string) =>
+              instanceId === MESH_CODEX.instanceId
+                ? Effect.succeed({
+                    enabled: true,
+                    workspaceTools: {
+                      codexHome: sourceCodexHome,
+                      nativeThreadPath: (nativeId: string) =>
+                        Effect.succeed(nativeId === nativeIdAlpha ? sourceRolloutPath : null),
+                    },
+                  })
+                : Effect.succeed(null),
+          } as unknown as ProviderInstanceRegistry["Service"];
+
+          const peerLinksMock = {
+            enabled: Effect.succeed(true),
+            listStored: Effect.succeed([
+              {
+                environmentId: envHome,
+                name: "Home",
+                url: "http://home.local",
+                clientId: "peer-home",
+                access: "full-access" as const,
+                linkedAt: "2026-12-14T00:00:00.000Z",
+                expiresAt: DateTime.makeUnsafe("2027-01-01T00:00:00.000Z"),
+                lastError: null,
+                lastErrorAt: null,
+              },
+              {
+                environmentId: envS2,
+                name: "Server 2",
+                url: "http://s2.local",
+                clientId: "peer-s2",
+                access: "full-access" as const,
+                linkedAt: "2026-12-14T00:00:00.000Z",
+                expiresAt: DateTime.makeUnsafe("2027-01-01T00:00:00.000Z"),
+                lastOkAt: "2026-12-14T09:59:00.000Z",
+                lastError: null,
+                lastErrorAt: null,
+              },
+            ]),
+            get: (envId: EnvironmentId) =>
+              envId === envS2
+                ? Effect.succeedSome({
+                    environmentId: envS2,
+                    name: "Server 2",
+                    url: "http://s2.local",
+                    clientId: "peer-s2",
+                    access: "full-access" as const,
+                    linkedAt: "2026-12-14T00:00:00.000Z",
+                    expiresAt: null,
+                  })
+                : Effect.succeedNone,
+            resolve: (envId: EnvironmentId) =>
+              envId === envS2
+                ? Effect.succeed({ url: "http://s2.local", token: "tok-coord-full" })
+                : Effect.die("unknown peer"),
+            recordOutcome: () => Effect.void,
+            recordExpiry: () => Effect.void,
+          } as unknown as PeerLinks["Service"];
+
+          const customFetch: typeof globalThis.fetch = async (input, init) => {
+            const req = input instanceof Request ? input : new Request(String(input), init);
+            return receiverWeb.handler(req);
+          };
+
+          const sourceBaseLayer = Layer.mergeAll(
+            NodeServices.layer,
+            testCryptoLayer,
+            sqliteLayer,
+            Layer.succeed(ServerConfig, {
+              stateDir: sourceStateDir,
+              secretsDir: path.join(sourceStateDir, "secrets"),
+            } as unknown as ServerConfig["Service"]),
+            Layer.succeed(ServerEnvironmentIdentity, {
+              getEnvironmentId: Effect.succeed(envLaptop),
+            } as unknown as ServerEnvironmentIdentity["Service"]),
+            Layer.succeed(ThreadManagementService, threadManagementMock),
+            Layer.succeed(ProviderInstanceRegistry, providerRegistryMock),
+            Layer.succeed(PeerLinks, peerLinksMock),
+            FetchHttpClient.layer.pipe(
+              Layer.provide(Layer.succeed(FetchHttpClient.Fetch, customFetch)),
+            ),
+          );
+          const sourceSecretLayer = ServerSecretStoreModule.layer.pipe(
+            Layer.provideMerge(sourceBaseLayer),
+          );
+          const sourceCoordLayer = layerMeshSessionReplicaLive({
+            localRole: "compute",
+            chunkSizeBytes: 512,
+            homeEnvironmentIds: [envHome],
+          }).pipe(Layer.provideMerge(sourceSecretLayer));
+
+          yield* Effect.gen(function* () {
+            const coordinator = yield* MeshSessionReplicaCoordinator;
+            const runningResult = yield* coordinator.onCompletedTurn({
+              threadId: threadAlpha,
+              runId: RunId.make("run-coord-0"),
+            });
+            expect(runningResult.status).toBe("skipped");
+
+            const hookResult = yield* coordinator.onCompletedTurn({
+              threadId: threadAlpha,
+              runId: RunId.make("run-coord-1"),
+            });
+            expect(hookResult.status).toBe("replicated");
+            if (hookResult.status !== "replicated") return;
+            expect(hookResult.targetEnvironmentId).toBe(envS2);
+          }).pipe(Effect.provide(sourceCoordLayer));
+
+          const receiverCoordLayer = layerMeshSessionReplicaLive({
+            localRole: "compute",
+            homeEnvironmentIds: [envHome],
+          }).pipe(
+            Layer.provideMerge(
+              Layer.mergeAll(
+                receiverSecretLayer,
+                Layer.succeed(PeerLinks, peerLinksMock),
+                Layer.succeed(ThreadManagementService, threadManagementMock),
+                Layer.succeed(ProviderInstanceRegistry, providerRegistryMock),
+                FetchHttpClient.layer.pipe(
+                  Layer.provide(Layer.succeed(FetchHttpClient.Fetch, customFetch)),
+                ),
+              ),
+            ),
+          );
+
+          yield* Effect.gen(function* () {
+            const receiverCoord = yield* MeshSessionReplicaCoordinator;
+            const recovered = yield* receiverCoord.recoverReplicaForContinuation({
+              sourceEnvironmentId: envLaptop,
+              threadId: threadAlpha,
+              targetCodexHome: recoveryCodexHome,
+            });
+            expect(yield* fs.readFileString(recovered.rolloutPath)).toBe(rolloutContent);
+            expect(recovered.t3History.messages).toHaveLength(2);
+            expect(recovered.t3History.attachmentDependencies).toHaveLength(1);
+            expect(recovered.t3History.attachmentDependencies[0]?.mediaId).toBe("att-1");
+            expect(recovered.t3History.commandReceipts).toHaveLength(2);
+            expect(recovered.t3History.commandReceipts[0]?.commandId).toBe(
+              CommandId.make("cmd-coord-1"),
+            );
+            expect(recovered.t3History.commandReceipts[1]?.status).toBe("rejected");
+            expect(recovered.t3History.pendingWork).toHaveLength(1);
+            expect(recovered.t3History.pendingWork[0]?.id).toBe("req-1");
+            expect(recovered.t3History.pendingWork[0]?.kind).toBe("approval");
+            expect(recovered.t3History.workspaceBindings).toHaveLength(1);
+            expect(recovered.t3History.workspaceBindings[0]?.isPrimary).toBe(true);
+          }).pipe(Effect.provide(receiverCoordLayer));
+        } finally {
+          yield* Effect.promise(() => receiverWeb.dispose());
+        }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

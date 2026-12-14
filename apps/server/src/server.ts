@@ -126,6 +126,9 @@ import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts
 import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
 import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts";
 import * as ProviderInstallation from "./provider/providerInstallation.ts";
+import * as MeshSessionReplicaHttp from "./mesh/MeshSessionReplicaHttp.ts";
+import * as MeshSessionReplicaRuntime from "./mesh/MeshSessionReplicaRuntime.ts";
+import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as MeshExecutionHost from "./mesh/MeshExecutionHost.ts";
 import * as MeshExecutionTargets from "./mesh/MeshExecutionTargets.ts";
 import * as CodexExecServer from "./provider/CodexExecServer.ts";
@@ -922,6 +925,32 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ProjectionStoreV2.layer),
   ),
   WorkspaceTransferHttp.layer.pipe(Layer.provide(McpOAuth.layerMcpClientAuthenticator)),
+  Layer.merge(
+    MeshSessionReplicaHttp.layer.pipe(Layer.provide(McpOAuth.layerMcpClientAuthenticator)),
+    Layer.effectDiscard(
+      Effect.gen(function* () {
+        const coordinator = yield* MeshSessionReplicaRuntime.MeshSessionReplicaCoordinator;
+        if (coordinator.isHomeRejected) return;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        yield* threads.streamDomainEvents.pipe(
+          Stream.runForEach((event) =>
+            event.type === "run.updated" && event.payload.status === "completed"
+              ? coordinator
+                  .onCompletedTurn({ threadId: event.threadId, runId: event.payload.id })
+                  .pipe(
+                    Effect.catchCause(() =>
+                      Effect.logWarning("Session replica could not be updated", {
+                        threadId: event.threadId,
+                      }),
+                    ),
+                  )
+              : Effect.void,
+          ),
+          Effect.forkScoped,
+        );
+      }),
+    ),
+  ).pipe(Layer.provide(MeshSessionReplicaRuntime.layerMeshSessionReplicaLive())),
   MeshContinuationHttp.uploadLayer.pipe(Layer.provide(McpOAuth.layerMcpClientAuthenticator)),
   Layer.effectDiscard(
     MeshCheckpointBackups.MeshCheckpointBackups.pipe(Effect.flatMap((backups) => backups.start)),

@@ -10,18 +10,21 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
   boundariesEqual,
   compareBoundaries,
   isHomeEnvironment,
   MeshSessionReplicaError,
   ReplicaBoundary,
+  ReplicaNodeRole,
   ReplicaT3HistoryRecord,
   RolloutFileName,
   Sha256Hex,
   type NativeThreadId,
   type ReplicaAck,
-  type ReplicaNodeRole,
   type RolloutChunkFrame,
 } from "./MeshSessionReplicaProtocol.ts";
 import {
@@ -31,9 +34,13 @@ import {
   type RolloutNativeSummary,
 } from "./MeshSessionReplicaRollout.ts";
 
+export const MESH_SESSION_REPLICA_ENCRYPTION_SECRET_NAME = "mesh-session-replica-encryption";
+export const MESH_SESSION_REPLICA_DIR_NAME = "mesh-session-replicas";
+
 const NONCE_BYTES = 12;
 const TAG_BYTES = 16;
 const CIPHER = "aes-256-gcm";
+const matchReplicaNodeRole = Schema.is(ReplicaNodeRole);
 
 const PendingRolloutMeta = Schema.Struct({
   nativeThreadId: Schema.String,
@@ -68,6 +75,12 @@ const PersistedReplicaThreadState = Schema.Struct({
 });
 type PersistedReplicaThreadState = typeof PersistedReplicaThreadState.Type;
 
+const TransferChunkEntry = Schema.Struct({
+  offset: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  length: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+type TransferChunkEntry = typeof TransferChunkEntry.Type;
+
 const TransferStageMeta = Schema.Struct({
   transferId: Schema.String,
   generation: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
@@ -78,6 +91,7 @@ const TransferStageMeta = Schema.Struct({
   totalBytes: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   finalSha256: Sha256Hex,
   receivedBytes: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  chunks: Schema.Array(TransferChunkEntry),
 });
 type TransferStageMeta = typeof TransferStageMeta.Type;
 
@@ -150,12 +164,79 @@ function makeAck(
   };
 }
 
+function toStoredSnapshot(state: PersistedReplicaThreadState): StoredReplicaSnapshot | null {
+  if (state.committed === null) return null;
+  return {
+    sourceEnvironmentId: state.sourceEnvironmentId as EnvironmentId,
+    threadId: state.threadId as ThreadId,
+    nativeThreadId: state.committed.nativeThreadId as NativeThreadId,
+    rolloutFile: state.committed.rolloutFile,
+    generation: state.committed.generation,
+    committedBoundary: state.committed.boundary,
+    committedRolloutBytes: state.committed.totalBytes,
+    committedRolloutSha256: state.committed.sha256,
+    committedAt: state.committed.committedAt,
+    t3History: state.committed.t3History,
+    hasPendingRollout: state.pendingRollout !== null,
+    hasPendingHistory: state.pendingHistory !== null,
+  };
+}
+
+export function resolveLocalReplicaNodeRole(options?: {
+  readonly localRole?: ReplicaNodeRole;
+  readonly isHomeNode?: boolean;
+}): { readonly localRole: ReplicaNodeRole; readonly isHomeNode: boolean } {
+  const envHomeFlag = process.env.T3_MESH_HOME_NODE?.trim().toLowerCase();
+  const envIsHome = envHomeFlag === "1" || envHomeFlag === "true" || envHomeFlag === "yes";
+  const envRoleRaw = process.env.T3_MESH_NODE_ROLE?.trim().toLowerCase();
+  const envRole: ReplicaNodeRole | undefined =
+    envRoleRaw !== undefined && matchReplicaNodeRole(envRoleRaw) ? envRoleRaw : undefined;
+  const isHomeNode =
+    options?.isHomeNode ?? (envIsHome || options?.localRole === "home" || envRole === "home");
+  const localRole: ReplicaNodeRole =
+    options?.localRole ?? (isHomeNode ? "home" : (envRole ?? "compute"));
+  return { localRole, isHomeNode };
+}
+
+export const resolveReplicaEncryptionKey = Effect.fn(
+  "MeshSessionReplicaStore.resolveEncryptionKey",
+)(function* (secretName: string = MESH_SESSION_REPLICA_ENCRYPTION_SECRET_NAME) {
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const key = yield* secrets.getOrCreateRandom(secretName, 32).pipe(
+    Effect.mapError(
+      (cause) =>
+        new MeshSessionReplicaError({
+          stage: "store",
+          reason: `Could not load replica encryption key ${secretName} from ServerSecretStore.`,
+          cause,
+        }),
+    ),
+  );
+  if (key.byteLength !== 32) {
+    return yield* new MeshSessionReplicaError({
+      stage: "store",
+      reason: `Replica encryption key ${secretName} must be 32 bytes.`,
+    });
+  }
+  return key;
+});
+
 export interface MeshSessionReplicaStoreConfig {
   readonly rootDir: string;
   readonly localEnvironmentId: EnvironmentId;
   readonly localRole: ReplicaNodeRole;
   readonly isHomeNode?: boolean;
+  readonly homeEnvironmentIds?: ReadonlySet<EnvironmentId> | ReadonlyArray<EnvironmentId>;
   readonly encryptionKey: Uint8Array;
+}
+
+export interface MeshSessionReplicaStoreLiveOptions {
+  readonly rootDir?: string;
+  readonly localRole?: ReplicaNodeRole;
+  readonly isHomeNode?: boolean;
+  readonly homeEnvironmentIds?: ReadonlySet<EnvironmentId> | ReadonlyArray<EnvironmentId>;
+  readonly secretName?: string;
+  readonly encryptionKey?: Uint8Array;
 }
 
 export interface StoredReplicaSnapshot {
@@ -196,21 +277,22 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
     environmentId: config.localEnvironmentId,
     role: config.localRole,
     ...(config.isHomeNode === undefined ? {} : { isHome: config.isHomeNode }),
+    ...(config.homeEnvironmentIds === undefined
+      ? {}
+      : { homeEnvironmentIds: config.homeEnvironmentIds }),
   });
 
+  const replicasRootDir = path.join(config.rootDir, "replicas");
   const threadDir = (sourceEnvironmentId: EnvironmentId, threadId: ThreadId) =>
-    path.join(
-      config.rootDir,
-      "replicas",
-      sanitizeSegment(sourceEnvironmentId),
-      sanitizeSegment(threadId),
-    );
+    path.join(replicasRootDir, sanitizeSegment(sourceEnvironmentId), sanitizeSegment(threadId));
   const statePath = (dir: string) => path.join(dir, "state.enc");
   const replicaBlobPath = (dir: string, hash: string) => path.join(dir, hash + ".enc");
-  const transferPartPath = (dir: string, transferId: string) =>
-    path.join(dir, "staging", `${sanitizeSegment(transferId)}.part`);
+  const transferStageDir = (dir: string, transferId: string) =>
+    path.join(dir, "staging", sanitizeSegment(transferId));
+  const transferChunkPath = (dir: string, transferId: string, offset: number) =>
+    path.join(transferStageDir(dir, transferId), `chunk-${offset}.enc`);
   const transferMetaPath = (dir: string, transferId: string) =>
-    path.join(dir, "staging", `${sanitizeSegment(transferId)}.meta.json`);
+    path.join(transferStageDir(dir, transferId), "meta.json");
 
   const writeFileAtomic = Effect.fnUntraced(function* (
     targetPath: string,
@@ -252,12 +334,7 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
     );
   });
 
-  const loadThreadState = Effect.fnUntraced(function* (
-    sourceEnvironmentId: EnvironmentId,
-    threadId: ThreadId,
-  ) {
-    const dir = threadDir(sourceEnvironmentId, threadId);
-    const file = statePath(dir);
+  const loadStateFromFile = Effect.fnUntraced(function* (file: string, threadId?: ThreadId) {
     const exists = yield* fs.exists(file).pipe(Effect.orElseSucceed(() => false));
     if (!exists) return null;
     const encryptedState = yield* fs.readFile(file).pipe(
@@ -266,7 +343,7 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
           new MeshSessionReplicaError({
             stage: "store",
             reason: "Could not read persisted replica thread state.",
-            threadId,
+            ...(threadId === undefined ? {} : { threadId }),
             cause,
           }),
       ),
@@ -278,11 +355,19 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
           new MeshSessionReplicaError({
             stage: "store",
             reason: "Persisted replica thread state is invalid.",
-            threadId,
+            ...(threadId === undefined ? {} : { threadId }),
             cause,
           }),
       ),
     );
+  });
+
+  const loadThreadState = Effect.fnUntraced(function* (
+    sourceEnvironmentId: EnvironmentId,
+    threadId: ThreadId,
+  ) {
+    const dir = threadDir(sourceEnvironmentId, threadId);
+    return yield* loadStateFromFile(statePath(dir), threadId);
   });
 
   const saveThreadState = Effect.fnUntraced(function* (
@@ -352,8 +437,40 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
   });
 
   const cleanupTransferStage = Effect.fnUntraced(function* (dir: string, transferId: string) {
-    yield* fs.remove(transferPartPath(dir, transferId)).pipe(Effect.ignore);
-    yield* fs.remove(transferMetaPath(dir, transferId)).pipe(Effect.ignore);
+    yield* fs
+      .remove(transferStageDir(dir, transferId), { recursive: true, force: true })
+      .pipe(Effect.ignore);
+  });
+
+  const assembleStagedChunks = Effect.fnUntraced(function* (
+    dir: string,
+    transferId: string,
+    chunks: ReadonlyArray<TransferChunkEntry>,
+    totalStagedBytes: number,
+  ) {
+    const combined = new Uint8Array(totalStagedBytes);
+    for (const entry of chunks) {
+      if (entry.length === 0) continue;
+      const chunkFile = transferChunkPath(dir, transferId, entry.offset);
+      const encryptedResult = yield* Effect.result(fs.readFile(chunkFile));
+      if (Result.isFailure(encryptedResult)) {
+        return null;
+      }
+      const decryptedResult = yield* Effect.result(
+        decryptBytes(encryptedResult.success, config.encryptionKey),
+      );
+      if (Result.isFailure(decryptedResult)) {
+        return null;
+      }
+      if (
+        decryptedResult.success.byteLength !== entry.length ||
+        entry.offset + entry.length > totalStagedBytes
+      ) {
+        return null;
+      }
+      combined.set(decryptedResult.success, entry.offset);
+    }
+    return combined;
   });
 
   const receiveChunk = Effect.fn("MeshSessionReplicaStore.receiveChunk")(function* (
@@ -419,7 +536,6 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
     }
 
     const dir = threadDir(frame.sourceEnvironmentId, frame.threadId);
-    const partFile = transferPartPath(dir, frame.transferId);
     const metaFile = transferMetaPath(dir, frame.transferId);
     const metaExists = yield* fs.exists(metaFile).pipe(Effect.orElseSucceed(() => false));
     let stageMeta: TransferStageMeta | null = null;
@@ -430,20 +546,22 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
         stageMeta = decoded.value;
       }
     }
-    const existingPartBytes =
-      stageMeta !== null && (yield* fs.exists(partFile).pipe(Effect.orElseSucceed(() => false)))
-        ? yield* fs.readFile(partFile).pipe(
-            Effect.flatMap((bytes) => decryptBytes(bytes, config.encryptionKey)),
-            Effect.orElseSucceed(() => new Uint8Array(0)),
-          )
-        : new Uint8Array(0);
-    const stagedReceived =
+
+    const metaMatches =
       stageMeta !== null &&
       stageMeta.generation === frame.generation &&
-      stageMeta.finalSha256 === frame.finalSha256 &&
-      existingPartBytes.byteLength === stageMeta.receivedBytes
-        ? stageMeta.receivedBytes
-        : 0;
+      stageMeta.mode === frame.mode &&
+      stageMeta.rolloutFile === frame.rolloutFile &&
+      stageMeta.finalSha256 === frame.finalSha256;
+
+    if (stageMeta !== null && !metaMatches) {
+      yield* cleanupTransferStage(dir, frame.transferId);
+      stageMeta = null;
+    }
+
+    let stagedReceived = metaMatches && stageMeta !== null ? stageMeta.receivedBytes : 0;
+    const stagedChunks: Array<TransferChunkEntry> =
+      metaMatches && stageMeta !== null ? [...stageMeta.chunks] : [];
 
     if (frame.mode === "delta") {
       const committed = currentState.committed;
@@ -474,27 +592,37 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
       });
     }
 
-    let combinedStageBytes = existingPartBytes.subarray(0, stagedReceived);
+    if (frame.chunkOffsetBytes < stagedReceived) {
+      if (frame.chunkOffsetBytes + chunkBytes.byteLength <= stagedReceived && !frame.isLastChunk) {
+        return makeAck(currentState, {
+          accepted: true,
+          status: "need_chunk",
+          generation: frame.generation,
+          receivedBytes: stagedReceived,
+        });
+      }
+      if (frame.chunkOffsetBytes + chunkBytes.byteLength > stagedReceived) {
+        return makeAck(currentState, {
+          accepted: false,
+          status: "need_chunk",
+          generation: frame.generation,
+          receivedBytes: stagedReceived,
+          reason: "Incoming chunk overlaps staged transfer progress.",
+        });
+      }
+    }
+
     if (frame.chunkOffsetBytes === stagedReceived && chunkBytes.byteLength > 0) {
-      const nextBytes = new Uint8Array(stagedReceived + chunkBytes.byteLength);
-      nextBytes.set(combinedStageBytes, 0);
-      nextBytes.set(chunkBytes, stagedReceived);
-      combinedStageBytes = nextBytes;
       yield* writeFileAtomic(
-        partFile,
-        encryptBytes(combinedStageBytes, config.encryptionKey),
+        transferChunkPath(dir, frame.transferId, frame.chunkOffsetBytes),
+        encryptBytes(chunkBytes, config.encryptionKey),
         "receive",
       );
-    } else if (
-      frame.chunkOffsetBytes + chunkBytes.byteLength < stagedReceived &&
-      !frame.isLastChunk
-    ) {
-      return makeAck(currentState, {
-        accepted: true,
-        status: "need_chunk",
-        generation: frame.generation,
-        receivedBytes: stagedReceived,
+      stagedChunks.push({
+        offset: frame.chunkOffsetBytes,
+        length: chunkBytes.byteLength,
       });
+      stagedReceived += chunkBytes.byteLength;
     }
 
     const nextStageMeta: TransferStageMeta = {
@@ -506,7 +634,8 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
       basePrefixSha256: frame.basePrefixSha256,
       totalBytes: frame.totalBytes,
       finalSha256: frame.finalSha256,
-      receivedBytes: combinedStageBytes.byteLength,
+      receivedBytes: stagedReceived,
+      chunks: stagedChunks,
     };
     const encodedMeta = yield* encodeTransferMeta(nextStageMeta).pipe(
       Effect.mapError(
@@ -526,7 +655,24 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
         accepted: true,
         status: "need_chunk",
         generation: frame.generation,
-        receivedBytes: combinedStageBytes.byteLength,
+        receivedBytes: stagedReceived,
+      });
+    }
+
+    const combinedStageBytes = yield* assembleStagedChunks(
+      dir,
+      frame.transferId,
+      stagedChunks,
+      stagedReceived,
+    );
+    if (combinedStageBytes === null) {
+      yield* cleanupTransferStage(dir, frame.transferId);
+      return makeAck(currentState, {
+        accepted: false,
+        status: "need_chunk",
+        generation: frame.generation,
+        receivedBytes: 0,
+        reason: "Staged rollout chunk is missing or corrupted.",
       });
     }
 
@@ -540,17 +686,19 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
           status: "need_baseline",
           generation: frame.generation,
         });
-      const committedEnc = yield* fs.readFile(replicaBlobPath(dir, currentState.committed.sha256)).pipe(
-        Effect.mapError(
-          (cause) =>
-            new MeshSessionReplicaError({
-              stage: "receive",
-              reason: "Could not read committed rollout base for delta assembly.",
-              threadId: frame.threadId,
-              cause,
-            }),
-        ),
-      );
+      const committedEnc = yield* fs
+        .readFile(replicaBlobPath(dir, currentState.committed.sha256))
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new MeshSessionReplicaError({
+                stage: "receive",
+                reason: "Could not read committed rollout base for delta assembly.",
+                threadId: frame.threadId,
+                cause,
+              }),
+          ),
+        );
       const committedPlain = yield* decryptBytes(committedEnc, config.encryptionKey);
       if (
         committedPlain.byteLength !== frame.baseOffsetBytes ||
@@ -687,22 +835,48 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
     threadId: ThreadId,
   ) {
     const state = yield* loadThreadState(sourceEnvironmentId, threadId);
-    if (state === null || state.committed === null) return null;
-    return {
-      sourceEnvironmentId,
-      threadId,
-      nativeThreadId: state.committed.nativeThreadId as NativeThreadId,
-      rolloutFile: state.committed.rolloutFile,
-      generation: state.committed.generation,
-      committedBoundary: state.committed.boundary,
-      committedRolloutBytes: state.committed.totalBytes,
-      committedRolloutSha256: state.committed.sha256,
-      committedAt: state.committed.committedAt,
-      t3History: state.committed.t3History,
-      hasPendingRollout: state.pendingRollout !== null,
-      hasPendingHistory: state.pendingHistory !== null,
-    } satisfies StoredReplicaSnapshot;
+    if (state === null) return null;
+    return toStoredSnapshot(state);
   }, mutex.withPermit);
+
+  const listSnapshots = Effect.fn("MeshSessionReplicaStore.listSnapshots")(function* () {
+    const rootExists = yield* fs.exists(replicasRootDir).pipe(Effect.orElseSucceed(() => false));
+    if (!rootExists) return [] as ReadonlyArray<StoredReplicaSnapshot>;
+    const envEntries = yield* fs
+      .readDirectory(replicasRootDir)
+      .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+    const snapshots: Array<StoredReplicaSnapshot> = [];
+    for (const envEntry of envEntries) {
+      const envDir = path.join(replicasRootDir, envEntry);
+      const threadEntries = yield* fs
+        .readDirectory(envDir)
+        .pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<string>));
+      for (const threadEntry of threadEntries) {
+        const file = statePath(path.join(envDir, threadEntry));
+        const loaded = yield* loadStateFromFile(file).pipe(Effect.orElseSucceed(() => null));
+        if (loaded !== null) {
+          const snapshot = toStoredSnapshot(loaded);
+          if (snapshot !== null) {
+            snapshots.push(snapshot);
+          }
+        }
+      }
+    }
+    return snapshots.toSorted((a, b) => b.committedAt - a.committedAt);
+  }, mutex.withPermit);
+
+  const findLatestSnapshotForThread = Effect.fn(
+    "MeshSessionReplicaStore.findLatestSnapshotForThread",
+  )(function* (threadId: ThreadId) {
+    const snapshots = yield* listSnapshots();
+    const matching = snapshots.filter((item) => item.threadId === threadId);
+    if (matching.length === 0) return null;
+    return matching.reduce((best, candidate) => {
+      const cmp = compareBoundaries(candidate.committedBoundary, best.committedBoundary);
+      if (cmp !== 0) return cmp > 0 ? candidate : best;
+      return candidate.committedAt > best.committedAt ? candidate : best;
+    });
+  });
 
   const recoverReplica = Effect.fn("MeshSessionReplicaStore.recoverReplica")(function* (input: {
     readonly sourceEnvironmentId: EnvironmentId;
@@ -782,6 +956,8 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
     receiveChunk,
     receiveT3History,
     getSnapshot,
+    listSnapshots,
+    findLatestSnapshotForThread,
     recoverReplica,
     getTransferProgress,
     isHomeRejected: localRejectedAsHome,
@@ -795,3 +971,28 @@ export class MeshSessionReplicaStore extends Context.Service<
 
 export const layerMeshSessionReplicaStore = (config: MeshSessionReplicaStoreConfig) =>
   Layer.effect(MeshSessionReplicaStore, makeMeshSessionReplicaStore(config));
+
+export const layerMeshSessionReplicaStoreLive = (options?: MeshSessionReplicaStoreLiveOptions) =>
+  Layer.effect(
+    MeshSessionReplicaStore,
+    Effect.gen(function* () {
+      const serverConfig = yield* ServerConfig.ServerConfig;
+      const identity = yield* ServerEnvironment.ServerEnvironmentIdentity;
+      const path = yield* Path.Path;
+      const localEnvironmentId = yield* identity.getEnvironmentId;
+      const encryptionKey =
+        options?.encryptionKey ?? (yield* resolveReplicaEncryptionKey(options?.secretName));
+      const { localRole, isHomeNode } = resolveLocalReplicaNodeRole(options);
+      return yield* makeMeshSessionReplicaStore({
+        rootDir:
+          options?.rootDir ?? path.join(serverConfig.stateDir, MESH_SESSION_REPLICA_DIR_NAME),
+        localEnvironmentId,
+        localRole,
+        isHomeNode,
+        ...(options?.homeEnvironmentIds === undefined
+          ? {}
+          : { homeEnvironmentIds: options.homeEnvironmentIds }),
+        encryptionKey,
+      });
+    }),
+  );

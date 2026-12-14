@@ -406,7 +406,7 @@ const makeMcpAuthMiddleware = Effect.fn("McpHttpServer.makeAuthMiddleware")(func
     let geminiToolsList = false;
     let parsedPostMessage: unknown = undefined;
     let rawPostBody: string | undefined = undefined;
-    if (request.method === "POST" && (admitted.client !== undefined || transport === "mcp")) {
+    if (request.method === "POST" && transport === "mcp") {
       rawPostBody = yield* Effect.orElseSucceed(request.text, () => undefined);
       if (rawPostBody !== undefined && rawPostBody.length > 0) {
         parsedPostMessage = Option.getOrUndefined(decodeJsonText(rawPostBody));
