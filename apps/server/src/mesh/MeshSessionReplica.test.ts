@@ -549,6 +549,16 @@ describe("MeshSessionReplica (C1)", () => {
         );
 
         const targetCodexHome = path.join(tmpRoot, "target-codex-home");
+        const wrongNative = yield* Effect.result(
+          s2Store.recoverReplica({
+            sourceEnvironmentId: envLaptop,
+            threadId: threadAlpha,
+            targetCodexHome,
+            expectedNativeId: "different-native-session",
+          }),
+        );
+        expect(wrongNative._tag).toBe("Failure");
+        expect(yield* fs.exists(path.join(targetCodexHome, "sessions"))).toBe(false);
         const recovered = yield* s2Store.recoverReplica({
           sourceEnvironmentId: envLaptop,
           threadId: threadAlpha,
@@ -580,6 +590,17 @@ describe("MeshSessionReplica (C1)", () => {
           { callId: "call-s1-1", output: "Linux s1-worker 6.8.0-mesh ok" },
           { callId: "call-s2-2", output: '{"service":"s2-api","healthy":true}' },
         ]);
+        const newer = turn1Content + turn2Delta + "extra-local-data";
+        yield* fs.writeFileString(recovered.rolloutPath, newer);
+        const overwrite = yield* Effect.result(
+          s2Store.recoverReplica({
+            sourceEnvironmentId: envLaptop,
+            threadId: threadAlpha,
+            targetCodexHome,
+          }),
+        );
+        expect(overwrite._tag).toBe("Failure");
+        expect(yield* fs.readFileString(recovered.rolloutPath)).toBe(newer);
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -1451,9 +1472,15 @@ describe("MeshSessionReplica (C1)", () => {
           },
         });
 
+        let enabled = false;
+        const registry = Layer.succeed(ProviderInstanceRegistry, {
+          getInstance: () =>
+            Effect.succeed({ enabled, workspaceTools: { codexHome: computeRoot } }),
+        } as unknown as ProviderInstanceRegistry["Service"]);
         const computeWeb = HttpRouter.toWebHandler(
           Layer.mergeAll(
             layerMeshSessionReplicaHttp.pipe(
+              Layer.provide(registry),
               Layer.provide(
                 layerMeshSessionReplicaStore({
                   rootDir: computeRoot,
@@ -1624,6 +1651,11 @@ describe("MeshSessionReplica (C1)", () => {
           expect(rejected._tag).toBe("Failure");
           expect(posted).toBe(0);
           misrouted = false;
+          expect(
+            (yield* Effect.result(transport.sendT3History(envS2, makeT3History(b1, 5))))._tag,
+          ).toBe("Failure");
+          expect(posted).toBe(0);
+          enabled = true;
           const replicated = yield* sender.replicateCompletedTurn({
             threadId: threadAlpha,
             nativeThreadId: nativeIdAlpha,
@@ -1832,7 +1864,15 @@ describe("MeshSessionReplica (C1)", () => {
         }).pipe(Layer.provideMerge(receiverSecretLayer));
 
         const receiverWeb = HttpRouter.toWebHandler(
-          layerMeshSessionReplicaHttp.pipe(Layer.provide(receiverStoreLayer)),
+          layerMeshSessionReplicaHttp.pipe(
+            Layer.provide(
+              Layer.succeed(ProviderInstanceRegistry, {
+                getInstance: () =>
+                  Effect.succeed({ enabled: true, workspaceTools: { codexHome: dir } }),
+              } as unknown as ProviderInstanceRegistry["Service"]),
+            ),
+            Layer.provide(receiverStoreLayer),
+          ),
         );
 
         try {

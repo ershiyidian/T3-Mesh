@@ -526,6 +526,31 @@ export const materializeRolloutToCodexHome = Effect.fn(
         }),
     ),
   );
+  const prior = yield* fs.readFile(destination).pipe(
+    Effect.catch((cause) =>
+      cause.reason._tag === "NotFound"
+        ? Effect.succeed(null)
+        : Effect.fail(
+            new MeshSessionReplicaError({
+              stage: "recover",
+              reason: "Could not check the existing native session.",
+              cause,
+            }),
+          ),
+    ),
+  );
+  if (prior !== null) {
+    if (
+      prior.byteLength > input.bytes.byteLength ||
+      !Buffer.from(input.bytes.buffer, input.bytes.byteOffset, prior.byteLength).equals(prior)
+    ) {
+      return yield* new MeshSessionReplicaError({
+        stage: "recover",
+        reason: "Refused to overwrite a divergent local rollout.",
+      });
+    }
+    if (prior.byteLength === input.bytes.byteLength) return { rolloutPath: destination, summary };
+  }
   yield* fs.rename(tempFile, destination).pipe(
     Effect.mapError(
       (cause) =>

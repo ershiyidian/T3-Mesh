@@ -1,4 +1,5 @@
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
+import { EnvironmentId, ThreadId, MESH_CODEX } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -69,6 +70,7 @@ export const ReplicaStatusResponse = Schema.Struct({
   ok: Schema.Literal(true),
   localEnvironmentId: EnvironmentId,
   isHomeRejected: Schema.Boolean,
+  hasNativeProvider: Schema.optionalKey(Schema.Boolean),
   snapshot: Schema.NullOr(ReplicaSnapshotStatusSummary),
   lag: Schema.NullOr(ReplicaLagStatus),
   lags: Schema.Array(ReplicaLagStatus),
@@ -320,7 +322,9 @@ export const makePeerLinksReplicaTransport = Effect.fn(
                 Effect.flatMap(decodeReplicaStatusJson),
                 Effect.map(
                   (status) =>
-                    status.localEnvironmentId === targetEnvironmentId && !status.isHomeRejected,
+                    status.localEnvironmentId === targetEnvironmentId &&
+                    !status.isHomeRejected &&
+                    status.hasNativeProvider === true,
                 ),
               )
             : Effect.succeed(false),
@@ -567,6 +571,7 @@ export const makePeerLinksReplicaTransport = Effect.fn(
 });
 
 export interface MeshSessionReplicaHttpDeps {
+  readonly hasNativeProvider: Effect.Effect<boolean>;
   readonly localEnvironmentId: EnvironmentId;
   readonly store: MeshSessionReplicaStore.MeshSessionReplicaStore["Service"];
   readonly service?: MeshSessionReplicaService.MeshSessionReplicaService["Service"];
@@ -646,6 +651,7 @@ export function makeMeshSessionReplicaHttpHandlers(deps: MeshSessionReplicaHttpD
           ok: true,
           localEnvironmentId: deps.localEnvironmentId,
           isHomeRejected: false,
+          hasNativeProvider: yield* deps.hasNativeProvider,
           snapshot: null,
           lag: null,
           lags: [],
@@ -707,7 +713,14 @@ export const layerMeshSessionReplicaHttp = Layer.unwrap(
     );
     const identity = yield* ServerEnvironment.ServerEnvironmentIdentity;
     const localEnvironmentId = yield* identity.getEnvironmentId;
+    const instances = yield* Effect.serviceOption(ProviderInstanceRegistry);
     const handlers = makeMeshSessionReplicaHttpHandlers({
+      hasNativeProvider: Option.isSome(instances)
+        ? Effect.suspend(() => instances.value.getInstance(MESH_CODEX.instanceId)).pipe(
+            Effect.map((instance) => !!instance?.enabled && !!instance.workspaceTools),
+            Effect.orElseSucceed(() => false),
+          )
+        : Effect.succeed(false),
       localEnvironmentId,
       store,
       ...(Option.isSome(serviceOpt) ? { service: serviceOpt.value } : {}),

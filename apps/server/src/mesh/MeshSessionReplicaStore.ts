@@ -878,12 +878,26 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
     readonly sourceEnvironmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly targetCodexHome: string;
+    readonly expectedNativeId?: string;
+    readonly expectedBoundary?: ReplicaBoundary;
   }) {
     const state = yield* loadThreadState(input.sourceEnvironmentId, input.threadId);
     if (state === null || state.committed === null) {
       return yield* new MeshSessionReplicaError({
         stage: "recover",
         reason: "No committed dual-history replica exists for this thread.",
+        threadId: input.threadId,
+      });
+    }
+    if (
+      (input.expectedNativeId !== undefined &&
+        input.expectedNativeId !== state.committed.nativeThreadId) ||
+      (input.expectedBoundary !== undefined &&
+        !boundariesEqual(input.expectedBoundary, state.committed.boundary))
+    ) {
+      return yield* new MeshSessionReplicaError({
+        stage: "recover",
+        reason: "Committed replica does not match the requested native session and boundary.",
         threadId: input.threadId,
       });
     }
