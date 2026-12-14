@@ -1,3 +1,4 @@
+import { readWriterRouteTarget } from "~/state/mesh";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useRouter } from "@tanstack/react-router";
 import { squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
@@ -5,7 +6,7 @@ import type { ScopedProjectRef } from "@t3tools/contracts";
 import { msg } from "gt-react";
 
 import { useComposerDraftStore } from "../composerDraftStore";
-import { resolveThreadRouteTarget } from "../threadRoutes";
+
 import { releaseProjectDraftUploads } from "../lib/composerDraftUploads";
 import { waitForProjectRemoval } from "../state/entities";
 import { projectEnvironment } from "../state/projects";
@@ -38,7 +39,7 @@ export function useRemoveClonedProject() {
     await waitForProjectRemoval(projectRef);
     // Re-read the route after deletion; the user may have left this project.
     const routeParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};
-    const routeTarget = resolveThreadRouteTarget(routeParams);
+    const routeTarget = readWriterRouteTarget(routeParams);
     const viewingDraft =
       routeTarget?.kind === "draft" ? draftStore.getDraftSession(routeTarget.draftId) : null;
     const viewingThisProject =

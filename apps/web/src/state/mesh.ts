@@ -1,15 +1,23 @@
+import { resolveThreadRouteTarget, type ThreadRouteTarget } from "../threadRoutes";
+import { useAtomValue } from "@effect/atom-react";
 import { AVAILABLE_CONNECTION_STATE } from "@t3tools/client-runtime/connection";
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import { createMeshNodeEnvironmentAtoms } from "@t3tools/client-runtime/state/meshNodes";
 import type {
   EnvironmentId,
   MeshProviderRoute,
+  MeshViewSnapshot,
   OrchestrationV2ShellSnapshot,
 } from "@t3tools/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
 
 import { environmentCatalog } from "../connection/catalog";
 import { connectionAtomRuntime } from "../connection/runtime";
+import { appAtomRegistry } from "../rpc/atomRegistry";
+import {
+  createMeshThreadAliasResolutionFromSnapshot,
+  type MeshThreadAliasResolution,
+} from "./meshThreadAliases";
 import { primaryEnvironmentIdAtom } from "./primaryEnvironment";
 
 export const meshEnvironment = createMeshNodeEnvironmentAtoms(connectionAtomRuntime);
@@ -48,27 +56,40 @@ export const meshEntryEnvironmentIdAtom = Atom.make((get): EnvironmentId | null 
   return primary;
 }).pipe(Atom.withLabel("web-mesh-entry-environment-id"));
 
+const meshViewSnapshotAtom = Atom.make((get): MeshViewSnapshot | null => {
+  const entryId = get(meshEntryEnvironmentIdAtom);
+  if (entryId === null) return null;
+  const streamResult = get(
+    meshEnvironment.subscribeView({ environmentId: entryId, input: { includeArchived: true } }),
+  );
+  const streamedSnapshot = AsyncResult.getOrElse(streamResult, () => null);
+  if (streamedSnapshot !== null) return streamedSnapshot;
+  return AsyncResult.getOrElse(
+    get(
+      meshEnvironment.viewSnapshot({
+        environmentId: entryId,
+        input: { includeArchived: true },
+      }),
+    ),
+    () => null,
+  );
+}).pipe(Atom.withLabel("web-mesh-view-snapshot"));
+
+export const meshThreadAliasResolutionAtom = Atom.make((get): MeshThreadAliasResolution => {
+  return createMeshThreadAliasResolutionFromSnapshot(get(meshViewSnapshotAtom));
+}).pipe(Atom.withLabel("web-mesh-thread-alias-resolution"));
+
+export function useMeshThreadAliasResolution(): MeshThreadAliasResolution {
+  return useAtomValue(meshThreadAliasResolutionAtom);
+}
+
+export function readMeshThreadAliasResolution(): MeshThreadAliasResolution {
+  return appAtomRegistry.get(meshThreadAliasResolutionAtom);
+}
+
 export const meshViewSnapshotsByEnvironmentAtom = Atom.make(
   (get): ReadonlyMap<EnvironmentId, OrchestrationV2ShellSnapshot> => {
-    const entryId = get(meshEntryEnvironmentIdAtom);
-    if (entryId === null) return EMPTY_VIEW_SNAPSHOT_MAP;
-    const streamResult = get(
-      meshEnvironment.subscribeView({ environmentId: entryId, input: { includeArchived: true } }),
-    );
-    const streamedSnapshot = AsyncResult.getOrElse(streamResult, () => null);
-    const fallbackSnapshot =
-      streamedSnapshot !== null
-        ? null
-        : AsyncResult.getOrElse(
-            get(
-              meshEnvironment.viewSnapshot({
-                environmentId: entryId,
-                input: { includeArchived: true },
-              }),
-            ),
-            () => null,
-          );
-    const snapshot = streamedSnapshot ?? fallbackSnapshot;
+    const snapshot = get(meshViewSnapshotAtom);
     if (!snapshot || snapshot.nodes.length === 0) return EMPTY_VIEW_SNAPSHOT_MAP;
     return new Map(snapshot.nodes.map((node) => [node.environmentId, node.snapshot] as const));
   },
@@ -97,25 +118,7 @@ export const meshViewSnapshotForEnvironmentAtom = Atom.family((environmentId: En
 let previousUnavailableEnvironments: ReadonlyArray<EnvironmentId> = EMPTY_ENVIRONMENT_IDS;
 export const meshViewUnavailableEnvironmentsAtom = Atom.make(
   (get): ReadonlyArray<EnvironmentId> => {
-    const entryId = get(meshEntryEnvironmentIdAtom);
-    if (entryId === null) return EMPTY_ENVIRONMENT_IDS;
-    const streamResult = get(
-      meshEnvironment.subscribeView({ environmentId: entryId, input: { includeArchived: true } }),
-    );
-    const streamedSnapshot = AsyncResult.getOrElse(streamResult, () => null);
-    const fallbackSnapshot =
-      streamedSnapshot !== null
-        ? null
-        : AsyncResult.getOrElse(
-            get(
-              meshEnvironment.viewSnapshot({
-                environmentId: entryId,
-                input: { includeArchived: true },
-              }),
-            ),
-            () => null,
-          );
-    const snapshot = streamedSnapshot ?? fallbackSnapshot;
+    const snapshot = get(meshViewSnapshotAtom);
     const next = snapshot?.unavailableEnvironments ?? EMPTY_ENVIRONMENT_IDS;
     if (
       next.length === previousUnavailableEnvironments.length &&
@@ -135,3 +138,15 @@ export const meshProviderRoutesAtom = Atom.make((get): ReadonlyArray<MeshProvide
   const catalog = AsyncResult.getOrElse(result, () => null);
   return catalog?.routes ?? EMPTY_PROVIDER_ROUTES;
 }).pipe(Atom.withLabel("web-mesh-provider-routes"));
+
+export function resolveWriterTarget(
+  target: ThreadRouteTarget | null,
+  resolution: MeshThreadAliasResolution,
+): ThreadRouteTarget | null {
+  if (target?.kind !== "server") return target;
+  const threadRef = resolution.resolveWriterRef(target.threadRef);
+  return threadRef ? { kind: "server", threadRef } : null;
+}
+export function readWriterRouteTarget(params: Parameters<typeof resolveThreadRouteTarget>[0]) {
+  return resolveWriterTarget(resolveThreadRouteTarget(params), readMeshThreadAliasResolution());
+}

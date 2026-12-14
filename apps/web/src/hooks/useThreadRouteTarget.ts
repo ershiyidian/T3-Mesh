@@ -1,3 +1,4 @@
+import { resolveWriterTarget, useMeshThreadAliasResolution } from "../state/mesh";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useParams } from "@tanstack/react-router";
 
@@ -13,12 +14,16 @@ function useThreadRouteIds() {
   return { environmentId, threadId };
 }
 
-export function useThreadRouteTarget(): ThreadRouteTarget | null {
+export function useThreadRouteTarget(raw = false): ThreadRouteTarget | null {
   const { environmentId, threadId } = useThreadRouteIds();
   const draftId = useParams({ strict: false, select: (params) => params.draftId });
-  return resolveThreadRouteTarget({ environmentId, threadId, draftId });
+  const target = resolveThreadRouteTarget({ environmentId, threadId, draftId });
+  const resolution = useMeshThreadAliasResolution();
+  return raw ? target : resolveWriterTarget(target, resolution);
 }
 
 export function useThreadRouteRef(): ScopedThreadRef | null {
-  return resolveThreadRouteRef(useThreadRouteIds());
+  const ref = resolveThreadRouteRef(useThreadRouteIds());
+  const aliases = useMeshThreadAliasResolution();
+  return ref && aliases.resolveWriterRef(ref);
 }

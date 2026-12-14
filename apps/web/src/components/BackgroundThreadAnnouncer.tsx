@@ -1,3 +1,4 @@
+import { readWriterRouteTarget } from "~/state/mesh";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { isListedThreadLineage } from "@t3tools/contracts";
@@ -8,7 +9,7 @@ import { useComposerDraftStore } from "../composerDraftStore";
 import { createLiveRegion } from "../hooks/useLiveRegion";
 import { liveShellEnvironmentIdsAtom } from "../state/shell";
 import { environmentThreadShells } from "../state/threads";
-import { resolveActiveThreadRouteRef, resolveThreadRouteTarget } from "../threadRoutes";
+import { resolveActiveThreadRouteRef } from "../threadRoutes";
 import {
   type BackgroundThreadMemory,
   type BackgroundThreadSnapshot,
@@ -20,7 +21,7 @@ const backgroundThreadLiveRegion = createLiveRegion();
 const attachBackgroundThreadRegion = backgroundThreadLiveRegion.attach;
 
 function readOpenThreadKey(router: AnyRouter): string | null {
-  const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
+  const target = readWriterRouteTarget(router.state.matches.at(-1)?.params ?? {});
   const draft =
     target?.kind === "draft"
       ? useComposerDraftStore.getState().getDraftSession(target.draftId)

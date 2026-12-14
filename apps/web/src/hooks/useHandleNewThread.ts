@@ -1,3 +1,4 @@
+import { readWriterRouteTarget } from "~/state/mesh";
 import {
   scopedProjectKey,
   scopeProjectRef,
@@ -41,7 +42,7 @@ import { readT3ProjectFile } from "../lib/t3ProjectFileDefaults";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentSummaries } from "../state/presentation";
 import { environmentServerConfigsAtom } from "../state/server";
-import { resolveThreadRouteTarget } from "../threadRoutes";
+
 import { legacyProjectCwdPreferenceKey, useUiStateStore } from "../uiStateStore";
 import { getClientSettings } from "./useSettings";
 import { getLocalStorageItem, useLocalStorage } from "./useLocalStorage";
@@ -89,7 +90,7 @@ export type NewThreadHandler = ReturnType<typeof createNewThreadHandler>;
 export function createNewThreadHandler(router: AnyRouter) {
   const getCurrentRouteTarget = () => {
     const currentRouteParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};
-    return resolveThreadRouteTarget(currentRouteParams);
+    return readWriterRouteTarget(currentRouteParams);
   };
 
   return (

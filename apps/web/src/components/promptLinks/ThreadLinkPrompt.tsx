@@ -12,7 +12,13 @@ import { placeLinkedPrompt } from "./linkedPrompt";
 
 const handledLinkKeys = new Set<string>();
 
-export function ThreadLinkPrompt({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+export function ThreadLinkPrompt({
+  threadRef,
+  routeRef = threadRef,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly routeRef?: ScopedThreadRef;
+}) {
   const navigate = useNavigate();
   const location = useLocation({
     select: (current) => ({
@@ -26,7 +32,7 @@ export function ThreadLinkPrompt({ threadRef }: { readonly threadRef: ScopedThre
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- places a ?prompt link into the composer once per location and strips it from the URL via the router
   useEffect(() => {
     // A pending navigation shows the next location while the params still name this thread.
-    if (!isThreadRoutePathname(location.pathname, threadRef)) return;
+    if (!isThreadRoutePathname(location.pathname, routeRef)) return;
     if (!new URLSearchParams(location.search).has("prompt")) return;
     if (!handledLinkKeys.has(location.key)) {
       handledLinkKeys.add(location.key);
@@ -47,7 +53,7 @@ export function ThreadLinkPrompt({ threadRef }: { readonly threadRef: ScopedThre
       href: `${location.pathname}${withoutPromptLinkParams(location.search)}`,
       replace: true,
     });
-  }, [location, navigate, threadRef]);
+  }, [location, navigate, threadRef, routeRef]);
 
   return null;
 }

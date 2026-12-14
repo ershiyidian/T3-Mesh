@@ -14,11 +14,17 @@ import { makeThreadProjectionFixture } from "./test-fixtures";
 
 import {
   isThreadRoutePathname,
+  isThreadRefDifferent,
   isThreadRouteSnapshotAuthoritative,
   resolveActiveThreadRouteRef,
+  resolveCanonicalThreadRouteRef,
   resolveThreadRouteRenderState,
   resolveThreadRouteTarget,
 } from "./threadRoutes";
+import {
+  createMeshThreadAliasResolutionFromSnapshot,
+  EMPTY_MESH_THREAD_ALIAS_RESOLUTION,
+} from "./state/meshThreadAliases";
 
 describe("threadRoutes", () => {
   it("matches only the thread's own route pathname", () => {
@@ -242,5 +248,33 @@ describe("threadRoutes", () => {
         draftThreadExists: false,
       }),
     ).toBe("loading");
+  });
+
+  it("resolves legacy bookmark thread refs to cluster logical refs and leaves standalone unchanged", () => {
+    const legacyRef = scopeThreadRef("env-a" as never, ThreadId.make("thread-1"));
+    const canonicalRef = scopeThreadRef(
+      "cluster-1" as never,
+      ThreadId.make("legacy:5:env-a:thread-1"),
+    );
+    const resolution = createMeshThreadAliasResolutionFromSnapshot({
+      threadAliases: [
+        {
+          clusterId: "cluster-1",
+          logicalThreadId: "legacy:5:env-a:thread-1",
+          originEnvironmentId: "env-a",
+          threadId: "thread-1",
+        },
+      ],
+    });
+
+    const resolved = resolveCanonicalThreadRouteRef(legacyRef, resolution);
+    expect(resolved).toEqual(canonicalRef);
+    expect(isThreadRefDifferent(legacyRef, resolved)).toBe(true);
+    expect(
+      isThreadRefDifferent(canonicalRef, resolveCanonicalThreadRouteRef(canonicalRef, resolution)),
+    ).toBe(false);
+    expect(resolveCanonicalThreadRouteRef(legacyRef, EMPTY_MESH_THREAD_ALIAS_RESOLUTION)).toEqual(
+      legacyRef,
+    );
   });
 });

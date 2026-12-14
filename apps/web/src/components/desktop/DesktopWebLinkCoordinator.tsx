@@ -1,3 +1,4 @@
+import { readWriterRouteTarget } from "~/state/mesh";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m } from "~/i18n/messages";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -28,10 +29,12 @@ import { useClientSettings } from "../../hooks/useSettings";
 import { useOpenChangeRequestLink } from "../../lib/openPullRequestLink";
 import { selectActiveRightPanelSurface, useRightPanelStore } from "../../rightPanelStore";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
-import { resolveThreadRouteTarget } from "../../threadRoutes";
+
 import { assetEnvironment } from "../../state/assets";
 import { readProject, readThreadShell } from "../../state/entities";
 import { useEnvironmentHttpBaseUrl, usePrimaryEnvironment } from "../../state/environments";
+import { readMeshThreadAliasResolution } from "../../state/mesh";
+import { resolveThreadAppPath } from "../../state/meshThreadAliases";
 import { previewEnvironment } from "../../state/preview";
 import { allReachableShellsLiveAtom } from "../../state/shell";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -64,7 +67,7 @@ function threadShowingBrowser(
   routeParams: Record<string, string | undefined>,
   fileEnvironmentId: EnvironmentId | null,
 ): ScopedThreadRef | null {
-  const target = resolveThreadRouteTarget(routeParams);
+  const target = readWriterRouteTarget(routeParams);
   if (target === null) return null;
   let threadRef = target.kind === "server" ? target.threadRef : null;
   if (target.kind === "draft") {
@@ -213,11 +216,13 @@ export function DesktopWebLinkCoordinator() {
     }
     const appPath = promptLinkAppPath(url);
     if (appPath !== null) {
-      await router.navigate({ href: appPath });
+      await router.navigate({
+        href: resolveThreadAppPath(appPath, readMeshThreadAliasResolution()),
+      });
       return;
     }
     const routeParams = router.state.matches.at(-1)?.params ?? {};
-    const routeTarget = resolveThreadRouteTarget(routeParams);
+    const routeTarget = readWriterRouteTarget(routeParams);
     const activeThreadRef = routeTarget?.kind === "server" ? routeTarget.threadRef : undefined;
     const activeThread = activeThreadRef ? readThreadShell(activeThreadRef) : null;
     const activeProject =

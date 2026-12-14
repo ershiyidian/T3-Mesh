@@ -1,10 +1,12 @@
+import { readWriterRouteTarget } from "~/state/mesh";
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 
 import { ThreadRouteView } from "../components/ThreadRouteView";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
 import { SidebarInset } from "../components/ui/sidebar";
-import { resolveThreadRouteTarget } from "../threadRoutes";
+import { useMeshThreadAliasResolution } from "../state/mesh";
+import { isThreadRefDifferent } from "../threadRoutes";
 import { retainThreadFindForRoute } from "../components/chat/threadFindStore";
 import { ThreadLinkPrompt } from "../components/promptLinks/ThreadLinkPrompt";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
@@ -12,10 +14,19 @@ import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
 function ChatRouteLayout() {
   // Render both routes here so draft promotion keeps the same ChatView mounted.
   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
+  const aliasResolution = useMeshThreadAliasResolution();
+  const writer =
+    shownTarget?.kind === "server" ? aliasResolution.resolveWriterRef(shownTarget.threadRef) : null;
+  const pendingAliasRedirect =
+    shownTarget?.kind === "server" &&
+    isThreadRefDifferent(
+      shownTarget.threadRef,
+      aliasResolution.resolveCanonicalRef(shownTarget.threadRef),
+    );
   return (
     <>
-      {shownTarget?.kind === "server" && !modalOpen ? (
-        <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
+      {shownTarget?.kind === "server" && writer && !modalOpen && !pendingAliasRedirect ? (
+        <ThreadLinkPrompt routeRef={shownTarget.threadRef} threadRef={writer} />
       ) : null}
       {shownTarget ? (
         <ThreadRouteView target={shownTarget} background={modalOpen} />
@@ -51,7 +62,7 @@ function retainThreadFindForRouteMatch(
   modalPage: boolean,
   params: Partial<Record<"environmentId" | "threadId", string>>,
 ) {
-  const target = resolveThreadRouteTarget(params);
+  const target = readWriterRouteTarget(params);
   retainThreadFindForRoute({
     modalPage,
     threadRef: target?.kind === "server" ? target.threadRef : null,

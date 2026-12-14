@@ -18,10 +18,12 @@ import {
   useQuietThreadShell,
 } from "../state/entities";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { useMeshThreadAliasResolution } from "../state/mesh";
 import { useEnvironmentShellStatus } from "../state/shell";
 import { environmentThreadShells, threadFamilies, useEnvironmentThread } from "../state/threads";
 import {
   buildThreadRouteParams,
+  isThreadRefDifferent,
   isThreadRouteSnapshotAuthoritative,
   resolveThreadRouteRenderState,
   type ThreadRouteTarget,
@@ -52,13 +54,17 @@ function useOpenThreadFamily(threadRef: ScopedThreadRef | null, missing: boolean
  * `background` keeps the thread mounted, inert and in place under Settings or Usage.
  */
 export function ThreadRouteView({
-  target,
+  target: routeTarget,
   background = false,
 }: {
   target: ThreadRouteTarget;
   background?: boolean;
 }) {
   const navigate = useNavigate();
+  const aliasResolution = useMeshThreadAliasResolution();
+  const writer =
+    routeTarget.kind === "server" ? aliasResolution.resolveWriterRef(routeTarget.threadRef) : null;
+  const target = writer ? { kind: "server" as const, threadRef: writer } : routeTarget;
   const draftId = target.kind === "draft" ? target.draftId : null;
   const draftSession = useComposerDraftStore((store) =>
     draftId === null ? null : store.getDraftSession(draftId),
@@ -66,7 +72,16 @@ export function ThreadRouteView({
   const draftRedirect = useComposerDraftStore((store) =>
     draftId === null ? null : store.getPromotedDraftRedirect(draftId),
   );
-  const serverThreadRef = target.kind === "server" ? target.threadRef : null;
+  const serverThreadRef = writer;
+  const canonicalServerThreadRef =
+    serverThreadRef === null ? null : aliasResolution.resolveCanonicalRef(serverThreadRef);
+  const aliasRedirectRef =
+    serverThreadRef !== null &&
+    canonicalServerThreadRef !== null &&
+    routeTarget.kind === "server" &&
+    isThreadRefDifferent(routeTarget.threadRef, canonicalServerThreadRef)
+      ? canonicalServerThreadRef
+      : null;
   const serverThreadShell = useQuietThreadShell(serverThreadRef);
   const shellStatus = useEnvironmentShellStatus(serverThreadRef?.environmentId ?? null);
   const environmentThreadRefs = useEnvironmentThreadRefs(serverThreadRef?.environmentId ?? null);
@@ -102,7 +117,7 @@ export function ThreadRouteView({
   // this stream open and its updates need not re-render the route.
   const unlistedThreadRef =
     target.kind === "server" && serverThreadShell === null && draftThread === null
-      ? target.threadRef
+      ? serverThreadRef
       : null;
   const unlistedThreadDetail = useEnvironmentThread(
     unlistedThreadRef?.environmentId ?? null,
@@ -142,7 +157,7 @@ export function ThreadRouteView({
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears pending file drops and navigates the router home once a server thread is confirmed missing
   useEffect(() => {
-    if (target.kind !== "server" || !bootstrapComplete) {
+    if (target.kind !== "server" || !bootstrapComplete || aliasRedirectRef !== null) {
       return;
     }
     if (renderState === "missing") {
@@ -152,7 +167,15 @@ export function ThreadRouteView({
         void navigate({ to: "/", replace: true });
       }
     }
-  }, [background, bootstrapComplete, environmentHasAnyThreads, navigate, renderState, target]);
+  }, [
+    aliasRedirectRef,
+    background,
+    bootstrapComplete,
+    environmentHasAnyThreads,
+    navigate,
+    renderState,
+    target,
+  ]);
 
   let view: React.ReactNode = null;
   let redirect: React.ReactNode = null;
@@ -208,6 +231,17 @@ export function ThreadRouteView({
     } else {
       redirect = <Navigate to="/" replace />;
     }
+  } else if (writer === null) {
+    view = null;
+  } else if (aliasRedirectRef !== null && !background) {
+    redirect = (
+      <Navigate
+        to="/$environmentId/$threadId"
+        params={buildThreadRouteParams(aliasRedirectRef)}
+        search
+        replace
+      />
+    );
   } else if (hiddenByTagFilter) {
     redirect = <Navigate to="/" replace />;
   } else if (offShellBlocked) {

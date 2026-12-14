@@ -1,3 +1,4 @@
+import { readWriterRouteTarget } from "~/state/mesh";
 import type { AnyRouter } from "@tanstack/react-router";
 import { msg } from "gt-react";
 
@@ -15,7 +16,6 @@ import { m } from "../i18n/messages";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
 import { type CommandHandler, type CommandScopeOptions, registerCommands } from "./dispatcher";
 import { selectThreadTerminalUiState, useTerminalUiStateStore } from "../terminalUiStateStore";
-import { resolveThreadRouteTarget } from "../threadRoutes";
 
 function consume(event: KeyboardEvent): void {
   event.preventDefault();
@@ -40,7 +40,7 @@ export function installCommandPaletteCommands(
   options: Pick<CommandScopeOptions, "keybindings"> = {},
 ): () => void {
   const readRouteThreadRef = () => {
-    const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
+    const target = readWriterRouteTarget(router.state.matches.at(-1)?.params ?? {});
     return target?.kind === "server" ? target.threadRef : null;
   };
 

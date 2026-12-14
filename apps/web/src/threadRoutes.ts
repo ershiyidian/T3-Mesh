@@ -4,6 +4,7 @@ import type { EnvironmentThreadState } from "@t3tools/client-runtime/state/threa
 import type { EnvironmentId, ScopedThreadRef, ThreadId } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import type { DraftId } from "./composerDraftStore";
+import type { MeshThreadAliasResolution } from "./state/meshThreadAliases";
 
 export type ThreadRouteTarget =
   | {
@@ -63,6 +64,17 @@ export function buildThreadRouteParams(ref: ScopedThreadRef): {
     environmentId: ref.environmentId,
     threadId: ref.threadId,
   };
+}
+
+export function resolveCanonicalThreadRouteRef(
+  ref: ScopedThreadRef,
+  resolution: Pick<MeshThreadAliasResolution, "resolveAlias">,
+): ScopedThreadRef {
+  return resolution.resolveAlias(ref) ?? ref;
+}
+
+export function isThreadRefDifferent(left: ScopedThreadRef, right: ScopedThreadRef): boolean {
+  return left.environmentId !== right.environmentId || left.threadId !== right.threadId;
 }
 
 /** The router keeps reserved characters encoded in location.pathname. */

@@ -93,6 +93,7 @@ export function mergeMeshShellSnapshots(
         clusterId,
         logicalThreadId: deriveLegacyLogicalThreadId(ref.environmentId, ref.threadId),
         legacyRefs: [ref],
+        writerRef: ref,
       })),
     }),
     observedAt,

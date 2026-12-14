@@ -1,3 +1,4 @@
+import { readWriterRouteTarget } from "~/state/mesh";
 import {
   scopedThreadKey,
   scopeProjectRef,
@@ -65,7 +66,7 @@ import { startI18n, subscribeI18n } from "./i18n/runtime";
 import { installCommandPaletteCommands } from "./shortcuts/commandPaletteCommands";
 import { registerOpenFavoriteEditorCommand } from "./components/chat/OpenInPickerShortcut";
 import { environmentThreadShells, threadEnvironment } from "./state/threads";
-import { resolveActiveThreadRouteRef, resolveThreadRouteTarget } from "./threadRoutes";
+import { resolveActiveThreadRouteRef } from "./threadRoutes";
 
 /** Writes appearance settings onto the document, touching only the groups that changed. */
 function startClientAppearance(): void {
@@ -128,7 +129,7 @@ function startClientAppearance(): void {
 }
 
 function readOpenThreadRef(router: AppRouter): ScopedThreadRef | null {
-  const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
+  const target = readWriterRouteTarget(router.state.matches.at(-1)?.params ?? {});
   const draft =
     target?.kind === "draft"
       ? useComposerDraftStore.getState().getDraftSession(target.draftId)
@@ -235,7 +236,7 @@ function startBrowserChromeThemeSync(router: AppRouter): void {
 /** Chat overlays belong to the thread they were opened in, so leaving its route drops them. */
 function startThreadOverlayRetention(router: AppRouter): void {
   router.subscribe("onResolved", () => {
-    const target = resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
+    const target = readWriterRouteTarget(router.state.matches.at(-1)?.params ?? {});
     const draftSession =
       target?.kind === "draft"
         ? useComposerDraftStore.getState().getDraftSession(target.draftId)

@@ -90,6 +90,7 @@ export const MeshThreadAlias = Schema.Struct({
   clusterId: TrimmedNonEmptyString,
   logicalThreadId: ThreadId,
   legacyRefs: Schema.Array(ScopedThreadRef),
+  writerRef: Schema.optionalKey(ScopedThreadRef),
 });
 export type MeshThreadAlias = typeof MeshThreadAlias.Type;
 

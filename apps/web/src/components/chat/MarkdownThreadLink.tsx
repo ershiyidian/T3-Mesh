@@ -11,6 +11,7 @@ import { unknownThreadLinkLabel } from "@t3tools/shared/threadLinksCopy";
 import { configuredHostedAppUrl } from "../../hostedPairing";
 import { useThreadRefs, useThreadShell } from "../../state/entities";
 import { useEnvironmentIdentities } from "../../state/environments";
+import { useMeshThreadAliasResolution } from "../../state/mesh";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { UnresolvedChip } from "../contextChipParts";
@@ -24,18 +25,29 @@ export function MarkdownThreadLink(props: {
 }) {
   const gt = useGT();
   const messages = useMessages();
-  const candidates = threadLinkCandidates(props.link, props.environmentId);
+  const aliasResolution = useMeshThreadAliasResolution();
+  const candidates = threadLinkCandidates(
+    props.link,
+    props.environmentId,
+    aliasResolution.resolveAlias,
+  );
   const writtenRef = candidates[0]!;
-  const written = useThreadShell(writtenRef);
+  const writer = aliasResolution.resolveWriterRef(writtenRef);
+  const written = useThreadShell(writer);
   // A linked machine's threads are reachable only through its server, not from this client.
   const reachable = useEnvironmentIdentities().some(
-    (environment) => environment.environmentId === writtenRef.environmentId,
+    (environment) => environment.environmentId === writer?.environmentId,
   );
   const lookup = useEnvironmentQuery(
-    written === null && reachable
+    written === null && reachable && writer
       ? orchestrationEnvironment.threadLinkMetadata({
-          environmentId: writtenRef.environmentId,
-          input: { threadIds: candidates.map((ref) => ref.threadId) },
+          environmentId: writer.environmentId,
+          input: {
+            threadIds: candidates.flatMap((ref) => {
+              const owner = aliasResolution.resolveWriterRef(ref);
+              return owner?.environmentId === writer.environmentId ? [owner.threadId] : [];
+            }),
+          },
         })
       : null,
   );
@@ -44,7 +56,11 @@ export function MarkdownThreadLink(props: {
     written !== null
       ? { ref: writtenRef, metadata: written }
       : (candidates.flatMap((ref) => {
-          const metadata = lookup.data?.[ref.threadId];
+          const owner = aliasResolution.resolveWriterRef(ref);
+          const metadata =
+            owner && owner.environmentId === writer?.environmentId
+              ? lookup.data?.[owner.threadId]
+              : null;
           return metadata ? [{ ref, metadata }] : [];
         })[0] ?? null);
   const missing = target === null && (settled || !reachable);
@@ -53,10 +69,13 @@ export function MarkdownThreadLink(props: {
   const remoteRef = guess
     ? guessThreadLinkRef(
         props.link,
-        refs.filter((ref) => ref.environmentId !== writtenRef.environmentId),
+        [...refs, ...aliasResolution.knownLinkRefs].filter(
+          (ref) => ref.environmentId !== writtenRef.environmentId,
+        ),
+        aliasResolution.resolveAlias,
       )
     : null;
-  const remote = useThreadShell(remoteRef);
+  const remote = useThreadShell(remoteRef && aliasResolution.resolveWriterRef(remoteRef));
   const resolved = target ?? (remoteRef && remote ? { ref: remoteRef, metadata: remote } : null);
   if (missing && resolved === null) {
     const unknown = unknownThreadLinkLabel(props.link, props.environmentId, messages);
