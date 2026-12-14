@@ -64,4 +64,26 @@ export default Effect.gen(function* () {
     BEGIN
       SELECT RAISE(ABORT, 'Thread writer handoff blocks event append');
     END`;
+  yield* sql`CREATE TRIGGER mesh_activate_thread_receipts
+    AFTER UPDATE OF state ON mesh_writer_handoffs
+    WHEN NEW.role = 'target' AND NEW.state = 'activated' AND OLD.state != 'activated'
+    BEGIN
+      INSERT INTO orchestration_command_receipts (
+        command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error
+      )
+      SELECT command_id, 'thread', thread_id, command_type, recorded_at, target_result_sequence, status, error
+      FROM mesh_writer_handoff_receipts
+      WHERE thread_id = NEW.thread_id AND writer_generation = NEW.writer_generation
+      ON CONFLICT(command_id) DO UPDATE SET result_sequence = excluded.result_sequence
+      WHERE orchestration_command_receipts.aggregate_kind = 'thread'
+        AND orchestration_command_receipts.aggregate_id = excluded.aggregate_id
+        AND orchestration_command_receipts.command_type = excluded.command_type
+        AND orchestration_command_receipts.status = excluded.status
+        AND orchestration_command_receipts.error IS excluded.error;
+      SELECT RAISE(ABORT, 'Conflicting command receipts during writer activation')
+      WHERE changes() != (
+        SELECT COUNT(*) FROM mesh_writer_handoff_receipts
+        WHERE thread_id = NEW.thread_id AND writer_generation = NEW.writer_generation
+      );
+    END`;
 });

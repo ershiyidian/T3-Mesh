@@ -2728,7 +2728,16 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       );
       const claim = yield* outbox.claimNext({ workerId: "stale-worker" });
       assert.deepStrictEqual([late._tag, claim._tag], ["Failure", "None"]);
+      const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+      const oldCommand = CommandId.make("command:already-executed");
+      yield* sql`INSERT INTO mesh_writer_handoff_receipts
+        VALUES (${oldCommand},${thread.id},'thread.start','accepted',NULL,'a',10,2,2,${DateTime.formatIso(now)})`;
+      assert.isTrue(Option.isNone(yield* receipts.getByCommandId(oldCommand)));
       yield* sql`UPDATE mesh_writer_handoffs SET state='activated',role='target' WHERE thread_id=${thread.id}`;
+      const replay = Option.getOrThrow(yield* receipts.getByCommandId(oldCommand));
+      assert.equal(replay.resultSequence, 2);
+      assert.equal(replay.threadId, thread.id);
+      assert.isFalse(yield* receipts.insertIfAbsent(replay));
       yield* sink.write({ events: [threadCreatedEvent({ id: "late", thread, now })] });
       assert.isTrue(Option.isSome(yield* outbox.claimNext({ workerId: "new-worker" })));
     }),
