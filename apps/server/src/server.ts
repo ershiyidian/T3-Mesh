@@ -129,6 +129,8 @@ import * as ProviderInstallation from "./provider/providerInstallation.ts";
 import * as MeshSessionReplicaHttp from "./mesh/MeshSessionReplicaHttp.ts";
 import * as MeshSessionReplicaRuntime from "./mesh/MeshSessionReplicaRuntime.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
+import * as MeshWorkspaceCheckpointTransport from "./mesh/MeshWorkspaceCheckpointTransport.ts";
+import * as MeshWorkspaceCheckpointHost from "./mesh/MeshWorkspaceCheckpointHost.ts";
 import * as MeshExecutionHost from "./mesh/MeshExecutionHost.ts";
 import * as MeshExecutionTargets from "./mesh/MeshExecutionTargets.ts";
 import * as CodexExecServer from "./provider/CodexExecServer.ts";
@@ -630,7 +632,14 @@ const layerScheduledTaskWebhookOrigin = Layer.effect(
   }),
 );
 
+const layerMeshWorkspaceCheckpoints = MeshWorkspaceCheckpointTransport.layerService.pipe(
+  Layer.provide(RuntimeLayer.layerProjectService),
+  Layer.provide(PeerLinks.layer),
+  Layer.provide(layerServerEnvironment),
+  Layer.provide(layerCheckpointStore),
+);
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
+  Layer.provideMerge(layerMeshWorkspaceCheckpoints),
   Layer.provide(
     MeshExecutionTargets.layer.pipe(
       Layer.provide(RuntimeLayer.layerProjectService),
@@ -914,6 +923,11 @@ const layerMakeRoutes = Layer.mergeAll(
     MeshGatewayProxy.layer,
     ServerHttp.layerMeshProviderRemoteHost,
     ServerHttp.layerMeshMediaHost,
+    MeshWorkspaceCheckpointHost.layer.pipe(
+      Layer.provide(layerServerSettings),
+      Layer.provide(RuntimeLayer.layerProjectService),
+      Layer.provide(layerCheckpointStore),
+    ),
     MeshExecutionHost.layerRoutes.pipe(Layer.provide(RuntimeLayer.layerProjectService)),
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,

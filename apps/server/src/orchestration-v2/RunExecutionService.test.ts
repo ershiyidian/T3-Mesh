@@ -1,6 +1,9 @@
+import { MeshWorkspaceCheckpointService } from "./MeshWorkspaceCheckpointService.ts";
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointScopeId,
+  EnvironmentId,
+  ProjectId,
   ChatAttachmentId,
   ChatFileAttachment,
   CommandId,
@@ -1325,11 +1328,25 @@ it.effect("prompts the provider only after a forked baseline capture finishes", 
     } as OrchestrationV2CheckpointScope;
     const run = { id: runId, threadId, ordinal: 1, providerInstanceId } as OrchestrationV2Run;
     const order = yield* Ref.make<ReadonlyArray<string>>([]);
+    const target = {
+      environmentId: EnvironmentId.make("remote"),
+      projectId: ProjectId.make("secondary"),
+    };
+    const appThread = { ...rootAppThread(threadId), additionalWorkspaces: [target] };
     const layerTest = RunExecutionService.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
           McpAppModelContext.layerEmpty,
           PreviewAgentActivity.layer,
+          Layer.mock(MeshWorkspaceCheckpointService)({
+            ownerEnvironmentId: EnvironmentId.make("local"),
+            captureBaselines: ({ targets, scopeId, ordinalWithinScope }) =>
+              Effect.gen(function* () {
+                assert.deepEqual(targets, [target]);
+                yield* Ref.update(order, (current) => [...current, "remote"]);
+                return { scopeId, ordinalWithinScope, outcome: "succeeded" as const, targets: [] };
+              }),
+          }),
           Layer.mock(CheckpointService.CheckpointServiceV2)({
             captureBaseline: () =>
               Effect.sleep("1 second").pipe(
@@ -1351,14 +1368,14 @@ it.effect("prompts the provider only after a forked baseline capture finishes", 
     yield* Effect.gen(function* () {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       const baseline = yield* runExecution.forkBaseline({
-        appThread: rootAppThread(threadId),
+        appThread,
         run,
         checkpointScope,
       });
       const started = yield* runExecution
         .startRootRun({
           commandId: CommandId.make("command:run-execution-forked-baseline"),
-          appThread: rootAppThread(threadId),
+          appThread,
           providerSessionId: ProviderSessionId.make("session:run-execution-forked-baseline"),
           session: {
             events: Stream.never,
@@ -1402,7 +1419,7 @@ it.effect("prompts the provider only after a forked baseline capture finishes", 
       yield* Fiber.join(started);
     }).pipe(Effect.provide(layerTest));
 
-    assert.deepEqual(yield* Ref.get(order), ["baseline", "prompt"]);
+    assert.deepEqual(yield* Ref.get(order), ["remote", "baseline", "prompt"]);
   }),
 );
 

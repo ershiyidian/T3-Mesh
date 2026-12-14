@@ -1,3 +1,6 @@
+import * as Option from "effect/Option";
+import * as MeshCheckpoint from "./MeshWorkspaceCheckpointService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -701,6 +704,8 @@ export const layer: Layer.Layer<
   RunExecutionServiceV2,
   Effect.gen(function* () {
     const scope = yield* Effect.scope;
+    const mesh = yield* Effect.serviceOption(MeshCheckpoint.MeshWorkspaceCheckpointService);
+    const projects = yield* Effect.serviceOption(ProjectService.ProjectService);
     const checkpointService = yield* CheckpointService.CheckpointServiceV2;
     const eventSink = yield* EventSink.EventSinkV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1038,7 +1043,8 @@ export const layer: Layer.Layer<
     ) {
       // Side chats share the parent's worktree; a snapshot would capture the parent's edits.
       if (input.appThread.lineage.sideChat === true) return;
-      yield* checkpointService
+      const thread = input.appThread;
+      const local = checkpointService
         .captureBaseline({
           scope: input.checkpointScope,
           ordinalWithinScope: Math.max(0, input.run.ordinal - 1),
@@ -1053,6 +1059,49 @@ export const layer: Layer.Layer<
                 ),
           ),
         );
+      if (Option.isNone(mesh)) return yield* local;
+      const service = mesh.value;
+      const ownerEnvironmentId = service.ownerEnvironmentId;
+      const targets = MeshCheckpoint.resolveSecondaryWorkspaceTargets(thread, ownerEnvironmentId);
+      if (!targets.length) return yield* local;
+      const primaryWorkspace = thread.primaryWorkspace;
+      let captureLocal = true;
+      if (primaryWorkspace && primaryWorkspace.environmentId !== ownerEnvironmentId) {
+        const home = Option.isSome(projects)
+          ? yield* projects.value
+              .getById(thread.projectId)
+              .pipe(Effect.orElseSucceed(() => Option.none()))
+          : Option.none();
+        captureLocal = MeshCheckpoint.isLocalScopeCwd({
+          scopeCwd: input.checkpointScope.cwd,
+          localHomeWorkspaceRoot: Option.isSome(home) ? home.value.workspaceRoot : null,
+          worktreePath: thread.worktreePath,
+          primaryWorkspace,
+          ownerEnvironmentId,
+        });
+      }
+      yield* Effect.all(
+        [
+          captureLocal ? local : Effect.void,
+          service
+            .captureBaselines({
+              targets,
+              scopeId: input.checkpointScope.id,
+              ordinalWithinScope: Math.max(0, input.run.ordinal - 1),
+            })
+            .pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.logWarning("Mesh baseline capture failed", {
+                      runId: input.run.id,
+                      cause,
+                    }),
+              ),
+            ),
+        ],
+        { concurrency: 2, discard: true },
+      );
     });
 
     return RunExecutionServiceV2.of({
@@ -2153,7 +2202,9 @@ export const layer: Layer.Layer<
         );
         const turnInput = {
           appThread: input.appThread,
-          ...(input.meshEnvironments === undefined ? {} : { meshEnvironments: input.meshEnvironments }),
+          ...(input.meshEnvironments === undefined
+            ? {}
+            : { meshEnvironments: input.meshEnvironments }),
           ...(input.autoWorkspace === true ? { autoWorkspace: true } : {}),
           threadId: input.run.threadId,
           runId: input.run.id,

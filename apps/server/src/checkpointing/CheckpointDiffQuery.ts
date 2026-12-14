@@ -11,11 +11,14 @@ import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { CHECKPOINT_DIFF_MAX_OUTPUT_BYTES } from "../vcs/VcsDriver.ts";
 import { checkpointRefForScopeOrdinal } from "../orchestration-v2/CheckpointService.ts";
+import * as MeshWorkspaceCheckpoint from "../orchestration-v2/MeshWorkspaceCheckpointService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import {
   CheckpointDiffResultInvalidError,
   CheckpointRefUnavailableError,
@@ -85,6 +88,10 @@ export const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const checkpointStore = yield* CheckpointStore.CheckpointStore;
   const digest = yield* Digest.Digest;
+  const meshCheckpoints = yield* Effect.serviceOption(
+    MeshWorkspaceCheckpoint.MeshWorkspaceCheckpointService,
+  );
+  const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
 
   const getTurnDiff: CheckpointDiffQuery["Service"]["getTurnDiff"] = Effect.fn("getTurnDiff")(
     function* (input) {
@@ -118,16 +125,64 @@ export const make = Effect.gen(function* () {
         ),
         Effect.withSpan("checkpoint.turnDiff.lookupContext"),
       );
+      const threadShell = Option.isSome(meshCheckpoints)
+        ? yield* threads.getThreadShell(input.threadId).pipe(Effect.orElseSucceed(() => null))
+        : null;
+      const secondaryTargets =
+        Option.isSome(meshCheckpoints) && threadShell !== null
+          ? MeshWorkspaceCheckpoint.resolveSecondaryWorkspaceTargets(
+              threadShell,
+              meshCheckpoints.value.ownerEnvironmentId,
+            )
+          : [];
+      const hasRemotePrimary =
+        Option.isSome(meshCheckpoints) &&
+        threadShell !== null &&
+        threadShell.primaryWorkspace != null &&
+        threadShell.primaryWorkspace.environmentId !== meshCheckpoints.value.ownerEnvironmentId;
+      const localHomeWorkspaceRoot =
+        hasRemotePrimary && Option.isSome(projectService) && threadShell !== null
+          ? yield* projectService.value.getById(threadShell.projectId).pipe(
+              Effect.map((project) =>
+                Option.isSome(project) ? project.value.workspaceRoot : null,
+              ),
+              Effect.orElseSucceed(() => null),
+            )
+          : null;
+      const isScopeLocal = (scopeCwd: string): boolean => {
+        if (!hasRemotePrimary || threadShell === null || Option.isNone(meshCheckpoints)) {
+          return true;
+        }
+        if (Option.isNone(projectService)) {
+          return false;
+        }
+        return MeshWorkspaceCheckpoint.isLocalScopeCwd({
+          scopeCwd,
+          localHomeWorkspaceRoot,
+          worktreePath: threadShell.worktreePath,
+          primaryWorkspace: threadShell.primaryWorkspace,
+          ownerEnvironmentId: meshCheckpoints.value.ownerEnvironmentId,
+        });
+      };
+      const scopesById = new Map(projection.checkpointScopes.map((scope) => [scope.id, scope]));
       const completedRunIds = new Set(
         projection.runs.filter((run) => run.status === "completed").map((run) => run.id),
       );
-      const readyCheckpoints = projection.checkpoints.filter(
-        (checkpoint) =>
-          checkpoint.status === "ready" &&
-          checkpoint.appRunOrdinal !== null &&
-          checkpoint.runId !== null &&
-          completedRunIds.has(checkpoint.runId),
-      );
+      const readyCheckpoints = projection.checkpoints.filter((checkpoint) => {
+        if (
+          checkpoint.appRunOrdinal === null ||
+          checkpoint.runId === null ||
+          !completedRunIds.has(checkpoint.runId)
+        ) {
+          return false;
+        }
+        if (checkpoint.status === "ready") return true;
+        if (checkpoint.status === "missing" && secondaryTargets.length > 0) {
+          const scope = scopesById.get(checkpoint.scopeId);
+          return scope !== undefined && !isScopeLocal(scope.cwd);
+        }
+        return false;
+      });
       const maxTurnCount = readyCheckpoints.reduce(
         (max, checkpoint) => Math.max(max, checkpoint.appRunOrdinal ?? 0),
         0,
@@ -179,66 +234,17 @@ export const make = Effect.gen(function* () {
         input.fromTurnCount === 0
           ? projection.checkpointScopes.find((scope) => scope.kind === "root_run")
           : undefined;
-      const fromCheckpointRef =
-        input.fromTurnCount === 0
-          ? firstScope === undefined
-            ? undefined
-            : yield* checkpointRefForScopeOrdinal({
-                scopeId: firstScope.id,
-                ordinalWithinScope: 0,
-              }).pipe(Effect.provideService(Digest.Digest, digest))
-          : (
-              parentCheckpoint ??
-              readyCheckpoints.find(
-                (checkpoint) => checkpoint.appRunOrdinal === input.fromTurnCount,
-              )
-            )?.ref;
-      if (fromCheckpointRef === undefined) {
-        return yield* new CheckpointRefUnavailableError({
-          operation,
-          threadId: input.threadId,
-          turnCount: input.fromTurnCount,
-          checkpoint: "from",
-        });
-      }
-
-      const comparison = {
-        cwd: toScope.cwd,
-        fromCheckpointRef,
-        toCheckpointRef: toCheckpoint.ref,
-        fallbackFromToHead: false,
-        ignoreWhitespace,
-      };
-      const authoredPaths = yield* checkpointStore
-        .listAuthoredPaths(comparison)
-        .pipe(Effect.orElseSucceed(() => null));
-      const files =
-        authoredPaths === null
-          ? []
-          : yield* checkpointStore.diffCheckpoints({ ...comparison, format: "numstat" }).pipe(
-              Effect.map(parseTurnDiffFilesFromNumstat),
-              Effect.orElseSucceed(() => []),
-            );
-      const retainedFiles = files.filter((file) => !isGitImport(file, authoredPaths));
-      // Select retained paths before generating a patch, so imported bulk cannot exhaust its output limit.
-      const pathBatches =
-        retainedFiles.length === files.length ? [undefined] : batchFilePaths(retainedFiles);
+      const localScopeCwd = isScopeLocal(toScope.cwd);
+      const matchedFromCheckpoint =
+        parentCheckpoint ??
+        readyCheckpoints.find((checkpoint) => checkpoint.appRunOrdinal === input.fromTurnCount);
       let diff = "";
       let remainingBytes = CHECKPOINT_DIFF_MAX_OUTPUT_BYTES;
-      for (const filePaths of pathBatches) {
-        const patch = yield* checkpointStore
-          .diffCheckpoints({
-            ...comparison,
-            ...(filePaths === undefined ? {} : { filePaths }),
-            // One extra byte distinguishes an exact fit from a truncated patch.
-            maxOutputBytes: remainingBytes + 1,
-          })
-          .pipe(Effect.withSpan("checkpoint.turnDiff.diffCheckpoints"));
+      let truncated = false;
+      const appendPatchWithBudget = (patch: string) => {
         const patchBytes = Buffer.byteLength(patch);
         diff += patch;
         if (patchBytes > remainingBytes) {
-          // Reserve marker space only on overflow, which may trim an earlier batch.
-          // Streaming decode drops an incomplete final UTF-8 character at the byte boundary.
           diff =
             new TextDecoder().decode(
               Buffer.from(diff).subarray(
@@ -248,9 +254,90 @@ export const make = Effect.gen(function* () {
               ),
               { stream: true },
             ) + CHECKPOINT_DIFF_TRUNCATED_MARKER;
-          break;
+          remainingBytes = 0;
+          truncated = true;
+          return;
         }
         remainingBytes -= patchBytes;
+      };
+
+      if (localScopeCwd) {
+        const fromCheckpointRef =
+          input.fromTurnCount === 0
+            ? firstScope === undefined
+              ? undefined
+              : yield* checkpointRefForScopeOrdinal({
+                  scopeId: firstScope.id,
+                  ordinalWithinScope: 0,
+                }).pipe(Effect.provideService(Digest.Digest, digest))
+            : matchedFromCheckpoint?.ref;
+        if (fromCheckpointRef === undefined) {
+          return yield* new CheckpointRefUnavailableError({
+            operation,
+            threadId: input.threadId,
+            turnCount: input.fromTurnCount,
+            checkpoint: "from",
+          });
+        }
+
+        const comparison = {
+          cwd: toScope.cwd,
+          fromCheckpointRef,
+          toCheckpointRef: toCheckpoint.ref,
+          fallbackFromToHead: false,
+          ignoreWhitespace,
+        };
+        const authoredPaths = yield* checkpointStore
+          .listAuthoredPaths(comparison)
+          .pipe(Effect.orElseSucceed(() => null));
+        const files =
+          authoredPaths === null
+            ? []
+            : yield* checkpointStore.diffCheckpoints({ ...comparison, format: "numstat" }).pipe(
+                Effect.map(parseTurnDiffFilesFromNumstat),
+                Effect.orElseSucceed(() => []),
+              );
+        const retainedFiles = files.filter((file) => !isGitImport(file, authoredPaths));
+        // Select retained paths before generating a patch, so imported bulk cannot exhaust its output limit.
+        const pathBatches =
+          retainedFiles.length === files.length ? [undefined] : batchFilePaths(retainedFiles);
+        for (const filePaths of pathBatches) {
+          const patch = yield* checkpointStore
+            .diffCheckpoints({
+              ...comparison,
+              ...(filePaths === undefined ? {} : { filePaths }),
+              // One extra byte distinguishes an exact fit from a truncated patch.
+              maxOutputBytes: remainingBytes + 1,
+            })
+            .pipe(Effect.withSpan("checkpoint.turnDiff.diffCheckpoints"));
+          appendPatchWithBudget(patch);
+          if (truncated) break;
+        }
+      }
+
+      if (Option.isSome(meshCheckpoints) && secondaryTargets.length > 0 && !truncated) {
+        const fromOrdinal =
+          input.fromTurnCount === 0
+            ? 0
+            : matchedFromCheckpoint !== undefined && matchedFromCheckpoint.scopeId === toScope.id
+              ? matchedFromCheckpoint.ordinalWithinScope
+              : undefined;
+        if (fromOrdinal !== undefined) {
+          const batch = yield* meshCheckpoints.value.diffWorkspaces({
+            scopeId: toScope.id,
+            fromOrdinal,
+            toOrdinal: toCheckpoint.ordinalWithinScope,
+            targets: secondaryTargets,
+            ignoreWhitespace,
+          });
+          for (const entry of batch.targets) {
+            if (entry.result.status !== "ready" || entry.result.patch.length === 0) continue;
+            const separator = diff.length > 0 && !diff.endsWith("\n") ? "\n" : "";
+            const header = `# workspace: ${entry.target.environmentId}/${entry.target.projectId}\n`;
+            appendPatchWithBudget(`${separator}${header}${entry.result.patch}`);
+            if (truncated) break;
+          }
+        }
       }
 
       const turnDiff = buildTurnDiffResult(input, diff);

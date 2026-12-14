@@ -1,7 +1,14 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, vi } from "@effect/vitest";
-import { CheckpointRef, CheckpointScopeId, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  CheckpointRef,
+  CheckpointScopeId,
+  EnvironmentId,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -10,7 +17,9 @@ import * as Path from "effect/Path";
 import { checkpointRefForScopeOrdinal } from "../orchestration-v2/CheckpointService.ts";
 import { OrchestratorProjectionError } from "../orchestration-v2/Orchestrator.ts";
 import type { ProjectionCheckpointContext } from "../orchestration-v2/ProjectionStore.ts";
+import * as MeshWorkspaceCheckpoint from "../orchestration-v2/MeshWorkspaceCheckpointService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as CheckpointDiffQuery from "./CheckpointDiffQuery.ts";
@@ -343,3 +352,162 @@ it.effect("preserves an exact-fit filtered patch across batches without a marker
     assert.strictEqual(patchReads, 2);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect("appends secondary mesh workspace diffs and skips offline peers", () => {
+  const envHome = EnvironmentId.make("env:home");
+  const envS1 = EnvironmentId.make("env:s1");
+  const envS2 = EnvironmentId.make("env:s2");
+  const homeProjectId = ProjectId.make("project:home");
+  const s1ProjectId = ProjectId.make("project:s1");
+  const s2ProjectId = ProjectId.make("project:s2");
+  const layer = CheckpointDiffQuery.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getCheckpointContext: () => Effect.succeed(makeProjection()),
+          getThreadShell: () =>
+            Effect.succeed({
+              projectId: homeProjectId,
+              worktreePath: null,
+              primaryWorkspace: null,
+              additionalWorkspaces: [
+                { environmentId: envS1, projectId: s1ProjectId },
+                { environmentId: envS2, projectId: s2ProjectId },
+              ],
+            } as never),
+        }),
+        Layer.mock(CheckpointStore.CheckpointStore)({
+          diffCheckpoints: () => Effect.succeed("diff --git a/home.txt b/home.txt\n+home\n"),
+          listAuthoredPaths: () => Effect.succeed(null),
+        }),
+        Layer.mock(ProjectService.ProjectService)({
+          getById: () => Effect.succeedSome({ workspaceRoot: "/repo" } as never),
+        }),
+        Layer.mock(MeshWorkspaceCheckpoint.MeshWorkspaceCheckpointService)({
+          ownerEnvironmentId: envHome,
+          captureBaselines: () => Effect.die("unused"),
+
+          captureTurn: () => Effect.die("unused"),
+          diffWorkspaces: ({ scopeId, fromOrdinal, toOrdinal }) =>
+            Effect.succeed({
+              scopeId,
+              fromOrdinal,
+              toOrdinal,
+              outcome: "partial",
+              targets: [
+                {
+                  target: { environmentId: envS1, projectId: s1ProjectId },
+                  result: {
+                    status: "ready",
+                    patch: "diff --git a/s1.txt b/s1.txt\n+s1\n",
+                    files: [],
+                  },
+                },
+                {
+                  target: { environmentId: envS2, projectId: s2ProjectId },
+                  result: {
+                    status: "offline",
+                    detail: "offline",
+                  },
+                },
+              ],
+            }),
+          rollbackWorkspaces: () => Effect.die("unused"),
+          getRecordedTurn: () => Effect.undefined,
+          getRecordedRollback: () => Effect.undefined,
+        }),
+      ),
+    ),
+    Layer.provideMerge(NodeCrypto.layer),
+  );
+
+  return Effect.gen(function* () {
+    const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+    const result = yield* query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 2 });
+    assert.include(result.diff, "+home");
+    assert.include(result.diff, "# workspace: env:s1/project:s1\n");
+    assert.include(result.diff, "+s1");
+    assert.notInclude(result.diff, "env:s2");
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect(
+  "skips local CheckpointStore when primaryWorkspace is remote on a foreign scope cwd",
+  () => {
+    const envHome = EnvironmentId.make("env:home");
+    const envS1 = EnvironmentId.make("env:s1");
+    const homeProjectId = ProjectId.make("project:home");
+    const remoteProjectId = ProjectId.make("project:remote");
+    const diffCheckpoints = vi.fn(() => Effect.die("local diffCheckpoints must not run"));
+    const baseProjection = makeProjection();
+    const remoteProjection: ProjectionCheckpointContext = {
+      ...baseProjection,
+      checkpointScopes: baseProjection.checkpointScopes.map((scope) => ({
+        ...scope,
+        cwd: "/foreign/machine/repo",
+      })),
+      checkpoints: baseProjection.checkpoints.map((checkpoint) => ({
+        ...checkpoint,
+        status: "missing" as const,
+      })),
+    };
+    const layer = CheckpointDiffQuery.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ThreadManagement.ThreadManagementService)({
+            getCheckpointContext: () => Effect.succeed(remoteProjection),
+            getThreadShell: () =>
+              Effect.succeed({
+                projectId: homeProjectId,
+                worktreePath: null,
+                primaryWorkspace: { environmentId: envS1, projectId: remoteProjectId },
+                additionalWorkspaces: [],
+              } as never),
+          }),
+          Layer.mock(CheckpointStore.CheckpointStore)({
+            diffCheckpoints,
+            listAuthoredPaths: () => Effect.succeed(null),
+          }),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () => Effect.succeedSome({ workspaceRoot: "/local/home/repo" } as never),
+          }),
+          Layer.mock(MeshWorkspaceCheckpoint.MeshWorkspaceCheckpointService)({
+            ownerEnvironmentId: envHome,
+            captureBaselines: () => Effect.die("unused"),
+
+            captureTurn: () => Effect.die("unused"),
+            diffWorkspaces: ({ scopeId, fromOrdinal, toOrdinal }) =>
+              Effect.succeed({
+                scopeId,
+                fromOrdinal,
+                toOrdinal,
+                outcome: "succeeded",
+                targets: [
+                  {
+                    target: { environmentId: envS1, projectId: remoteProjectId },
+                    result: {
+                      status: "ready",
+                      patch: "diff --git a/remote.txt b/remote.txt\n+remote\n",
+                      files: [],
+                    },
+                  },
+                ],
+              }),
+            rollbackWorkspaces: () => Effect.die("unused"),
+            getRecordedTurn: () => Effect.undefined,
+            getRecordedRollback: () => Effect.undefined,
+          }),
+        ),
+      ),
+      Layer.provideMerge(NodeCrypto.layer),
+    );
+
+    return Effect.gen(function* () {
+      const query = yield* CheckpointDiffQuery.CheckpointDiffQuery;
+      const result = yield* query.getTurnDiff({ threadId, fromTurnCount: 0, toTurnCount: 2 });
+      assert.strictEqual(diffCheckpoints.mock.calls.length, 0);
+      assert.include(result.diff, "# workspace: env:s1/project:remote\n");
+      assert.include(result.diff, "+remote");
+    }).pipe(Effect.provide(layer));
+  },
+);

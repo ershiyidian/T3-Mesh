@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as MeshWorkspaceCheckpoint from "./MeshWorkspaceCheckpointService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -64,6 +65,7 @@ export const layer: Layer.Layer<
     const meshCheckpoints = yield* Effect.serviceOption(
       MeshWorkspaceCheckpoint.MeshWorkspaceCheckpointService,
     );
+    const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
 
     const execute = Effect.fn("orchestrationV2.checkpointCapture.execute")(function* (input: {
       readonly threadId: ThreadId;
@@ -106,6 +108,35 @@ export const layer: Layer.Layer<
 
       const capturedAt = yield* DateTime.now;
       const baselineOrdinalWithinScope = Math.max(0, run.ordinal - 1);
+      const meshContext = Option.isSome(meshCheckpoints)
+        ? yield* Effect.gen(function* () {
+            const thread = yield* projections.getThread(input.threadId);
+            const secondaryTargets = MeshWorkspaceCheckpoint.resolveSecondaryWorkspaceTargets(
+              thread,
+              meshCheckpoints.value.ownerEnvironmentId,
+            );
+            const hasRemotePrimary =
+              thread.primaryWorkspace != null &&
+              thread.primaryWorkspace.environmentId !== meshCheckpoints.value.ownerEnvironmentId;
+            let localScopeCwd = !hasRemotePrimary;
+            if (hasRemotePrimary && Option.isSome(projectService)) {
+              const homeProject = yield* projectService.value
+                .getById(thread.projectId)
+                .pipe(Effect.orElseSucceed(() => Option.none()));
+              localScopeCwd = MeshWorkspaceCheckpoint.isLocalScopeCwd({
+                scopeCwd: scope.cwd,
+                localHomeWorkspaceRoot: Option.isSome(homeProject)
+                  ? homeProject.value.workspaceRoot
+                  : null,
+                worktreePath: thread.worktreePath,
+                primaryWorkspace: thread.primaryWorkspace,
+                ownerEnvironmentId: meshCheckpoints.value.ownerEnvironmentId,
+              });
+            }
+            return { secondaryTargets, localScopeCwd };
+          })
+        : null;
+      const forceMissingLocal = sideChat || (meshContext !== null && !meshContext.localScopeCwd);
       const isPreserved = (ordinalWithinScope: number) =>
         preservedCheckpointOrdinals.includes(ordinalWithinScope);
       // The baselines this capture materializes are attributed to the run materializing them. The
@@ -116,7 +147,7 @@ export const layer: Layer.Layer<
           ordinalWithinScope,
           nodeId: rootNode.id,
           capturedAt: run.requestedAt,
-          forceMissing: sideChat,
+          forceMissing: forceMissingLocal,
         });
       const threadStartCheckpoint =
         baselineOrdinalWithinScope === 0 || isPreserved(0) ? null : yield* materializeBaseline(0);
@@ -130,19 +161,19 @@ export const layer: Layer.Layer<
         ordinalWithinScope: run.ordinal,
         appRunOrdinal: run.ordinal,
         capturedAt,
-        forceMissing: sideChat,
+        forceMissing: forceMissingLocal,
       });
-      if (Option.isSome(meshCheckpoints)) {
-        const thread = yield* projections.getThread(input.threadId);
-        const targets = MeshWorkspaceCheckpoint.resolveThreadWorkspaceTargets(
-          thread,
-          meshCheckpoints.value.ownerEnvironmentId,
-        );
+      if (
+        !sideChat &&
+        Option.isSome(meshCheckpoints) &&
+        meshContext !== null &&
+        meshContext.secondaryTargets.length > 0
+      ) {
         yield* meshCheckpoints.value.captureTurn({
           scopeId: scope.id,
           ordinalWithinScope: run.ordinal,
           baselineOrdinalWithinScope,
-          targets,
+          targets: meshContext.secondaryTargets,
           forceMissing: sideChat,
         });
       }
