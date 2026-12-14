@@ -430,7 +430,7 @@ export function createRemoteSessionRuntime(input: {
           operation: "provider.turn.start",
           payload: {
             session: input.openInput,
-            turn: turnInput,
+            turn: { ...turnInput, meshEnvironments: undefined },
           },
           onLease: (lease) => {
             runSync(

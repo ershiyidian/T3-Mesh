@@ -140,6 +140,7 @@ const fakeServices = (input: { readonly workspaceExists?: boolean } = {}) =>
     const executionQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event, Cause.Done>();
     let interruptCount = 0;
     let ensureThreadCount = 0;
+    let receivedLocalTargets = false;
     let startTurnNativeThreadId: string | null = null;
     let interruptTurnNativeThreadId: string | null = null;
     let openedSession: Parameters<ProviderSessionManager.ProviderSessionManagerV2["Service"]["open"]>[0] | undefined;
@@ -193,6 +194,7 @@ const fakeServices = (input: { readonly workspaceExists?: boolean } = {}) =>
         if (turnInput.providerThread.nativeThreadRef === null) {
           return yield* Effect.die("worker startTurn requires a real nativeThreadRef");
         }
+        receivedLocalTargets = turnInput.meshEnvironments !== undefined;
         startTurnNativeThreadId = turnInput.providerThread.nativeThreadRef.nativeId;
         yield* Queue.offer(executionQueue, runningTurnEvent);
         yield* Effect.forkDetach(
@@ -287,6 +289,9 @@ const fakeServices = (input: { readonly workspaceExists?: boolean } = {}) =>
       },
       get ensureThreadCount() {
         return ensureThreadCount;
+      },
+      get receivedLocalTargets() {
+        return receivedLocalTargets;
       },
       get startTurnNativeThreadId() {
         return startTurnNativeThreadId;
@@ -737,6 +742,7 @@ describe("MeshProviderRemoteRouting", () => {
           ).pipe(Effect.forkChild);
           yield* remoteRuntime.startTurn({
             threadId,
+            meshEnvironments: [{ environmentId: "s1", cwd: "/owner-only-path" }],
             providerThread,
           } as unknown as ProviderAdapter.ProviderAdapterV2TurnInput);
           expect(yield* Queue.take(received)).toEqual({
@@ -749,6 +755,7 @@ describe("MeshProviderRemoteRouting", () => {
           // Worker isolates lease-scoped session ID and overrides cwd to its local workspaceRoot.
           expect(harness.fake.openedSession?.providerSessionId).toMatch(/^mesh-lease:/);
           expect(harness.fake.openedSession?.runtimePolicy.cwd).not.toBe("/owner-only-path");
+          expect(harness.fake.receivedLocalTargets).toBe(false);
           expect(harness.fake.ensureThreadCount).toBe(1);
           expect(harness.fake.startTurnNativeThreadId).toBe("native-codex-thread-1");
           yield* remoteRuntime.interruptTurn({

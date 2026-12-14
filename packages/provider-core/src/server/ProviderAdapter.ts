@@ -520,7 +520,15 @@ export const ProviderAdapterV2Error = Schema.Union([
 ]);
 export type ProviderAdapterV2Error = typeof ProviderAdapterV2Error.Type;
 
+export interface ProviderExecutionEnvironment {
+  readonly environmentId: string;
+  readonly cwd: string;
+  readonly execServerUrl?: string;
+  readonly authBearerToken?: string;
+}
+
 export interface ProviderAdapterV2OpenSessionInput {
+  readonly meshEnvironments?: ReadonlyArray<ProviderExecutionEnvironment>;
   readonly threadId: ThreadId;
   readonly providerSessionId: ProviderSessionId;
   readonly modelSelection: ModelSelection;
@@ -543,6 +551,7 @@ export interface ProviderAdapterV2EnsureThreadInput {
 }
 
 export interface ProviderAdapterV2TurnInput {
+  readonly meshEnvironments?: ReadonlyArray<ProviderExecutionEnvironment>;
   readonly appThread: OrchestrationV2AppThread;
   readonly ownerEnvironmentId?: EnvironmentId;
   readonly autoWorkspace?: boolean;

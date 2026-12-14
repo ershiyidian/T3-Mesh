@@ -230,6 +230,7 @@ export interface ProviderSessionManagerV2Shape {
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly resumeFromSession?: OrchestrationV2ProviderSession;
     readonly initialNativeThreadId?: string;
+    readonly meshEnvironments?: ReadonlyArray<ProviderAdapter.ProviderExecutionEnvironment>;
     readonly initialProviderItemIdentityVersion?: 2;
   }) => Effect.Effect<
     ProviderAdapter.ProviderAdapterV2SessionRuntime,
@@ -3053,10 +3054,11 @@ export const layerWithOptions = (
                 const sessionClosed = yield* Deferred.make<void>();
                 yield* Scope.addFinalizer(sessionScope, Deferred.done(sessionClosed, Exit.void));
                 yield* agentScope.clear(input.threadId);
+                const { meshEnvironments: _localEnvironments, ...remoteInput } = input;
                 const runtime = yield* meshProviderRouter.value
                   .openRemoteSession({
                     projectId: thread.projectId,
-                    openInput: input,
+                    openInput: remoteInput,
                   })
                   .pipe(
                     Effect.provideService(Scope.Scope, sessionScope),
@@ -3169,6 +3171,9 @@ export const layerWithOptions = (
                     modelSelection: input.modelSelection,
                     runtimePolicy: input.runtimePolicy,
                     promptSuggestions: promptSuggestionsEnabled,
+                    ...(input.meshEnvironments === undefined
+                      ? {}
+                      : { meshEnvironments: input.meshEnvironments }),
                     ...(input.resumeFromSession === undefined
                       ? {}
                       : { resumeFromSession: input.resumeFromSession }),

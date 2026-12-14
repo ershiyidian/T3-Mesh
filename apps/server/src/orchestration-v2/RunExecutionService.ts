@@ -625,6 +625,7 @@ export type RunExecutionServiceV2Error = typeof RunExecutionServiceV2Error.Type;
 export interface RunExecutionServiceV2StartRootRunInput {
   readonly commandId: CommandId;
   readonly appThread: OrchestrationV2AppThread;
+  readonly meshEnvironments?: ReadonlyArray<ProviderAdapter.ProviderExecutionEnvironment>;
   readonly autoWorkspace?: boolean;
   readonly providerSessionId: ProviderSessionId;
   readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime;
@@ -2152,6 +2153,7 @@ export const layer: Layer.Layer<
         );
         const turnInput = {
           appThread: input.appThread,
+          ...(input.meshEnvironments === undefined ? {} : { meshEnvironments: input.meshEnvironments }),
           ...(input.autoWorkspace === true ? { autoWorkspace: true } : {}),
           threadId: input.run.threadId,
           runId: input.run.id,
