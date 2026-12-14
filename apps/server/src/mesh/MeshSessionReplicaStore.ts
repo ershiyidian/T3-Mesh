@@ -871,11 +871,7 @@ export const makeMeshSessionReplicaStore = Effect.fn("MeshSessionReplicaStore.ma
     const snapshots = yield* listSnapshots();
     const matching = snapshots.filter((item) => item.threadId === threadId);
     if (matching.length === 0) return null;
-    return matching.reduce((best, candidate) => {
-      const cmp = compareBoundaries(candidate.committedBoundary, best.committedBoundary);
-      if (cmp !== 0) return cmp > 0 ? candidate : best;
-      return candidate.committedAt > best.committedAt ? candidate : best;
-    });
+    return matching.length === 1 ? matching[0]! : null;
   });
 
   const recoverReplica = Effect.fn("MeshSessionReplicaStore.recoverReplica")(function* (input: {

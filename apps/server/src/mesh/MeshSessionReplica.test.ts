@@ -932,6 +932,23 @@ describe("MeshSessionReplica (C1)", () => {
           eventSequence: 20,
           completedAt: 1_765_700_310_000,
         };
+        expect((yield* s2Store.findLatestSnapshotForThread(threadAlpha))?.sourceEnvironmentId).toBe(
+          envLaptop,
+        );
+        const other = yield* makeMeshSessionReplicaService({
+          rootDir: path.join(tmpRoot, "other"),
+          localEnvironmentId: envS1,
+          transport: makeDirectTransport(new Map([[envS2, s2Store]])),
+        });
+        yield* other.replicateCompletedTurn({
+          threadId: threadAlpha,
+          nativeThreadId: nativeIdAlpha,
+          rolloutFilePath: sourceRollout,
+          runStatus: "completed",
+          t3History: { ...makeT3History(b1, 2), sourceEnvironmentId: envS1 },
+          candidates,
+        });
+        expect(yield* s2Store.findLatestSnapshotForThread(threadAlpha)).toBeNull();
         const historyOnlyAck = yield* s2Store.receiveT3History(makeT3History(b2, 4));
         expect(historyOnlyAck.accepted).toBe(true);
         expect(historyOnlyAck.status).toBe("staged_history");
@@ -1931,6 +1948,7 @@ describe("MeshSessionReplica (C1)", () => {
               threadId === threadAlpha
                 ? Effect.succeed({
                     id: threadAlpha,
+                    snapshotSequence: 100,
                     projectId: ProjectId.make("proj-coord"),
                     session: {
                       providerName: "codex",
@@ -2056,6 +2074,12 @@ describe("MeshSessionReplica (C1)", () => {
             expect(hookResult.status).toBe("replicated");
             if (hookResult.status !== "replicated") return;
             expect(hookResult.targetEnvironmentId).toBe(envS2);
+            const db = yield* SqlClient.SqlClient;
+            yield* db`ALTER TABLE orchestration_command_receipts RENAME TO unavailable_receipts`;
+            const failure = yield* coordinator
+              .collectCompletedTurnSnapshot({ threadId: threadAlpha })
+              .pipe(Effect.result);
+            expect(failure._tag).toBe("Failure");
           }).pipe(Effect.provide(sourceCoordLayer));
 
           const receiverCoordLayer = layerMeshSessionReplicaLive({

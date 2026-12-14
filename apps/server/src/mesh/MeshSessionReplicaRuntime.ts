@@ -180,15 +180,30 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
     const loadCommandReceipts = Effect.fnUntraced(function* (
       threadId: ThreadId,
       fallbackTimestamp: number,
-    ): Effect.fn.Return<ReadonlyArray<ReplicaCommandReceipt>> {
-      if (Option.isNone(sqlOpt)) return [];
+    ): Effect.fn.Return<ReadonlyArray<ReplicaCommandReceipt>, MeshSessionReplicaError> {
+      if (Option.isNone(sqlOpt))
+        return yield* new MeshSessionReplicaError({
+          stage: "inspect",
+          threadId,
+          reason: "Command receipt storage is unavailable.",
+        });
       const sql = sqlOpt.value;
       const rows = yield* sql<ReceiptRow>`
       SELECT command_id, result_sequence, status, accepted_at
       FROM orchestration_command_receipts
       WHERE aggregate_kind = 'thread' AND aggregate_id = ${threadId}
       ORDER BY result_sequence ASC
-    `.pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<ReceiptRow>));
+    `.pipe(
+        Effect.mapError(
+          (cause) =>
+            new MeshSessionReplicaError({
+              stage: "inspect",
+              threadId,
+              reason: "Could not load command receipts.",
+              cause,
+            }),
+        ),
+      );
       return rows.map((row) => ({
         commandId: CommandId.make(row.command_id),
         resultSequence: Math.max(0, Math.trunc(row.result_sequence)),
@@ -329,17 +344,29 @@ export const makeMeshSessionReplicaCoordinator = Effect.fn("MeshSessionReplicaCo
       const commandReceipts = yield* loadCommandReceipts(input.threadId, completedAt);
       const snapshotMeta = yield* threads
         .getThreadSnapshot(input.threadId)
-        .pipe(Effect.orElseSucceed(() => null));
-      const maxReceiptSeq = commandReceipts.reduce(
-        (max, item) => Math.max(max, item.resultSequence),
-        0,
-      );
-      const eventSequence = Math.max(
-        0,
-        Math.trunc(snapshotMeta?.snapshotSequence ?? 0),
-        maxReceiptSeq,
-      );
-
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new MeshSessionReplicaError({
+                stage: "inspect",
+                threadId: input.threadId,
+                reason: "Could not read thread snapshot.",
+                cause,
+              }),
+          ),
+        );
+      if (
+        !snapshotMeta ||
+        !Number.isSafeInteger(snapshotMeta.snapshotSequence) ||
+        snapshotMeta.snapshotSequence < 0 ||
+        commandReceipts.some((receipt) => receipt.resultSequence > snapshotMeta.snapshotSequence)
+      )
+        return yield* new MeshSessionReplicaError({
+          stage: "inspect",
+          threadId: input.threadId,
+          reason: "Thread snapshot does not cover the command receipts.",
+        });
+      const eventSequence = snapshotMeta.snapshotSequence;
       const boundary: ReplicaBoundary = {
         runId: targetRun.id,
         runOrdinal: targetRun.ordinal,
