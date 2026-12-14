@@ -282,6 +282,8 @@ function mapReplicaError(
 const eventJson = Schema.fromJsonString(OrchestrationV2DomainEventJson);
 const encodeEvent = Schema.encodeEffect(eventJson);
 const decodeEvent = Schema.decodeEffect(eventJson);
+const sameHistory = Schema.toEquivalence(ReplicaT3HistoryRecord);
+const sameEvent = Schema.toEquivalence(OrchestrationV2DomainEventJson);
 const localEvent = (
   event: OrchestrationV2DomainEvent,
   projectId: ProjectId,
@@ -337,11 +339,12 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
     );
     const existing = yield* readHistory(history.threadId);
     const ids = new Set(events.map((e) => e.id));
+    const localized = events.map((e) => localEvent(e, projectId));
     if (
       events[0]?.type !== "thread.created" ||
       events.some((e) => e.threadId !== history.threadId) ||
       ids.size !== events.length ||
-      existing.some((e, i) => e.event.id !== events[i]?.id) ||
+      existing.some((e, i) => !localized[i] || !sameEvent(e.event, localized[i])) ||
       (existing.length > 0 &&
         events.length === existing.length &&
         existing[0]?.event.type === "thread.created" &&
@@ -354,7 +357,7 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
         threadId: history.threadId,
       });
     }
-    return { events: events.map((e) => localEvent(e, projectId)), prefix: existing.length };
+    return { events: localized, prefix: existing.length };
   });
 
   setLocalThreadFenceEnvironment(config.localEnvironmentId);
@@ -467,6 +470,28 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
         existing.nativeRolloutPath !== null &&
         existing.boundary !== null
       ) {
+        const [staged] = yield* sql<{
+          staged_project_id: string;
+        }>`SELECT staged_project_id FROM mesh_writer_handoffs WHERE thread_id=${request.threadId}`.pipe(
+          Effect.mapError(mapSqlError("stage_target", request.threadId)),
+        );
+        if (
+          existing.sourceEnvironmentId !== request.sourceEnvironmentId ||
+          existing.writerGeneration !== request.writerGeneration ||
+          existing.sourceFinalSequence !== request.sourceFinalSequence ||
+          !boundariesEqual(existing.boundary, request.boundary) ||
+          !existing.t3History ||
+          !sameHistory(existing.t3History, request.t3History) ||
+          staged?.staged_project_id !== request.projectId
+        ) {
+          return yield* new MeshWriterHandoffError({
+            stage: "stage_target",
+            code: "invalid_state",
+            reason: "Retry does not match staged handoff.",
+            threadId: request.threadId,
+            handoffId: request.handoffId,
+          });
+        }
         return {
           staged: true as const,
           handoffId: existing.handoffId,
@@ -501,24 +526,6 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
     const plan = yield* planImport(request.t3History, request.projectId).pipe(
       Effect.mapError(mapSqlError("stage_target", request.threadId)),
     );
-    const recovered = yield* config.replicaReceiver
-      .recoverReplica({
-        sourceEnvironmentId: request.sourceEnvironmentId,
-        threadId: request.threadId,
-        targetCodexHome: config.targetCodexHome,
-      })
-      .pipe(Effect.mapError(mapReplicaError("stage_target", request.threadId, request.handoffId)));
-
-    if (!boundariesEqual(recovered.boundary, request.boundary)) {
-      return yield* new MeshWriterHandoffError({
-        stage: "stage_target",
-        code: "replica_failed",
-        reason: "Recovered dual-history boundary does not match handoff boundary.",
-        threadId: request.threadId,
-        handoffId: request.handoffId,
-      });
-    }
-
     const latestThread = plan.events.findLast(
       (e) => e.type.startsWith("thread.") && "activeProviderThreadId" in e.payload,
     );
@@ -534,7 +541,7 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
       request.t3History.sourceEnvironmentId !== request.sourceEnvironmentId ||
       !boundariesEqual(request.t3History.boundary, request.boundary) ||
       provider?.type !== "provider-thread.updated" ||
-      provider.payload.nativeThreadRef?.nativeId !== recovered.nativeThreadId ||
+      !provider.payload.nativeThreadRef?.nativeId ||
       provider.payload.appThreadId !== request.threadId
     ) {
       return yield* new MeshWriterHandoffError({
@@ -555,6 +562,27 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
           handoffId: request.handoffId,
         });
       }
+    }
+
+    const recovered = yield* config.replicaReceiver
+      .recoverReplica({
+        sourceEnvironmentId: request.sourceEnvironmentId,
+        threadId: request.threadId,
+        targetCodexHome: config.targetCodexHome,
+      })
+      .pipe(Effect.mapError(mapReplicaError("stage_target", request.threadId, request.handoffId)));
+
+    if (
+      provider.payload.nativeThreadRef.nativeId !== recovered.nativeThreadId ||
+      !boundariesEqual(recovered.boundary, request.boundary)
+    ) {
+      return yield* new MeshWriterHandoffError({
+        stage: "stage_target",
+        code: "replica_failed",
+        reason: "Recovered dual-history boundary does not match handoff boundary.",
+        threadId: request.threadId,
+        handoffId: request.handoffId,
+      });
     }
 
     if (config.verifyNativeResume !== undefined) {

@@ -1375,7 +1375,29 @@ describe("MeshWriterHandoffService (C2)", () => {
               replicaSender: senderB,
               replicaReceiver: storeB,
               transport: {
-                stageTarget: (_t, req) => svcARef.stageHandoffTarget(req),
+                stageTarget: (_t, req) =>
+                  Effect.gen(function* () {
+                    const changed = req.t3History.applicationEvents!.map((line, i) =>
+                      i === 0 ? line.replace('"Test"', '"Changed"') : line,
+                    );
+                    expect(changed[0]).not.toEqual(req.t3History.applicationEvents![0]);
+                    const mismatch = yield* Effect.result(
+                      svcARef.stageHandoffTarget({
+                        ...req,
+                        t3History: { ...req.t3History, applicationEvents: changed },
+                      }),
+                    );
+                    expect(Result.isFailure(mismatch)).toBe(true);
+                    const staged = yield* svcARef.stageHandoffTarget(req);
+                    const staleRetry = yield* Effect.result(
+                      svcARef.stageHandoffTarget({
+                        ...req,
+                        writerGeneration: req.writerGeneration + 1,
+                      }),
+                    );
+                    expect(Result.isFailure(staleRetry)).toBe(true);
+                    return staged;
+                  }),
                 activateTarget: (_t, yr) => svcARef.activateHandoffTarget(yr),
                 abortTarget: (_t, inp) => svcARef.abortHandoffTarget(inp),
               },
