@@ -7,11 +7,24 @@ import {
   ProviderThreadId,
   RunId,
   RuntimeRequestId,
+  ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import { resolveThreadLinkHref, threadLinkRefs } from "@t3tools/shared/threadLinks";
+import {
+  ClusterThreadAliasConflictError,
+  allocateLegacyClusterThreadEntries,
+  clusterLogicalEnvironmentId,
+  clusterThreadKey,
+  clusterThreadRefsEqual,
+  createClusterThreadAliasIndex,
+  parseClusterThreadKey,
+  resolveThreadRef,
+  toScopedClusterThreadRef,
+} from "./entities.ts";
 import { presentThreadShell, resolveThreadWorkingStartedAt } from "./models.ts";
 import { v2Projection, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import { deriveLatestThreadRun, deriveThreadRuntime } from "./threadExecution.ts";
@@ -594,5 +607,140 @@ describe("V2 client presentation", () => {
       { requestId: multiRequestId, multiSelect: true },
       { requestId: legacyRequestId, multiSelect: false },
     ]);
+  });
+});
+
+describe("cluster logical thread identity and legacy aliases", () => {
+  const clusterId = "cluster-main";
+  const nodeA = EnvironmentId.make("node-a");
+  const nodeB = EnvironmentId.make("node-b");
+  const nodeC = EnvironmentId.make("node-c");
+  const sharedThreadId = ThreadId.make("thread-shared");
+
+  it("preserves the 2-tuple logical key shape reusing clusterId directly", () => {
+    const logical = { clusterId, logicalThreadId: ThreadId.make("logical-1") };
+    const scoped = toScopedClusterThreadRef(logical);
+    expect(scoped).toEqual({
+      environmentId: clusterLogicalEnvironmentId(clusterId),
+      threadId: ThreadId.make("logical-1"),
+    });
+    expect(scoped.environmentId).toBe(clusterId);
+    expect(parseClusterThreadKey(clusterThreadKey(logical))).toEqual(logical);
+    expect(
+      clusterThreadRefsEqual(
+        [logical],
+        [{ clusterId, logicalThreadId: ThreadId.make("logical-1") }],
+      ),
+    ).toBe(true);
+    expect(
+      clusterThreadRefsEqual(
+        [logical],
+        [{ clusterId, logicalThreadId: ThreadId.make("logical-2") }],
+      ),
+    ).toBe(false);
+  });
+
+  it("allocates distinct logical ids for colliding legacy threadIds from different origins without overwriting", () => {
+    const legacyA = { environmentId: nodeA, threadId: sharedThreadId };
+    const legacyB = { environmentId: nodeB, threadId: sharedThreadId };
+    const entries = allocateLegacyClusterThreadEntries(clusterId, [legacyA, legacyB]);
+    const index = createClusterThreadAliasIndex(clusterId, entries);
+
+    const resolvedA = index.resolveLogicalRef(legacyA);
+    const resolvedB = index.resolveLogicalRef(legacyB);
+    expect(resolvedA).not.toBeNull();
+    expect(resolvedB).not.toBeNull();
+    expect(resolvedA?.clusterId).toBe(clusterId);
+    expect(resolvedB?.clusterId).toBe(clusterId);
+    expect(resolvedA?.logicalThreadId).not.toBe(resolvedB?.logicalThreadId);
+
+    const otherGateway = createClusterThreadAliasIndex(
+      clusterId,
+      allocateLegacyClusterThreadEntries(
+        clusterId,
+        [legacyA],
+        allocateLegacyClusterThreadEntries(clusterId, [legacyB]),
+      ),
+    );
+    expect(otherGateway.resolveLogicalRef(legacyA)).toEqual(resolvedA);
+    expect(otherGateway.resolveLogicalRef(legacyB)).toEqual(resolvedB);
+
+    const reallocated = allocateLegacyClusterThreadEntries(clusterId, [legacyB, legacyA], entries);
+    const reloadedIndex = createClusterThreadAliasIndex(clusterId, reallocated);
+    expect(reloadedIndex.resolveLogicalRef(legacyA)).toEqual(resolvedA);
+    expect(reloadedIndex.resolveLogicalRef(legacyB)).toEqual(resolvedB);
+  });
+
+  it("preserves standalone behavior and never infers identity from an unmapped writer or origin", () => {
+    const standalone = { environmentId: nodeA, threadId: sharedThreadId };
+    expect(resolveThreadRef(standalone)).toEqual(standalone);
+
+    const entries = allocateLegacyClusterThreadEntries(clusterId, [
+      { environmentId: nodeA, threadId: sharedThreadId },
+      { environmentId: nodeB, threadId: sharedThreadId },
+    ]);
+    const index = createClusterThreadAliasIndex(clusterId, [
+      ...entries,
+      {
+        clusterId: "other-cluster",
+        logicalThreadId: ThreadId.make("other-logical"),
+        legacyRefs: [{ environmentId: nodeC, threadId: sharedThreadId }],
+      },
+    ]);
+
+    const unmapped = { environmentId: nodeC, threadId: sharedThreadId };
+    expect(index.resolveLogicalRef(unmapped)).toBeNull();
+    expect(index.resolveScopedRef(unmapped)).toBeNull();
+    expect(resolveThreadRef(unmapped, index)).toEqual(unmapped);
+
+    const canonicalA = index.resolveScopedRef(standalone)!;
+    expect(index.resolveScopedRef(canonicalA)).toEqual(canonicalA);
+    expect(index.legacyRefsFor(canonicalA.threadId)).toEqual([standalone]);
+  });
+
+  it("throws on conflicting alias mappings for the same legacy origin ref", () => {
+    const legacyA = { environmentId: nodeA, threadId: sharedThreadId };
+    expect(() =>
+      createClusterThreadAliasIndex(clusterId, [
+        { clusterId, logicalThreadId: ThreadId.make("logical-a"), legacyRefs: [legacyA] },
+        { clusterId, logicalThreadId: ThreadId.make("logical-b"), legacyRefs: [legacyA] },
+      ]),
+    ).toThrow(ClusterThreadAliasConflictError);
+  });
+
+  it("resolves legacy v2, hosted, and v1 thread links through the cluster alias index", () => {
+    const legacyA = { environmentId: nodeA, threadId: sharedThreadId };
+    const legacyB = { environmentId: nodeB, threadId: sharedThreadId };
+    const entries = allocateLegacyClusterThreadEntries(clusterId, [legacyA, legacyB]);
+    const index = createClusterThreadAliasIndex(clusterId, entries);
+    const canonicalA = index.resolveScopedRef(legacyA)!;
+    const canonicalB = index.resolveScopedRef(legacyB)!;
+
+    expect(
+      resolveThreadLinkHref(`https://app.t3.codes/threads/node-a/${sharedThreadId}`, {
+        knownRefs: index.knownLinkRefs(),
+        resolveAlias: index.resolveScopedRef,
+      }),
+    ).toEqual(canonicalA);
+    expect(
+      resolveThreadLinkHref(`t3-thread://v2/node-b/${sharedThreadId}`, {
+        knownRefs: index.knownLinkRefs(),
+        resolveAlias: index.resolveScopedRef,
+      }),
+    ).toEqual(canonicalB);
+    expect(
+      resolveThreadLinkHref(`t3-thread://v1/${sharedThreadId}`, {
+        messageEnvironmentId: nodeC,
+        knownRefs: index.knownLinkRefs(),
+        resolveAlias: index.resolveScopedRef,
+      }),
+    ).toBeNull();
+    expect(
+      threadLinkRefs(
+        `<t3-thread://v2/node-a/${sharedThreadId}> <t3-thread://v2/node-b/${sharedThreadId}>`,
+        clusterLogicalEnvironmentId(clusterId),
+        index.resolveScopedRef,
+      ),
+    ).toEqual([canonicalA, canonicalB]);
   });
 });
