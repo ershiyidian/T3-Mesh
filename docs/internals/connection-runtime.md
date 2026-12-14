@@ -194,3 +194,14 @@ A completion notification can contain items newer than the installed client.
 Keep decodable items and deliver the terminal event. An unrecognized outcome is
 reported as a protocol failure so the UI cannot mistakenly claim success.
 This does not establish whether a remote command already changed files.
+
+### Managed API connections
+
+A managed API instance connects directly by default. With an explicit
+`T3_MESH_CODEX_PROXIES` list of comma-separated HTTP proxy URLs in its instance
+environment, the instance owns one loopback connector across turns. Proxy
+selection applies to subsequent requests. Late completions cannot undo it.
+Changing from direct mode requires a fresh runtime because the original
+process already has the upstream URL. A slow first token or a lost response
+cannot establish that the upstream did no work. The connector retries only
+known connection failures before consuming the body or sending the request.

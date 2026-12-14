@@ -17,6 +17,8 @@ import * as CodexInstallation from "./CodexInstallation.ts";
 import { makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
 import { COMMAND_TIMEOUT_MS } from "./CodexManagedTokenProtocol.ts";
 import { materializeCodexShadowHome } from "./Drivers/CodexHomeLayout.ts";
+import { makeCodexApiEgress } from "./CodexApiEgress.ts";
+import * as Scope from "effect/Scope";
 import * as MeshCodexApi from "./MeshCodexApi.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 
@@ -90,6 +92,35 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
       ?.value.trim();
   const apiKey = configuredVariable("OPENAI_API_KEY");
   const apiBaseUrl = configuredVariable("OPENAI_BASE_URL");
+  const proxyVariable = "T3_MESH_CODEX_PROXIES";
+  const proxies =
+    configuredVariable(proxyVariable)
+      ?.split(",")
+      .map((value) => value.trim())
+      .filter(Boolean) ?? [];
+  const scope = yield* Effect.scope;
+  const egress = yield* Effect.cached(
+    makeCodexApiEgress({
+      targetBaseUrl: apiBaseUrl ?? "",
+      routes: proxies.length
+        ? proxies.map((proxyUrl, index) => ({
+            id: String(index),
+            kind: "proxy" as const,
+            proxyUrl,
+          }))
+        : [{ id: "direct", kind: "direct" }],
+    }).pipe(
+      Effect.provideService(Scope.Scope, scope),
+      Effect.mapError(
+        (cause) =>
+          new ProviderSetupError({
+            instanceId: options.instanceId,
+            operation: "runtime",
+            detail: cause.message,
+          }),
+      ),
+    ),
+  );
   const resolve = Effect.gen(function* () {
     const executable = yield* installation.acquire().pipe(
       Effect.mapError(
@@ -133,6 +164,9 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
     delete environment.OPENAI_API_KEY;
     delete environment.OPENAI_BASE_URL;
     delete environment[API_KEY_ENV];
+    for (const key of Object.keys(environment)) {
+      if (key.toUpperCase() === proxyVariable) delete environment[key];
+    }
 
     let revision: string;
     let argumentsForProvider: string;
@@ -148,7 +182,7 @@ export const makeCodexManagedRuntime = Effect.fn("makeCodexManagedRuntime")(func
         Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
       );
       revision = `${API_PROVIDER}:${baseUrl}`;
-      argumentsForProvider = apiLaunchArgs(baseUrl);
+      argumentsForProvider = apiLaunchArgs((yield* egress).baseUrl);
     } else {
       // Establish renewal availability before auth.access can consume a refresh token.
       const endpoint = yield* broker.endpoint.pipe(

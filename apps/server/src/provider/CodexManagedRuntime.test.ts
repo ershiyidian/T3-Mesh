@@ -106,6 +106,28 @@ it.live.each(
           PATH: hostEnv.PATH,
           SystemRoot: hostEnv.SystemRoot,
         };
+        if (source === "managed" && account === "primary") {
+          const variable = "T3_MESH_CODEX_PROXIES";
+          const api = yield* makeCodexManagedRuntime({
+            instanceId,
+            enabled: true,
+            config: decodeSettings({ setupMode: "managed", homePath: sharedHome }),
+            environment: { [variable]: "http://127.0.0.1:8123" },
+            instanceEnvironment: [
+              { name: "OPENAI_API_KEY", value: "dummy", sensitive: true },
+              { name: "OPENAI_BASE_URL", value: "https://example.test/v1", sensitive: false },
+              { name: variable, value: "http://127.0.0.1:8123", sensitive: false },
+            ],
+          });
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const first = yield* api.resolve;
+              assert.isUndefined(first.environment[variable]);
+              assert.include(first.config.launchArgs, "http://127.0.0.1:");
+              assert.equal((yield* api.resolve).config.launchArgs, first.config.launchArgs);
+            }),
+          );
+        }
         const runtime = yield* makeCodexManagedRuntime({
           instanceId,
           enabled: true,
