@@ -4,6 +4,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -29,6 +30,7 @@ import * as CheckpointService from "./CheckpointService.ts";
 import * as CheckpointCaptureService from "./CheckpointCaptureService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as MeshWorkspaceCheckpoint from "./MeshWorkspaceCheckpointService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 const layerProjectionStoreTest = Layer.mergeAll(
@@ -1119,5 +1121,278 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
       const checkpoint = checkpoints.find((candidate) => candidate.id === runs[0]?.checkpointId);
       assert.equal(checkpoint?.status, "missing");
     }),
+  );
+
+  it.effect(
+    "records per-node workspace captures and tolerates partial offline targets when mesh checkpoints are wired",
+    () =>
+      Effect.gen(function* () {
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const meshThreadId = ThreadId.make("thread:checkpoint-capture-mesh");
+        const meshRunId = RunId.make("run:checkpoint-capture-mesh");
+        const meshScopeId = CheckpointScopeId.make("scope:checkpoint-capture-mesh");
+        const meshRootNodeId = NodeId.make("node:checkpoint-capture-mesh-root");
+        const meshProviderThreadId = ProviderThreadId.make(
+          "provider-thread:checkpoint-capture-mesh",
+        );
+        const envHome = EnvironmentId.make("env:home");
+        const envS1 = EnvironmentId.make("env:s1");
+        const envS2 = EnvironmentId.make("env:s2");
+        const primaryWorkspace = {
+          environmentId: envS1,
+          projectId: ProjectId.make("project:api-s1"),
+        };
+        const offlineWorkspace = {
+          environmentId: envS2,
+          projectId: ProjectId.make("project:api-s2"),
+        };
+
+        const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
+          {
+            id: EventId.make("event:checkpoint-capture-mesh:thread"),
+            type: "thread.created",
+            threadId: meshThreadId,
+            occurredAt: now,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: meshThreadId,
+              projectId,
+              title: "Mesh workspace capture",
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              primaryWorkspace,
+              additionalWorkspaces: [primaryWorkspace, offlineWorkspace],
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: meshThreadId,
+              },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          },
+          {
+            id: EventId.make("event:checkpoint-capture-mesh:provider-thread"),
+            type: "provider-thread.updated",
+            threadId: meshThreadId,
+            driver,
+            providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: meshProviderThreadId,
+              driver,
+              providerInstanceId,
+              providerSessionId: null,
+              appThreadId: meshThreadId,
+              ownerNodeId: meshRootNodeId,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make("event:checkpoint-capture-mesh:run"),
+            type: "run.updated",
+            threadId: meshThreadId,
+            runId: meshRunId,
+            nodeId: meshRootNodeId,
+            providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: meshRunId,
+              threadId: meshThreadId,
+              ordinal: 1,
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: meshProviderThreadId,
+              userMessageId: MessageId.make("message:checkpoint-capture-mesh"),
+              rootNodeId: meshRootNodeId,
+              activeAttemptId: null,
+              status: "waiting",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+          {
+            id: EventId.make("event:checkpoint-capture-mesh:node"),
+            type: "node.updated",
+            threadId: meshThreadId,
+            runId: meshRunId,
+            nodeId: meshRootNodeId,
+            providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: meshRootNodeId,
+              threadId: meshThreadId,
+              runId: meshRunId,
+              parentNodeId: null,
+              rootNodeId: meshRootNodeId,
+              kind: "root_turn",
+              status: "waiting",
+              countsForRun: true,
+              providerThreadId: meshProviderThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: null,
+              checkpointScopeId: meshScopeId,
+              startedAt: now,
+              completedAt: null,
+            },
+          },
+          {
+            id: EventId.make("event:checkpoint-capture-mesh:scope"),
+            type: "checkpoint-scope.created",
+            threadId: meshThreadId,
+            runId: meshRunId,
+            nodeId: meshRootNodeId,
+            occurredAt: now,
+            payload: {
+              id: meshScopeId,
+              threadId: meshThreadId,
+              runId: meshRunId,
+              nodeId: meshRootNodeId,
+              parentScopeId: null,
+              providerThreadId: meshProviderThreadId,
+              kind: "root_run",
+              ordinalWithinParent: 0,
+              advancesAppRunCount: true,
+              cwd: "/repo",
+              createdAt: now,
+            },
+          },
+        ];
+        yield* Effect.forEach(events, (event) => projectionStore.apply(event));
+
+        const captured = {
+          id: CheckpointId.make("checkpoint:mesh-captured-1"),
+          threadId: meshThreadId,
+          scopeId: meshScopeId,
+          runId: meshRunId,
+          nodeId: meshRootNodeId,
+          parentCheckpointId: null,
+          ordinalWithinScope: 1,
+          appRunOrdinal: 1,
+          ref: CheckpointRef.make("checkpoint-ref:mesh-captured-1"),
+          status: "ready" as const,
+          files: [],
+          capturedAt: now,
+        };
+
+        const transportLayer = Layer.succeed(
+          MeshWorkspaceCheckpoint.MeshWorkspaceCheckpointTransport,
+          {
+            ownerEnvironmentId: envHome,
+            captureBaseline: (req) =>
+              Effect.succeed({ status: "ready", checkpointRef: req.checkpointRef, created: true }),
+            captureAndDiff: (req) =>
+              req.target.environmentId === envS2
+                ? Effect.fail(
+                    new MeshWorkspaceCheckpoint.WorkspaceTargetTransportError({
+                      environmentId: req.target.environmentId,
+                      projectId: req.target.projectId,
+                      reason: "offline",
+                      detail: "s2 offline",
+                    }),
+                  )
+                : Effect.succeed({
+                    status: "ready",
+                    checkpointRef: req.checkpointRef,
+                    baselineCheckpointRef: req.baselineCheckpointRef ?? null,
+                    baselineMissing: false,
+                    files: [
+                      {
+                        path: `${req.target.environmentId}.txt`,
+                        kind: "modified",
+                        additions: 1,
+                        deletions: 0,
+                      },
+                    ],
+                  }),
+            diff: () => Effect.succeed({ status: "ready", patch: "", files: [] }),
+            rollback: () => Effect.succeed({ status: "restored" }),
+            deleteRefs: () => Effect.void,
+          },
+        );
+        const meshServiceLayer = MeshWorkspaceCheckpoint.layer.pipe(
+          Layer.provide(Layer.mergeAll(transportLayer, NodeCrypto.layer)),
+        );
+        const layerCapture = Layer.mergeAll(
+          meshServiceLayer,
+          CheckpointCaptureService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                IdAllocator.layer,
+                meshServiceLayer,
+                Layer.mock(CheckpointService.CheckpointServiceV2)({
+                  materializeBaselineCheckpoint: () =>
+                    Effect.succeed({ ...captured, runId: null, ordinalWithinScope: 0 }),
+                  capture: () => Effect.succeed(captured),
+                }),
+                Layer.mock(EventSink.EventSinkV2)({
+                  commitCommand: (input) =>
+                    Effect.forEach(input.events, (committed) =>
+                      projectionStore.apply(committed),
+                    ).pipe(Effect.as({ committed: true } as never), Effect.orDie),
+                }),
+              ),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* CheckpointCaptureService.CheckpointCaptureServiceV2;
+          const meshCheckpoints = yield* MeshWorkspaceCheckpoint.MeshWorkspaceCheckpointService;
+          yield* service.execute({
+            threadId: meshThreadId,
+            runId: meshRunId,
+            scopeId: meshScopeId,
+          });
+
+          const recorded = yield* meshCheckpoints.getRecordedTurn({
+            scopeId: meshScopeId,
+            ordinalWithinScope: 1,
+          });
+          assert.isDefined(recorded);
+          assert.equal(recorded?.outcome, "partial");
+          assert.deepEqual(
+            recorded?.targets.map((entry) => [
+              entry.target.environmentId,
+              entry.target.projectId,
+              entry.result.status,
+            ]),
+            [
+              [envS1, primaryWorkspace.projectId, "ready"],
+              [envHome, projectId, "ready"],
+              [envS2, offlineWorkspace.projectId, "offline"],
+            ],
+          );
+        }).pipe(Effect.provide(layerCapture));
+
+        const { runs } = yield* projectionStore.getThreadRecords(meshThreadId, ["runs"]);
+        assert.equal(runs[0]?.status, "completed");
+        assert.equal(runs[0]?.checkpointId, captured.id);
+      }),
   );
 });
