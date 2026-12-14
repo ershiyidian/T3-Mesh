@@ -182,6 +182,7 @@ import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
 import { readKnownNodeTrustGuard, syncPersistedKnownNodes } from "./mesh/MeshKnownNodeStore.ts";
 import { buildMeshNodeRegistry, buildProviderRoutes } from "./mesh/MeshNodeRegistry.ts";
 import { mergeMeshShellSnapshots } from "./mesh/MeshShellAggregator.ts";
+import { listMeshThreadAliases } from "./mesh/MeshThreadAliasStore.ts";
 import * as MeshEventReplication from "./mesh/MeshEventReplication.ts";
 import {
   fetchMeshPeerProviderCatalogs,
@@ -1925,8 +1926,7 @@ export const layerWsRpc = (
         };
         const links = yield* peerLinks.list.pipe(
           Effect.mapError(
-            (cause) =>
-              new MeshControlPlaneError({ reason: "unavailable", message: cause.message }),
+            (cause) => new MeshControlPlaneError({ reason: "unavailable", message: cause.message }),
           ),
         );
         const peer = yield* PeerMcpClient.PeerMcpClient;
@@ -1961,19 +1961,17 @@ export const layerWsRpc = (
           ...remote.snapshots.map((item) => item.environmentId),
         ];
         const allReplicatedSnapshots = Option.isSome(meshReplicationOption)
-          ? yield* meshReplicationOption.value
-              .readAllCachedShellSnapshots(directFetchedIds)
-              .pipe(
-                Effect.map((cached) =>
-                  includeArchived === false
-                    ? cached.map((entry) => ({
-                        ...entry,
-                        snapshot: { ...entry.snapshot, archivedThreads: [] },
-                      }))
-                    : cached,
-                ),
-                Effect.orElseSucceed(() => []),
-              )
+          ? yield* meshReplicationOption.value.readAllCachedShellSnapshots(directFetchedIds).pipe(
+              Effect.map((cached) =>
+                includeArchived === false
+                  ? cached.map((entry) => ({
+                      ...entry,
+                      snapshot: { ...entry.snapshot, archivedThreads: [] },
+                    }))
+                  : cached,
+              ),
+              Effect.orElseSucceed(() => []),
+            )
           : [];
         const liveReplicatedSources = allReplicatedSnapshots.filter((entry) =>
           natsOnlineIds.has(entry.environmentId),
@@ -1991,12 +1989,17 @@ export const layerWsRpc = (
         ];
         const observedAt = yield* Clock.currentTimeMillis;
         const trust = readKnownNodeTrustGuard(config.stateDir);
+        const clusterId = trust.caPublicKeyPem ? trust.clusterId : undefined;
+        const threadAliasRecords = clusterId
+          ? yield* listMeshThreadAliases(sql).pipe(Effect.orElseSucceed(() => []))
+          : [];
         return mergeMeshShellSnapshots(
           sources,
           observedAt,
           remote.unavailableEnvironments.filter((envId) => !liveReplicatedIds.has(envId)),
           offlineCachedSnapshots,
-          trust.caPublicKeyPem ? trust.clusterId : undefined,
+          clusterId,
+          threadAliasRecords,
         );
       });
 
@@ -2792,8 +2795,9 @@ export const layerWsRpc = (
           const providers = yield* providerRegistry.getProviders;
           const natsStatus = NatsMeshPlane.getNatsMeshStatus();
           const links = yield* peerLinks.list.pipe(
-            Effect.mapError((cause) =>
-              new MeshControlPlaneError({ reason: "unavailable", message: cause.message }),
+            Effect.mapError(
+              (cause) =>
+                new MeshControlPlaneError({ reason: "unavailable", message: cause.message }),
             ),
           );
           const linkedEnvironmentIds = new Set(links.map((link) => link.environmentId));
@@ -2835,11 +2839,11 @@ export const layerWsRpc = (
             discoveredServers: natsStatus.onlineNodes
               .filter((node) => !linkedEnvironmentIds.has(EnvironmentId.make(node.nodeId)))
               .map((node) => ({
-              environmentId: EnvironmentId.make(node.nodeId),
-              label: node.label,
-              lastSeenAt: node.updatedAt,
-              leaseExpiresAt: node.updatedAt + 60_000,
-              capabilities: ["mesh.nats"],
+                environmentId: EnvironmentId.make(node.nodeId),
+                label: node.label,
+                lastSeenAt: node.updatedAt,
+                leaseExpiresAt: node.updatedAt + 60_000,
+                capabilities: ["mesh.nats"],
               })),
             nowMs: now,
           });
@@ -2866,10 +2870,9 @@ export const layerWsRpc = (
                 Stream.drop(1),
                 Stream.as(undefined),
               );
-              const updates = Stream.mergeAll(
-                [localChanges, remoteChanges, presencePulse],
-                { concurrency: "unbounded" },
-              ).pipe(
+              const updates = Stream.mergeAll([localChanges, remoteChanges, presencePulse], {
+                concurrency: "unbounded",
+              }).pipe(
                 Stream.debounce("50 millis"),
                 Stream.mapEffect(() => computeMeshViewSnapshot(includeArchived)),
                 Stream.filter((snapshot) => {
@@ -2890,8 +2893,9 @@ export const layerWsRpc = (
             providerRegistry.getProviders,
             projectService.listShells(),
           ]).pipe(
-            Effect.mapError((cause) =>
-              new MeshControlPlaneError({ reason: "unavailable", message: String(cause) }),
+            Effect.mapError(
+              (cause) =>
+                new MeshControlPlaneError({ reason: "unavailable", message: String(cause) }),
             ),
           );
           const localProjects = projects.map((item) => ({
@@ -2918,8 +2922,9 @@ export const layerWsRpc = (
             projectIdentities: localProjectIdentities,
           }));
           const links = yield* peerLinks.list.pipe(
-            Effect.mapError((cause) =>
-              new MeshControlPlaneError({ reason: "unavailable", message: cause.message }),
+            Effect.mapError(
+              (cause) =>
+                new MeshControlPlaneError({ reason: "unavailable", message: cause.message }),
             ),
           );
           const peer = yield* PeerMcpClient.PeerMcpClient;
@@ -3331,7 +3336,7 @@ export const layerWsRpc = (
               input.resource._tag === "native-app-icon" ||
               input.resource._tag === "environment-theme-background" ||
               input.resource._tag === "tool-output-image" ||
-      input.resource._tag === "mesh-media" ||
+              input.resource._tag === "mesh-media" ||
               input.resource._tag === SOURCE_CONTROL_MEDIA_ASSET ||
               // A network path is served only from the thread's project, looked up below.
               (input.resource._tag === "media-file" &&
@@ -3875,9 +3880,7 @@ export const layer = Layer.unwrap(
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerMcpClient = yield* PeerMcpClient.PeerMcpClient;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
-    const meshReplication = yield* Effect.serviceOption(
-      MeshEventReplication.MeshEventReplication,
-    );
+    const meshReplication = yield* Effect.serviceOption(MeshEventReplication.MeshEventReplication);
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
       "GET",

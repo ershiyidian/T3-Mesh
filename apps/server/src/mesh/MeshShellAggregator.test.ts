@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, type OrchestrationV2ShellSnapshot } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId, type OrchestrationV2ShellSnapshot } from "@t3tools/contracts";
+import { deriveLegacyLogicalThreadId } from "./MeshHomeQaArchive.ts";
 import { diffMeshShellSnapshots, mergeMeshShellSnapshots } from "./MeshShellAggregator.ts";
 
 const emptySnapshot = (snapshotSequence: number) =>
@@ -10,6 +11,18 @@ const emptySnapshot = (snapshotSequence: number) =>
     threads: [],
     archivedThreads: [],
   }) as OrchestrationV2ShellSnapshot;
+
+const snapshotWithThreads = (
+  snapshotSequence: number,
+  threadIds: ReadonlyArray<ThreadId>,
+): OrchestrationV2ShellSnapshot =>
+  ({
+    schemaVersion: 1,
+    snapshotSequence,
+    projects: [],
+    threads: threadIds.map((id) => ({ id })),
+    archivedThreads: [],
+  }) as unknown as OrchestrationV2ShellSnapshot;
 
 describe("MeshShellAggregator", () => {
   it("retains owner identity and each source's authoritative sequence", () => {
@@ -115,5 +128,197 @@ describe("MeshShellAggregator", () => {
     expect(unavailableOnlyDelta.upsertedNodes).toEqual([]);
     expect(unavailableOnlyDelta.removedEnvironments).toEqual([]);
     expect(unavailableOnlyDelta.unavailableEnvironments).toEqual([envB, envC]);
+  });
+
+  it("maps handed-off threads to the active writer across hops while preserving origin and updating revision", () => {
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const envC = EnvironmentId.make("env-c");
+    const threadId = ThreadId.make("thread-1");
+    const clusterId = "cluster-1";
+    const originLogicalId = deriveLegacyLogicalThreadId(envA, threadId);
+
+    const preYield = mergeMeshShellSnapshots(
+      [{ environmentId: envA, snapshot: snapshotWithThreads(5, [threadId]) }],
+      100,
+      [],
+      [],
+      clusterId,
+      [
+        {
+          logicalThreadId: originLogicalId,
+          legacyRefs: [{ environmentId: envA, threadId }],
+          writerRef: { environmentId: envA, threadId },
+          writerGeneration: 1,
+          conflicted: false,
+        },
+      ],
+    );
+    expect(preYield.threadAliases).toEqual([
+      {
+        clusterId,
+        logicalThreadId: originLogicalId,
+        legacyRefs: [{ environmentId: envA, threadId }],
+        writerRef: { environmentId: envA, threadId },
+      },
+    ]);
+
+    const postHop2 = mergeMeshShellSnapshots(
+      [
+        { environmentId: envA, snapshot: snapshotWithThreads(5, [threadId]) },
+        { environmentId: envC, snapshot: snapshotWithThreads(9, [threadId]) },
+      ],
+      200,
+      [envB],
+      [],
+      clusterId,
+      [
+        {
+          logicalThreadId: originLogicalId,
+          legacyRefs: [
+            { environmentId: envC, threadId },
+            { environmentId: envA, threadId },
+            { environmentId: envB, threadId },
+          ],
+          writerRef: { environmentId: envC, threadId },
+          writerGeneration: 2,
+          conflicted: false,
+        },
+      ],
+    );
+    expect(postHop2.threadAliases).toEqual([
+      {
+        clusterId,
+        logicalThreadId: originLogicalId,
+        legacyRefs: [
+          { environmentId: envA, threadId },
+          { environmentId: envB, threadId },
+          { environmentId: envC, threadId },
+        ],
+        writerRef: { environmentId: envC, threadId },
+      },
+    ]);
+
+    const sameNodesDifferentWriter = mergeMeshShellSnapshots(
+      [
+        { environmentId: envA, snapshot: snapshotWithThreads(5, [threadId]) },
+        { environmentId: envC, snapshot: snapshotWithThreads(9, [threadId]) },
+      ],
+      200,
+      [envB],
+      [],
+      clusterId,
+      [
+        {
+          logicalThreadId: originLogicalId,
+          legacyRefs: [
+            { environmentId: envA, threadId },
+            { environmentId: envB, threadId },
+            { environmentId: envC, threadId },
+          ],
+          writerRef: { environmentId: envB, threadId },
+          writerGeneration: 1,
+          conflicted: false,
+        },
+      ],
+    );
+    expect(postHop2.revision).not.toBe(sameNodesDifferentWriter.revision);
+  });
+
+  it("forbids misrouting on known writer or legacyRef conflicts", () => {
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const envC = EnvironmentId.make("env-c");
+    const threadId = ThreadId.make("thread-shared");
+    const clusterId = "cluster-1";
+    const logicalA = deriveLegacyLogicalThreadId(envA, threadId);
+    const logicalC = deriveLegacyLogicalThreadId(envC, threadId);
+
+    const conflictedView = mergeMeshShellSnapshots(
+      [
+        { environmentId: envA, snapshot: snapshotWithThreads(5, [threadId]) },
+        { environmentId: envB, snapshot: snapshotWithThreads(6, [threadId]) },
+        { environmentId: envC, snapshot: snapshotWithThreads(7, [threadId]) },
+      ],
+      300,
+      [],
+      [],
+      clusterId,
+      [
+        {
+          logicalThreadId: logicalA,
+          legacyRefs: [
+            { environmentId: envA, threadId },
+            { environmentId: envB, threadId },
+          ],
+          writerRef: { environmentId: envB, threadId },
+          writerGeneration: 1,
+          conflicted: false,
+        },
+        {
+          logicalThreadId: logicalC,
+          legacyRefs: [
+            { environmentId: envC, threadId },
+            { environmentId: envB, threadId },
+          ],
+          writerRef: { environmentId: envB, threadId },
+          writerGeneration: 1,
+          conflicted: false,
+        },
+      ],
+    );
+
+    expect(conflictedView.threadAliases).toEqual([
+      {
+        clusterId,
+        logicalThreadId: logicalA,
+        legacyRefs: [
+          { environmentId: envA, threadId },
+          { environmentId: envB, threadId },
+        ],
+      },
+      {
+        clusterId,
+        logicalThreadId: logicalC,
+        legacyRefs: [
+          { environmentId: envB, threadId },
+          { environmentId: envC, threadId },
+        ],
+      },
+    ]);
+
+    const explicitConflictView = mergeMeshShellSnapshots(
+      [
+        { environmentId: envA, snapshot: snapshotWithThreads(5, [threadId]) },
+        { environmentId: envB, snapshot: snapshotWithThreads(6, [threadId]) },
+      ],
+      310,
+      [],
+      [],
+      clusterId,
+      [
+        {
+          logicalThreadId: logicalA,
+          legacyRefs: [
+            { environmentId: envA, threadId },
+            { environmentId: envB, threadId },
+          ],
+          writerRef: { environmentId: envB, threadId },
+          writerGeneration: 2,
+          conflicted: true,
+        },
+      ],
+    );
+
+    expect(explicitConflictView.threadAliases).toEqual([
+      {
+        clusterId,
+        logicalThreadId: logicalA,
+        legacyRefs: [
+          { environmentId: envA, threadId },
+          { environmentId: envB, threadId },
+        ],
+      },
+    ]);
   });
 });

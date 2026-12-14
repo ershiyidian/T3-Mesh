@@ -14,6 +14,7 @@ import {
   REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS,
 } from "../orchestration-v2/EffectOutbox.ts";
 import { ReplicaBoundary, ReplicaT3HistoryRecord } from "./MeshSessionReplicaProtocol.ts";
+import { syncThreadAliasFromWriterHandoffInTransaction } from "./MeshThreadAliasStore.ts";
 import { isCommandAllowedWhenThreadFenced } from "./MeshThreadOwnershipFence.ts";
 
 export const WriterHandoffRole = Schema.Literals(["source", "target"]);
@@ -297,6 +298,7 @@ export const upsertWriterHandoffInTransaction = Effect.fn("MeshWriterHandoffStor
         yielded_at = excluded.yielded_at,
         activated_at = excluded.activated_at
     `;
+    yield* syncThreadAliasFromWriterHandoffInTransaction(sql, record);
   },
 );
 
