@@ -1,6 +1,14 @@
+import * as Stream from "effect/Stream";
+import * as Projections from "../orchestration-v2/ProjectionStore.ts";
 import * as ApplicationEvents from "../persistence/OrchestrationEventStore.ts";
 import * as DateTime from "effect/DateTime";
-import { EventId, type OrchestrationV2AppThread } from "@t3tools/contracts";
+import {
+  ProviderThreadId,
+  ProviderDriverKind,
+  MessageId,
+  EventId,
+  type OrchestrationV2AppThread,
+} from "@t3tools/contracts";
 import {
   CommandId,
   EnvironmentId,
@@ -211,11 +219,12 @@ const appendThreadEvent = Effect.fn("test.appendThreadEvent")(function* (
   sql: SqlClient.SqlClient,
   threadId: ThreadId,
   commandId?: CommandId,
+  ordinal?: number,
 ) {
   const now = DateTime.makeUnsafe("2026-12-14T12:00:00.000Z");
   const payload: OrchestrationV2AppThread = {
     id: threadId,
-    projectId: projectA,
+    projectId: ordinal === undefined ? projectB : projectA,
     title: "Test",
     providerInstanceId: MESH_CODEX.instanceId,
     modelSelection: { instanceId: MESH_CODEX.instanceId, model: "gpt-5.4" },
@@ -225,7 +234,7 @@ const appendThreadEvent = Effect.fn("test.appendThreadEvent")(function* (
     interactionMode: "default",
     branch: null,
     worktreePath: null,
-    activeProviderThreadId: null,
+    activeProviderThreadId: ProviderThreadId.make("provider-shared"),
     lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
     forkedFrom: null,
     createdAt: now,
@@ -238,19 +247,60 @@ const appendThreadEvent = Effect.fn("test.appendThreadEvent")(function* (
   };
   return yield* Effect.gen(function* () {
     const store = yield* ApplicationEvents.OrchestrationEventStore;
+    const base = { id: EventId.make(`evt-${++nextTestEventSeq}`), threadId, occurredAt: now };
+    const driver = ProviderDriverKind.make("codex");
     const [event] = yield* store.appendAgentEvents({
       ...(commandId ? { commandId } : {}),
       events: [
-        {
-          id: EventId.make(`evt-${++nextTestEventSeq}`),
-          threadId,
-          occurredAt: now,
-          type:
-            (yield* store.latestAgentSequence(threadId)) === 0
-              ? "thread.created"
-              : "thread.visited",
-          payload,
-        },
+        ordinal === 2
+          ? {
+              ...base,
+              type: "provider-thread.updated",
+              payload: {
+                id: ProviderThreadId.make("provider-shared"),
+                driver,
+                providerInstanceId: MESH_CODEX.instanceId,
+                providerSessionId: null,
+                appThreadId: threadId,
+                ownerNodeId: null,
+                nativeThreadRef: { driver, nativeId: nativeIdShared, strength: "strong" },
+                nativeConversationHeadRef: null,
+                status: "idle",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                pendingBackgroundTasks: [],
+                contextUsage: null,
+                nativeMetadata: null,
+                goal: null,
+                createdAt: now,
+                updatedAt: now,
+              },
+            }
+          : ordinal === 3 || ordinal === 4
+            ? {
+                ...base,
+                type: "message.updated",
+                payload: {
+                  id: MessageId.make(ordinal === 3 ? "msg-user-1" : "msg-assistant-1"),
+                  threadId,
+                  runId: null,
+                  nodeId: null,
+                  role: ordinal === 3 ? "user" : "assistant",
+                  text:
+                    ordinal === 3
+                      ? "Compare s1 and s2 screenshots."
+                      : "Both s1 and s2 files were verified.",
+                  attachments: [],
+                  streaming: false,
+                  createdAt: now,
+                  updatedAt: now,
+                  createdBy: ordinal === 3 ? "user" : "agent",
+                  creationSource: "web",
+                },
+              }
+            : { ...base, type: ordinal === 1 ? "thread.created" : "thread.visited", payload },
       ],
     });
     return event!.sequence;
@@ -267,7 +317,7 @@ const seedEventsUpTo = Effect.fn("test.seedEventsUpTo")(function* (input: {
   for (let i = 1; i <= input.count; i += 1) {
     const isLast = i === input.count;
     const cmdId = isLast && input.commandIdAtEnd !== undefined ? input.commandIdAtEnd : null;
-    lastSeq = yield* appendThreadEvent(input.sql, input.threadId, cmdId ?? undefined);
+    lastSeq = yield* appendThreadEvent(input.sql, input.threadId, cmdId ?? undefined, i);
   }
   if (input.commandIdAtEnd !== undefined) {
     yield* input.sql`
@@ -631,7 +681,7 @@ describe("MeshWriterHandoffService (C2)", () => {
             const resumed = yield* nodeA1.service.resumePendingHandoffs();
             expect(resumed.resumedYields).toHaveLength(1);
             expect(resumed.resumedYields[0]!.alreadyActivated).toBe(false);
-            expect(resumed.resumedYields[0]!.targetSnapshotSequence).toBeLessThan(10);
+            expect(resumed.resumedYields[0]!.targetSnapshotSequence).toBe(12);
             expect(notifications).toHaveLength(1);
 
             const aRecord = yield* nodeA1.service.getHandoffRecord(threadShared);
@@ -721,20 +771,36 @@ describe("MeshWriterHandoffService (C2)", () => {
               resumed.resumedYields[0]!.targetSnapshotSequence,
             );
 
-            const bThreads = yield* nodeB1.sql<{ readonly thread_id: string }>`
-              SELECT thread_id FROM orchestration_v2_projection_threads
-            `;
-            expect(bThreads.map((row) => row.thread_id)).toEqual([threadShared]);
-
-            const bMessages = yield* nodeB1.sql<{ readonly message_id: string }>`
-              SELECT message_id FROM orchestration_v2_projection_messages
-              WHERE thread_id = ${threadShared}
-              ORDER BY created_at ASC
-            `;
-            expect(bMessages.map((row) => row.message_id)).toEqual([
-              "msg-user-1",
-              "msg-assistant-1",
-            ]);
+            const restored = yield* Effect.gen(function* () {
+              const store = yield* Projections.ProjectionStoreV2;
+              return yield* store.getThreadProjection(threadShared);
+            }).pipe(
+              Effect.provide(Projections.layer),
+              Effect.provideService(SqlClient.SqlClient, nodeB1.sql),
+            );
+            expect(restored.thread.projectId).toBe(projectB);
+            expect(restored.messages).toHaveLength(2);
+            expect(restored.providerThreads[0]?.nativeThreadRef?.nativeId).toBe(nativeIdShared);
+            const persisted = yield* Effect.gen(function* () {
+              const events = yield* ApplicationEvents.OrchestrationEventStore;
+              return yield* events
+                .readAgentEvents({ threadId: threadShared })
+                .pipe(Stream.runCollect);
+            }).pipe(
+              Effect.provide(ApplicationEvents.layer),
+              Effect.provideService(SqlClient.SqlClient, nodeB1.sql),
+            );
+            expect(persisted).toHaveLength(11);
+            const rebuilt = yield* Effect.gen(function* () {
+              const projections = yield* Projections.ProjectionStoreV2;
+              for (const row of persisted) yield* projections.apply(row.event);
+              return yield* projections.getThreadProjection(threadShared);
+            }).pipe(
+              Effect.provide(Projections.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
+            );
+            expect(rebuilt.thread.projectId).toBe(projectB);
+            expect(rebuilt.messages).toEqual(restored.messages);
+            expect(rebuilt.providerThreads).toEqual(restored.providerThreads);
           }),
         );
       }).pipe(Effect.provide(NodeServices.layer)),

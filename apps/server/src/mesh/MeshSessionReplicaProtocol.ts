@@ -85,6 +85,7 @@ export const ReplicaT3HistoryRecord = Schema.Struct({
   modelSelection: ModelSelection,
   boundary: ReplicaBoundary,
   messages: Schema.Array(ReplicaHistoryMessage),
+  applicationEvents: Schema.optionalKey(Schema.Array(Schema.String)),
   projectionDigest: Sha256Hex,
   commandReceipts: Schema.Array(ReplicaCommandReceipt),
   pendingWork: Schema.Array(ReplicaPendingWorkItem),

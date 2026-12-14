@@ -1,3 +1,10 @@
+import * as ApplicationEvents from "../persistence/OrchestrationEventStore.ts";
+import * as Projections from "../orchestration-v2/ProjectionStore.ts";
+import * as Stream from "effect/Stream";
+import {
+  OrchestrationV2DomainEventJson,
+  type OrchestrationV2DomainEvent,
+} from "@t3tools/contracts";
 import {
   CommandId,
   EnvironmentId,
@@ -272,8 +279,22 @@ function mapReplicaError(
     });
 }
 
-const isHandoffError = Schema.is(MeshWriterHandoffError);
-const encodeUnknownJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const eventJson = Schema.fromJsonString(OrchestrationV2DomainEventJson);
+const encodeEvent = Schema.encodeEffect(eventJson);
+const decodeEvent = Schema.decodeEffect(eventJson);
+const localEvent = (
+  event: OrchestrationV2DomainEvent,
+  projectId: ProjectId,
+): OrchestrationV2DomainEvent => {
+  if (
+    event.type.startsWith("thread.") &&
+    "projectId" in event.payload &&
+    "lineage" in event.payload
+  ) {
+    return { ...event, payload: { ...event.payload, projectId } } as OrchestrationV2DomainEvent;
+  }
+  return event;
+};
 const isMeshWriterHandoffError = Schema.is(MeshWriterHandoffError);
 const isMeshWriterNotLocalError = Schema.is(MeshWriterNotLocalError);
 
@@ -299,6 +320,43 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
 ) {
   const sql = yield* SqlClient.SqlClient;
   const mutex = yield* Semaphore.make(1);
+  const readHistory = Effect.fn("MeshWriterHandoff.readHistory")(
+    function* (threadId: ThreadId) {
+      const events = yield* ApplicationEvents.OrchestrationEventStore;
+      return yield* events.readAgentEvents({ threadId }).pipe(Stream.runCollect);
+    },
+    Effect.provide(ApplicationEvents.layer),
+    Effect.provideService(SqlClient.SqlClient, sql),
+  );
+  const planImport = Effect.fn("MeshWriterHandoff.planImport")(function* (
+    history: ReplicaT3HistoryRecord,
+    projectId: ProjectId,
+  ) {
+    const events = yield* Effect.forEach(history.applicationEvents ?? [], (line) =>
+      decodeEvent(line),
+    );
+    const existing = yield* readHistory(history.threadId);
+    const ids = new Set(events.map((e) => e.id));
+    if (
+      events[0]?.type !== "thread.created" ||
+      events.some((e) => e.threadId !== history.threadId) ||
+      ids.size !== events.length ||
+      existing.some((e, i) => e.event.id !== events[i]?.id) ||
+      (existing.length > 0 &&
+        events.length === existing.length &&
+        existing[0]?.event.type === "thread.created" &&
+        existing[0].event.payload.projectId !== projectId)
+    ) {
+      return yield* new MeshWriterHandoffError({
+        stage: "stage_target",
+        code: "invalid_state",
+        reason: "Missing or divergent thread history.",
+        threadId: history.threadId,
+      });
+    }
+    return { events: events.map((e) => localEvent(e, projectId)), prefix: existing.length };
+  });
+
   setLocalThreadFenceEnvironment(config.localEnvironmentId);
 
   const hydrateFenceFromStore = Effect.fn("MeshWriterHandoffService.hydrateFenceFromStore")(
@@ -440,6 +498,9 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
       });
     }
 
+    const plan = yield* planImport(request.t3History, request.projectId).pipe(
+      Effect.mapError(mapSqlError("stage_target", request.threadId)),
+    );
     const recovered = yield* config.replicaReceiver
       .recoverReplica({
         sourceEnvironmentId: request.sourceEnvironmentId,
@@ -458,6 +519,31 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
       });
     }
 
+    const latestThread = plan.events.findLast(
+      (e) => e.type.startsWith("thread.") && "activeProviderThreadId" in e.payload,
+    );
+    const activeId =
+      latestThread && "activeProviderThreadId" in latestThread.payload
+        ? latestThread.payload.activeProviderThreadId
+        : null;
+    const provider = plan.events.findLast(
+      (e) => e.type === "provider-thread.updated" && e.payload.id === activeId,
+    );
+    if (
+      request.t3History.threadId !== request.threadId ||
+      request.t3History.sourceEnvironmentId !== request.sourceEnvironmentId ||
+      !boundariesEqual(request.t3History.boundary, request.boundary) ||
+      provider?.type !== "provider-thread.updated" ||
+      provider.payload.nativeThreadRef?.nativeId !== recovered.nativeThreadId ||
+      provider.payload.appThreadId !== request.threadId
+    ) {
+      return yield* new MeshWriterHandoffError({
+        stage: "stage_target",
+        code: "invalid_state",
+        reason: "Thread history does not match the recovered native session.",
+        threadId: request.threadId,
+      });
+    }
     if (config.verifyWorkspaceBindings !== undefined) {
       const bindingsOk = yield* config.verifyWorkspaceBindings(request.t3History.workspaceBindings);
       if (!bindingsOk) {
@@ -636,82 +722,7 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
                 threadId: current.threadId,
                 handoffId: current.handoffId,
               });
-            const nowIso = DateTime.formatIso(DateTime.makeUnsafe(now));
-            yield* sql`
-              INSERT INTO orchestration_v2_projection_threads (
-                thread_id,
-                project_id,
-                title,
-                default_provider,
-                runtime_mode,
-                interaction_mode,
-                active_provider_thread_id,
-                created_at,
-                updated_at,
-                archived_at,
-                deleted_at,
-                payload_json,
-                provider_instance_id
-              )
-              VALUES (
-                ${current.threadId},
-                ${projectId},
-                ${history.title},
-                ${history.modelSelection.instanceId},
-                'approval-required',
-                'default',
-                NULL,
-                ${nowIso},
-                ${nowIso},
-                NULL,
-                NULL,
-                ${encodeUnknownJson({
-                  id: current.threadId,
-                  projectId,
-                  title: history.title,
-                  modelSelection: history.modelSelection,
-                  writerGeneration: current.writerGeneration,
-                  boundary: current.boundary,
-                })},
-                ${history.modelSelection.instanceId}
-              )
-              ON CONFLICT(thread_id) DO UPDATE SET
-                title = excluded.title,
-                updated_at = excluded.updated_at,
-                payload_json = excluded.payload_json
-            `;
-
-            for (const msg of history.messages) {
-              const msgIso = DateTime.formatIso(DateTime.makeUnsafe(msg.createdAt));
-              yield* sql`
-                INSERT INTO orchestration_v2_projection_messages (
-                  message_id,
-                  thread_id,
-                  run_id,
-                  node_id,
-                  role,
-                  streaming,
-                  created_at,
-                  updated_at,
-                  payload_json
-                )
-                VALUES (
-                  ${msg.id},
-                  ${current.threadId},
-                  ${current.boundary.runId},
-                  NULL,
-                  ${msg.role},
-                  0,
-                  ${msgIso},
-                  ${msgIso},
-                  ${encodeUnknownJson(msg)}
-                )
-                ON CONFLICT(message_id) DO UPDATE SET
-                  updated_at = excluded.updated_at,
-                  payload_json = excluded.payload_json WHERE thread_id = excluded.thread_id
-              `;
-            }
-
+            const plan = yield* planImport(history, ProjectId.make(projectId));
             const activatedRecord: WriterHandoffRecord = {
               ...current,
               state: "activated",
@@ -721,6 +732,23 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
               activatedAt: now,
             };
             yield* upsertWriterHandoffInTransaction(sql, activatedRecord);
+            const targetSnapshotSequence = yield* Effect.gen(function* () {
+              const store = yield* ApplicationEvents.OrchestrationEventStore;
+              const projections = yield* Projections.ProjectionStoreV2;
+              const missing = plan.events.slice(plan.prefix);
+              if (missing.length) yield* store.appendAgentEvents({ events: missing });
+              const [prior] =
+                yield* sql`SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=${current.threadId}`;
+              for (const event of prior ? missing : plan.events) yield* projections.apply(event);
+              yield* projections.getThreadProjection(current.threadId);
+              return yield* store.latestApplicationSequence;
+            }).pipe(
+              Effect.provide(Layer.merge(ApplicationEvents.layer, Projections.layer)),
+              Effect.provideService(SqlClient.SqlClient, sql),
+            );
+            yield* sql`UPDATE mesh_writer_handoffs SET target_snapshot_sequence=${targetSnapshotSequence} WHERE thread_id=${current.threadId}`;
+            yield* sql`UPDATE orchestration_command_receipts SET result_sequence=${targetSnapshotSequence} WHERE command_id IN (SELECT command_id FROM mesh_writer_handoff_receipts WHERE thread_id=${current.threadId} AND writer_generation=${current.writerGeneration})`;
+            yield* sql`UPDATE mesh_writer_handoff_receipts SET target_result_sequence=${targetSnapshotSequence} WHERE thread_id=${current.threadId} AND writer_generation=${current.writerGeneration}`;
             yield* sql`
               INSERT INTO mesh_thread_ownership_leases (
                 thread_id,
@@ -748,7 +776,7 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
               sourceEnvironmentId: current.sourceEnvironmentId,
               targetEnvironmentId: current.targetEnvironmentId,
               writerGeneration: current.writerGeneration,
-              targetSnapshotSequence: current.targetSnapshotSequence,
+              targetSnapshotSequence,
             };
           }),
         )
@@ -1142,7 +1170,7 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
           )
           .pipe(
             Effect.mapError((error) =>
-              isHandoffError(error)
+              isMeshWriterHandoffError(error)
                 ? error
                 : mapSqlError("drain", input.threadId, handoffId)(error),
             ),
@@ -1243,7 +1271,13 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
           writerGeneration: record.writerGeneration,
           sourceFinalSequence: record.sourceFinalSequence,
           boundary: record.boundary,
-          t3History: record.t3History,
+          t3History: {
+            ...record.t3History,
+            applicationEvents: yield* readHistory(input.threadId).pipe(
+              Effect.flatMap((rows) => Effect.forEach(rows, (row) => encodeEvent(row.event))),
+              Effect.mapError(mapSqlError("stage_target", input.threadId)),
+            ),
+          },
           commandReceipts: receipts,
         });
         yield* fireStageHook("after_target_stage", handoffId, input.threadId);
