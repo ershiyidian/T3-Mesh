@@ -53,6 +53,16 @@ import {
   threadOwnershipLeaseKey,
 } from "./MeshThreadOwnershipFence.ts";
 import { getActiveNatsRuntime, getNatsMeshStatus } from "./NatsMeshPlane.ts";
+import {
+  assertLocalThreadWritableInTransaction,
+  checkLocalThreadWritableInTransaction,
+  ensureMeshWriterHandoffSchema,
+  getSubscriptionCursorResetInTransaction,
+  listWriterHandoffs,
+  lookupCommandReceiptInTransaction,
+  readWriterHandoffInTransaction,
+  type WriterWriteKind,
+} from "./MeshWriterHandoffStore.ts";
 
 const leaseCodec = StringCodec();
 
@@ -181,6 +191,33 @@ const make = Effect.gen(function* () {
       ownerEnvironmentId: row.owner_environment_id,
       ownerEpoch: row.owner_epoch,
     });
+  }
+
+  yield* ensureMeshWriterHandoffSchema(sql).pipe(Effect.ignore);
+  const persistedHandoffs = yield* listWriterHandoffs(sql).pipe(Effect.orElseSucceed(() => []));
+  for (const handoff of persistedHandoffs) {
+    if (
+      handoff.role === "source" &&
+      (handoff.state === "yielded" || handoff.state === "completed")
+    ) {
+      recordThreadOwnershipInMemory({
+        threadId: handoff.threadId,
+        ownerEnvironmentId: handoff.targetEnvironmentId,
+        ownerEpoch: handoff.writerGeneration,
+      });
+    } else if (handoff.role === "target" && handoff.state === "staged_inactive") {
+      recordThreadOwnershipInMemory({
+        threadId: handoff.threadId,
+        ownerEnvironmentId: handoff.sourceEnvironmentId,
+        ownerEpoch: handoff.writerGeneration,
+      });
+    } else if (handoff.role === "target" && handoff.state === "activated") {
+      recordThreadOwnershipInMemory({
+        threadId: handoff.threadId,
+        ownerEnvironmentId: handoff.targetEnvironmentId,
+        ownerEpoch: handoff.writerGeneration,
+      });
+    }
   }
 
   const runContext = yield* Effect.context<never>();
@@ -1017,6 +1054,38 @@ const make = Effect.gen(function* () {
     Effect.mapError(fromError),
   );
 
+  const checkWriterAccessInTransaction = (input: {
+    readonly threadId: ThreadId;
+    readonly writeKind: WriterWriteKind;
+    readonly commandType?: string;
+  }) =>
+    checkLocalThreadWritableInTransaction(sql, {
+      ...input,
+      localEnvironmentId: localEnvId,
+    });
+
+  const assertWriterAccessInTransaction = (input: {
+    readonly threadId: ThreadId;
+    readonly writeKind: WriterWriteKind;
+    readonly commandType?: string;
+  }) =>
+    assertLocalThreadWritableInTransaction(sql, {
+      ...input,
+      localEnvironmentId: localEnvId,
+    });
+
+  const getWriterHandoffRecord = (threadId: ThreadId) =>
+    readWriterHandoffInTransaction(sql, threadId);
+
+  const getWriterSubscriptionCursorReset = (input: {
+    readonly threadId: ThreadId;
+    readonly clientWriterGeneration: number;
+    readonly clientAfterSequence: number;
+  }) => getSubscriptionCursorResetInTransaction(sql, input);
+
+  const lookupWriterCommandReceipt = (threadId: ThreadId, commandId: CommandId) =>
+    lookupCommandReceiptInTransaction(sql, { threadId, commandId });
+
   return {
     exportCheckpoint,
     restoreCheckpoint,
@@ -1024,6 +1093,11 @@ const make = Effect.gen(function* () {
     acquireOrBumpThreadOwnership,
     verifyThreadOwnership,
     isThreadFencedOut,
+    checkWriterAccessInTransaction,
+    assertWriterAccessInTransaction,
+    getWriterHandoffRecord,
+    getWriterSubscriptionCursorReset,
+    lookupWriterCommandReceipt,
   };
 });
 
