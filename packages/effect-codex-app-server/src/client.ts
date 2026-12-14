@@ -7,8 +7,11 @@ import * as Scope from "effect/Scope";
 import * as Stdio from "effect/Stdio";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import * as CodexRpc from "./_generated/meta.gen.ts";
-import * as CodexSchema from "./_generated/schema.gen.ts";
+import * as CodexRpc from "./rpc.ts";
+import {
+  decodeResilientTurnCompletedNotification,
+  V2TurnStartParams,
+} from "./_internal/experimental.ts";
 import * as CodexError from "./errors.ts";
 import * as CodexProtocol from "./protocol.ts";
 import {
@@ -86,16 +89,7 @@ type ServerNotificationHandler = (
   payload: unknown,
 ) => Effect.Effect<void, CodexError.CodexAppServerError>;
 
-/** The generated `turn/start` schema omits these fields; this is what the wire accepts. */
-export const V2TurnStartParams = CodexSchema.V2TurnStartParams.pipe(
-  Schema.fieldsAssign({
-    collaborationMode: Schema.optionalKey(CodexSchema.ClientRequest__CollaborationMode),
-    additionalContext: Schema.optionalKey(
-      Schema.Record(Schema.String, CodexSchema.V2TurnStartParams__AdditionalContextEntry),
-    ),
-    cyberAccessProgram: Schema.optionalKey(CodexSchema.V2TurnStartParams__CyberAccessProgram),
-  }),
-);
+export { V2TurnStartParams };
 
 export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make")(function* (
   stdio: Stdio.Stdio,
@@ -131,10 +125,7 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
     method: M,
   ):
     | Schema.Codec<CodexRpc.ClientRequestParamsByMethod[M], CodexRpc.ClientRequestParamsByMethod[M]>
-    | undefined =>
-    method === "turn/start"
-      ? (V2TurnStartParams as never)
-      : (CodexRpc.CLIENT_REQUEST_PARAMS[method] as never);
+    | undefined => CodexRpc.CLIENT_REQUEST_PARAMS[method] as never;
 
   const getClientRequestResponseSchema = <M extends CodexRpc.ClientRequestMethod>(
     method: M,
@@ -191,6 +182,12 @@ export const make = Effect.fn("effect-codex-app-server/CodexAppServerClient.make
     if (schema) {
       return decodeNotificationPayload(notification.method, schema, notification.params).pipe(
         Effect.tapError(warnUndecodableNotification),
+        Effect.catch(() => {
+          if (notification.method !== "turn/completed") {
+            return Effect.fail(undefined);
+          }
+          return Effect.fromOption(decodeResilientTurnCompletedNotification(notification.params));
+        }),
         Effect.flatMap((decoded) =>
           Effect.forEach(handlers, (handler) => handler(decoded), { discard: true }),
         ),
