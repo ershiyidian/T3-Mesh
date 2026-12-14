@@ -182,6 +182,18 @@ function renderText(text: string, props: Partial<Parameters<typeof ChatMarkdown>
   return render(<ChatMarkdown cwd="/tmp/project" text={text} {...props} />);
 }
 
+it("typesets bracket-delimited encoder output only when math is enabled", async () => {
+  setup();
+  const text = String.raw`\[ h_{20}=E(x_{20})\in\mathbb R^{256} \]`;
+  await using plain = await renderText(text);
+  expect(plain.container.textContent).toContain(String.raw`[ h_{20}=E(x_{20})\in\mathbb R^{256} ]`);
+  settingsOverrides.mathRenderingEnabled = true;
+  await using math = await renderText(text);
+  await vi.waitFor(() =>
+    expect(math.container.querySelector(".katex-display .katex")).not.toBeNull(),
+  );
+});
+
 function buttonsLabelled(container: HTMLElement, label: string) {
   return [...container.querySelectorAll<HTMLButtonElement>("button")].filter(
     (button) => button.getAttribute("aria-label") === label,
@@ -1129,8 +1141,7 @@ describe("ChatMarkdown host media", () => {
 
   it("preserves both /api/mesh/media/ and t3-mesh-media:// image refs through markdownUrlTransform", async () => {
     setup();
-    const mediaId =
-      "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const mediaId = "sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const relativeRef = `/api/mesh/media/${mediaId}?owner=env-s1`;
     const schemeRef = `t3-mesh-media://${mediaId}?owner=env-s1`;
     await using screen = await renderText(
