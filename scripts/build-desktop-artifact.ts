@@ -42,6 +42,7 @@ import {
 } from "./lib/cli-external-packages.ts";
 import { loadRepoEnv } from "./lib/public-config.ts";
 import { selectDesktopRuntimeExternalDependencies } from "./lib/desktop-external-packages.ts";
+import { prepareEasyTier } from "./lib/easytier-bundle.ts";
 import { resolveCatalogDependencies } from "./lib/resolve-catalog.ts";
 import { resolveTaggedSourceVersion } from "./lib/tagged-source-version.ts";
 
@@ -157,6 +158,35 @@ export function resolveResourceMonitorRustTargets(
 export function resourceMonitorExecutableName(platform: typeof BuildPlatform.Type): string {
   return platform === "win" ? "t3-resource-monitor.exe" : "t3-resource-monitor";
 }
+
+export const EASYTIER_RESOURCE_DIR_NAME = "easytier";
+
+export function easyTierExecutableName(platform: typeof BuildPlatform.Type): string {
+  return platform === "win" ? "easytier-core.exe" : "easytier-core";
+}
+
+export function easyTierCliExecutableName(platform: typeof BuildPlatform.Type): string {
+  return platform === "win" ? "easytier-cli.exe" : "easytier-cli";
+}
+
+export function resolveEasyTierPlatformKeys(
+  platform: typeof BuildPlatform.Type,
+  arch: typeof BuildArch.Type,
+): ReadonlyArray<string> {
+  const nodePlatform = platform === "mac" ? "darwin" : platform === "win" ? "win32" : "linux";
+  const arches = arch === "universal" ? (["arm64", "x64"] as const) : ([arch] as const);
+  return arches.map((architecture) => `${nodePlatform}-${architecture}`);
+}
+
+export function resolveEasyTierBundleSourceDir(
+  repoRoot: string,
+  platformKey: string,
+  path: Path.Path,
+): string {
+  return path.join(repoRoot, ".t3", "bundle", platformKey, EASYTIER_RESOURCE_DIR_NAME);
+}
+
+export type PrepareEasyTierFn = (repoRoot: string, platformKey: string) => Promise<string>;
 
 const PLATFORM_CONFIG: Record<typeof BuildPlatform.Type, PlatformConfig> = {
   mac: {
@@ -476,6 +506,32 @@ export class ResourceMonitorBuildOutputMissingError extends Schema.TaggedError<R
   }
 }
 
+export class EasyTierBundleMissingError extends Schema.TaggedError<EasyTierBundleMissingError>()(
+  "EasyTierBundleMissingError",
+  {
+    platformKey: Schema.String,
+    bundleDir: Schema.String,
+    missingFile: Schema.String,
+    cause: Schema.optionalKey(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return `EasyTier bundle for ${this.platformKey} is missing ${this.missingFile} in ${this.bundleDir}.`;
+  }
+}
+
+export class PackagedEasyTierMissingError extends Schema.TaggedError<PackagedEasyTierMissingError>()(
+  "PackagedEasyTierMissingError",
+  {
+    platform: Schema.Literals(["mac", "linux"]),
+    expectedPath: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Packaged ${this.platform} desktop payload is missing EasyTier binary at ${this.expectedPath}.`;
+  }
+}
+
 const desktopIconPlatformNames = {
   mac: "macOS",
   linux: "Linux",
@@ -750,6 +806,7 @@ const WindowsPackagedPayloadValidationReason = Schema.Literals([
   "sidecar-invalid",
   "unpacked-native-missing",
   "resource-monitor-missing",
+  "easytier-missing",
   "wsl-runtime-missing",
   "wsl-runtime-invalid",
   "file-limit-exceeded",
@@ -775,6 +832,9 @@ export class WindowsPackagedPayloadValidationError extends Schema.TaggedError<Wi
     }
     if (this.reason === "resource-monitor-missing") {
       return "Windows packaged payload is missing the resource monitor executable.";
+    }
+    if (this.reason === "easytier-missing") {
+      return "Windows packaged payload is missing the bundled EasyTier executable.";
     }
     if (this.reason === "wsl-runtime-missing") {
       return "Windows packaged payload is missing the WSL runtime archive or SHA-256 sidecar.";
@@ -997,6 +1057,10 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/resources/browser-secret/**/*",
   "!apps/desktop/prod-resources/browser-secret",
   "!apps/desktop/prod-resources/browser-secret/**/*",
+  "!apps/desktop/resources/easytier",
+  "!apps/desktop/resources/easytier/**/*",
+  "!apps/desktop/prod-resources/easytier",
+  "!apps/desktop/prod-resources/easytier/**/*",
   "!apps/desktop/prod-resources/windows-server",
   "!apps/desktop/prod-resources/windows-server/**/*",
   "!apps/desktop/prod-resources/wsl-runtime.tar.gz",
@@ -1099,6 +1163,10 @@ export const DESKTOP_EXTRA_RESOURCES = [
   {
     from: "apps/desktop/prod-resources/resource-monitor",
     to: "resource-monitor",
+  },
+  {
+    from: "apps/desktop/prod-resources/easytier",
+    to: EASYTIER_RESOURCE_DIR_NAME,
   },
 ] as const;
 export const LINUX_CAPTURE_EXTRA_RESOURCES = [
@@ -2438,6 +2506,107 @@ export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* 
   }
 });
 
+export const stageEasyTier = Effect.fn("stageEasyTier")(function* (input: {
+  readonly repoRoot: string;
+  readonly stageResourcesDir: string;
+  readonly platform: typeof BuildPlatform.Type;
+  readonly arch: typeof BuildArch.Type;
+  readonly verbose: boolean;
+  readonly prepareEasyTier?: PrepareEasyTierFn;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const coreName = easyTierExecutableName(input.platform);
+  const cliName = easyTierCliExecutableName(input.platform);
+  const platformKeys = resolveEasyTierPlatformKeys(input.platform, input.arch);
+  const prepare = input.prepareEasyTier ?? prepareEasyTier;
+  const preparedDirs: string[] = [];
+
+  for (const platformKey of platformKeys) {
+    const defaultBundleDir = resolveEasyTierBundleSourceDir(input.repoRoot, platformKey, path);
+    const bundleDir = yield* Effect.tryPromise({
+      try: () => prepare(input.repoRoot, platformKey),
+      catch: (cause) =>
+        new EasyTierBundleMissingError({
+          platformKey,
+          bundleDir: defaultBundleDir,
+          missingFile: coreName,
+          cause,
+        }),
+    });
+
+    const dirStat = yield* fs.stat(bundleDir).pipe(Effect.orElseSucceed(() => null));
+    if (dirStat?.type !== "Directory") {
+      return yield* new EasyTierBundleMissingError({
+        platformKey,
+        bundleDir,
+        missingFile: coreName,
+      });
+    }
+    const corePath = path.join(bundleDir, coreName);
+    const coreStat = yield* fs.stat(corePath).pipe(Effect.orElseSucceed(() => null));
+    if (coreStat?.type !== "File") {
+      return yield* new EasyTierBundleMissingError({
+        platformKey,
+        bundleDir,
+        missingFile: coreName,
+      });
+    }
+    preparedDirs.push(bundleDir);
+  }
+
+  const destinationDirectory = path.join(input.stageResourcesDir, EASYTIER_RESOURCE_DIR_NAME);
+  yield* fs.remove(destinationDirectory, { recursive: true, force: true }).pipe(Effect.ignore);
+  yield* fs.makeDirectory(destinationDirectory, { recursive: true });
+
+  yield* fs.copy(preparedDirs[0]!, destinationDirectory);
+
+  if (preparedDirs.length > 1) {
+    const coreDestination = path.join(destinationDirectory, coreName);
+    yield* runCommand(
+      ChildProcess.make("lipo", [
+        "-create",
+        ...preparedDirs.map((dir) => path.join(dir, coreName)),
+        "-output",
+        coreDestination,
+      ]),
+      {
+        label: "lipo easytier-core universal binary",
+        verbose: input.verbose,
+      },
+    );
+    const cliSources = preparedDirs.map((dir) => path.join(dir, cliName));
+    const allHaveCli = (yield* Effect.forEach(cliSources, (cliSource) =>
+      fs.stat(cliSource).pipe(
+        Effect.map((stat) => stat.type === "File"),
+        Effect.orElseSucceed(() => false),
+      ),
+    )).every(Boolean);
+    if (allHaveCli) {
+      yield* runCommand(
+        ChildProcess.make("lipo", [
+          "-create",
+          ...cliSources,
+          "-output",
+          path.join(destinationDirectory, cliName),
+        ]),
+        {
+          label: "lipo easytier-cli universal binary",
+          verbose: input.verbose,
+        },
+      );
+    }
+  }
+
+  if (input.platform !== "win") {
+    yield* fs.chmod(path.join(destinationDirectory, coreName), 0o755);
+    const cliDestination = path.join(destinationDirectory, cliName);
+    if (yield* fs.exists(cliDestination).pipe(Effect.orElseSucceed(() => false))) {
+      yield* fs.chmod(cliDestination, 0o755);
+    }
+  }
+});
+
 export const stageBrowserSecret = Effect.fn("stageBrowserSecret")(function* (input: {
   readonly repoRoot: string;
   readonly stageResourcesDir: string;
@@ -3433,6 +3602,19 @@ export const validateWindowsPackagedPayload = Effect.fn(
     });
   }
 
+  const easyTierPath = path.join(
+    resourcesDir,
+    EASYTIER_RESOURCE_DIR_NAME,
+    easyTierExecutableName("win"),
+  );
+  if (!(yield* isFile(easyTierPath))) {
+    return yield* new WindowsPackagedPayloadValidationError({
+      reason: "easytier-missing",
+      packagedAppDir,
+      missingFiles: [`${EASYTIER_RESOURCE_DIR_NAME}/${easyTierExecutableName("win")}`],
+    });
+  }
+
   const wslArchivePath = path.join(resourcesDir, WSL_RUNTIME_ARCHIVE_NAME);
   const wslArchiveHashPath = path.join(resourcesDir, WSL_RUNTIME_ARCHIVE_HASH_NAME);
   const [hasWslArchive, hasWslArchiveHash] = yield* Effect.all([
@@ -3583,6 +3765,18 @@ export const validateMacPackagedPayload = Effect.fn("desktopArtifact.validateMac
     }
     for (const asarPath of asarPaths) {
       yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose ?? false });
+      const easyTierPath = path.join(
+        path.dirname(asarPath),
+        EASYTIER_RESOURCE_DIR_NAME,
+        easyTierExecutableName("mac"),
+      );
+      const easyTierStat = yield* fs.stat(easyTierPath).pipe(Effect.orElseSucceed(() => null));
+      if (easyTierStat?.type !== "File") {
+        return yield* new PackagedEasyTierMissingError({
+          platform: "mac",
+          expectedPath: easyTierPath,
+        });
+      }
     }
     yield* Effect.log(
       `[desktop-artifact] Validated macOS payload (${String(asarPaths.length)} app bundle(s)).`,
@@ -3612,6 +3806,18 @@ export const validateLinuxPackagedPayload = Effect.fn(
   }
   for (const asarPath of asarPaths) {
     yield* verifyPackagedBundleIsSelfContained({ asarPath, verbose: input.verbose ?? false });
+    const easyTierPath = path.join(
+      path.dirname(asarPath),
+      EASYTIER_RESOURCE_DIR_NAME,
+      easyTierExecutableName("linux"),
+    );
+    const easyTierStat = yield* fs.stat(easyTierPath).pipe(Effect.orElseSucceed(() => null));
+    if (easyTierStat?.type !== "File") {
+      return yield* new PackagedEasyTierMissingError({
+        platform: "linux",
+        expectedPath: easyTierPath,
+      });
+    }
   }
   yield* Effect.log(
     `[desktop-artifact] Validated Linux payload (${String(asarPaths.length)} app bundle(s)).`,
@@ -3817,6 +4023,13 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     yield* fs.copy(distDirs.serverDist, path.join(stageAppDir, "apps/server/dist"));
   }
   yield* stageResourceMonitor({
+    repoRoot,
+    stageResourcesDir,
+    platform: options.platform,
+    arch: options.arch,
+    verbose: options.verbose,
+  });
+  yield* stageEasyTier({
     repoRoot,
     stageResourcesDir,
     platform: options.platform,

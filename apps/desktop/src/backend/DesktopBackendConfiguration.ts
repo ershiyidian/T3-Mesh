@@ -21,6 +21,10 @@ import serverPackageJson from "../../../server/package.json" with { type: "json"
 
 import * as DesktopBackendManager from "./DesktopBackendManager.ts";
 import * as DesktopCliShim from "../app/DesktopCliShim.ts";
+import {
+  easyTierCoreBinaryName,
+  resolveBundledEasyTierDirCandidates,
+} from "./DesktopEasyTierSupervisor.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopHomeOwner from "./DesktopHomeOwner.ts";
 import * as DesktopState from "../app/DesktopState.ts";
@@ -198,6 +202,35 @@ const resolveResourceMonitorPath = Effect.fn(
 
   for (const candidate of candidates) {
     if (yield* fileSystem.exists(candidate).pipe(Effect.orElseSucceed(() => false))) {
+      return Option.some(candidate);
+    }
+  }
+
+  return Option.none<string>();
+});
+
+const resolveBundledEasyTierBundleDir = Effect.fn(
+  "desktop.backendConfiguration.resolveBundledEasyTierBundleDir",
+)(function* () {
+  const environment = yield* DesktopEnvironment.DesktopEnvironment;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const coreName = easyTierCoreBinaryName(environment.platform);
+  const candidates = resolveBundledEasyTierDirCandidates({
+    platform: environment.platform,
+    processArch: environment.processArch,
+    isPackaged: environment.isPackaged,
+    isDevelopment: environment.isDevelopment,
+    resourcesPath: environment.resourcesPath,
+    rootDir: environment.rootDir,
+    resolveResourcePathCandidates: environment.resolveResourcePathCandidates,
+  });
+
+  for (const candidate of candidates) {
+    if (
+      yield* fileSystem
+        .exists(environment.path.join(candidate, coreName))
+        .pipe(Effect.orElseSucceed(() => false))
+    ) {
       return Option.some(candidate);
     }
   }
@@ -520,6 +553,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
   function* (
     input: SharedBootstrapInput & {
       readonly resourceMonitorPath: Option.Option<string>;
+      readonly bundledEasyTierDir: Option.Option<string>;
       readonly cliPath: Option.Option<string>;
       readonly shellEnvironmentPrepared: boolean;
       readonly desktopAppUpdate: boolean;
@@ -585,7 +619,11 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
       "--host",
       backendExposure.bindHost,
       ...(backendExposure.tailscaleServeEnabled
-        ? ["--tailscale-serve", "--tailscale-serve-port", String(backendExposure.tailscaleServePort)]
+        ? [
+            "--tailscale-serve",
+            "--tailscale-serve-port",
+            String(backendExposure.tailscaleServePort),
+          ]
         : []),
     ];
 
@@ -606,6 +644,11 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
         [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
+        T3_EASYTIER_DISABLE: "1",
+        ...Option.match(input.bundledEasyTierDir, {
+          onNone: () => ({}),
+          onSome: (bundleDir) => ({ T3_EASYTIER_BUNDLE_DIR: bundleDir }),
+        }),
       },
       extendEnv: true,
       bootstrap,
@@ -882,6 +925,10 @@ export const make = Effect.gen(function* () {
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
     );
+    const bundledEasyTierDir = yield* resolveBundledEasyTierBundleDir().pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+    );
     const cliPath = yield* DesktopCliShim.install.pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
@@ -890,6 +937,7 @@ export const make = Effect.gen(function* () {
     return yield* resolvePrimaryStartConfig({
       ...shared,
       resourceMonitorPath,
+      bundledEasyTierDir,
       cliPath,
       shellEnvironmentPrepared,
       desktopAppUpdate: yield* Ref.get(desktopState.canInstallUpdates),

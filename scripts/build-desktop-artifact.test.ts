@@ -30,7 +30,9 @@ import {
   parseWslRuntimeArchiveMembers,
   readWorkspaceConfig,
   createBuildConfig,
+  DESKTOP_EXTRA_RESOURCES,
   DESKTOP_FILE_EXCLUSIONS,
+  EasyTierBundleMissingError,
   InvalidMacPasskeyRpDomainError,
   InvalidMacPasskeyPublishableKeyError,
   UnsupportedDesktopBuildArchitectureError,
@@ -44,6 +46,8 @@ import {
   resolveMacPasskeySigningConfiguration,
   resolveMergedStageDependencies,
   resolveBuildOptions,
+  resolveEasyTierPlatformKeys,
+  stageEasyTier,
   stageWslRuntimeArchive,
   ancestorNodeModulesPaths,
   copyDirectoryPreservingSymlinks,
@@ -173,6 +177,8 @@ const makeWindowsPayloadFixture = Effect.fn("test.makeWindowsPayloadFixture")(fu
     path.join(resourcesDir, "resource-monitor/t3-resource-monitor.exe"),
     "monitor",
   );
+  yield* fs.makeDirectory(path.join(resourcesDir, "easytier"), { recursive: true });
+  yield* fs.writeFileString(path.join(resourcesDir, "easytier/easytier-core.exe"), "easytier");
   const appExecutableName = "t3code.exe";
   yield* fs.writeFileString(path.join(packagedAppDir, appExecutableName), "electron");
   yield* fs.writeFileString(path.join(packagedAppDir, "chrome_crashpad_handler.exe"), "crashpad");
@@ -236,6 +242,8 @@ const makePackagedAppFixture = Effect.fn("test.makePackagedAppFixture")(function
     input.resourcesPath ?? "mac-arm64/T3 Code.app/Contents/Resources",
   );
   yield* fs.makeDirectory(resourcesDir, { recursive: true });
+  yield* fs.makeDirectory(path.join(resourcesDir, "easytier"), { recursive: true });
+  yield* fs.writeFileString(path.join(resourcesDir, "easytier/easytier-core"), "easytier");
   yield* Effect.promise(() =>
     createPackageWithOptions(sourceDir, path.join(resourcesDir, "app.asar"), {}),
   );
@@ -1364,6 +1372,23 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
         assert.deepStrictEqual(resourceMonitorError.missingFiles, [
           "resource-monitor/t3-resource-monitor.exe",
         ]);
+
+        yield* fs.remove(resourceMonitorPath, { recursive: true });
+        yield* fs.writeFileString(resourceMonitorPath, "monitor");
+        const easyTierPath = path.join(
+          fixture.packagedAppDir,
+          "resources/easytier/easytier-core.exe",
+        );
+        yield* fs.remove(easyTierPath);
+        const easyTierError = yield* validateWindowsPackagedPayload({
+          stageDistDir: fixture.stageDistDir,
+          appExecutableName: fixture.appExecutableName,
+          targetArch: "x64",
+          appVersion: WINDOWS_PAYLOAD_FIXTURE_VERSION,
+        }).pipe(Effect.flip);
+        assert.instanceOf(easyTierError, WindowsPackagedPayloadValidationError);
+        assert.equal(easyTierError.reason, "easytier-missing");
+        assert.deepStrictEqual(easyTierError.missingFiles, ["easytier/easytier-core.exe"]);
       }),
     ),
   );
@@ -1972,5 +1997,86 @@ it.effect.skipIf(!symlinksSupported)("preserves relative links when replacing di
     yield* copyDesktopBuildArtifacts(stage, output, true);
     assert.equal(yield* fs.readLink(path.join(output, app, "Current")), "New.plist");
     assert.equal(yield* fs.readFileString(path.join(output, app, "Current")), "rebuilt-app");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("stages prepared EasyTier binaries, resources, and licenses into desktop resources", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-easytier-stage-" });
+    const stageResourcesDir = path.join(root, "stage-resources");
+    const preparedDir = path.join(root, ".t3", "bundle", "win32-x64", "easytier");
+    const seenCalls: Array<{ repoRoot: string; platformKey: string }> = [];
+
+    yield* fs.makeDirectory(preparedDir, { recursive: true });
+    yield* fs.writeFileString(path.join(preparedDir, "easytier-core.exe"), "core");
+    yield* fs.writeFileString(path.join(preparedDir, "easytier-cli.exe"), "cli");
+    yield* fs.writeFileString(path.join(preparedDir, "wintun.dll"), "dll");
+    yield* fs.writeFileString(path.join(preparedDir, "LICENSE"), "LGPL");
+
+    assert.deepEqual(resolveEasyTierPlatformKeys("win", "x64"), ["win32-x64"]);
+    assert.deepEqual(resolveEasyTierPlatformKeys("mac", "universal"), [
+      "darwin-arm64",
+      "darwin-x64",
+    ]);
+    assert.deepEqual(resolveEasyTierPlatformKeys("linux", "arm64"), ["linux-arm64"]);
+    assert.isTrue(
+      DESKTOP_EXTRA_RESOURCES.some(
+        (entry) => entry.from === "apps/desktop/prod-resources/easytier" && entry.to === "easytier",
+      ),
+    );
+    assert.isTrue(DESKTOP_FILE_EXCLUSIONS.includes("!apps/desktop/prod-resources/easytier/**/*"));
+
+    yield* stageEasyTier({
+      repoRoot: root,
+      stageResourcesDir,
+      platform: "win",
+      arch: "x64",
+      verbose: false,
+      prepareEasyTier: async (repoRoot, platformKey) => {
+        seenCalls.push({ repoRoot, platformKey });
+        return preparedDir;
+      },
+    });
+
+    assert.deepEqual(seenCalls, [{ repoRoot: root, platformKey: "win32-x64" }]);
+    assert.equal(
+      yield* fs.readFileString(path.join(stageResourcesDir, "easytier", "easytier-core.exe")),
+      "core",
+    );
+    assert.equal(
+      yield* fs.readFileString(path.join(stageResourcesDir, "easytier", "wintun.dll")),
+      "dll",
+    );
+    assert.equal(
+      yield* fs.readFileString(path.join(stageResourcesDir, "easytier", "LICENSE")),
+      "LGPL",
+    );
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect("fails staging when prepared EasyTier core binary is missing", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-easytier-missing-" });
+    const stageResourcesDir = path.join(root, "stage-resources");
+    const preparedDir = path.join(root, ".t3", "bundle", "linux-x64", "easytier");
+    yield* fs.makeDirectory(preparedDir, { recursive: true });
+    yield* fs.writeFileString(path.join(preparedDir, "LICENSE"), "LGPL");
+
+    const error = yield* stageEasyTier({
+      repoRoot: root,
+      stageResourcesDir,
+      platform: "linux",
+      arch: "x64",
+      verbose: false,
+      prepareEasyTier: async () => preparedDir,
+    }).pipe(Effect.flip);
+
+    assert.instanceOf(error, EasyTierBundleMissingError);
+    assert.equal(error.platformKey, "linux-x64");
+    assert.equal(error.missingFile, "easytier-core");
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );

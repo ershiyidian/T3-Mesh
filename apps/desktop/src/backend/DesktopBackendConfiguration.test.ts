@@ -960,6 +960,7 @@ describe("DesktopBackendConfiguration", () => {
         assert.equal(config.bootstrap.resourceMonitorPath, monitorPath);
         assert.equal(config.bootstrap.desktopTelemetryFd, 4);
         assert.equal(config.bootstrap.desktopTelemetryControlFd, 5);
+        assert.equal(config.env.T3_EASYTIER_DISABLE, "1");
       }).pipe(
         Effect.provide(
           layerBackendConfiguration().pipe(
@@ -979,6 +980,46 @@ describe("DesktopBackendConfiguration", () => {
         ),
       );
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "passes packaged easytier resource directory and disables duplicate server supervisor",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-desktop-backend-easytier-test-",
+        });
+        const resourcesPath = path.join(baseDir, "resources");
+        const easyTierDir = path.join(resourcesPath, "easytier");
+        yield* fileSystem.makeDirectory(easyTierDir, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(easyTierDir, "easytier-core"), "core");
+
+        yield* Effect.gen(function* () {
+          const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+          const config = yield* configuration.resolvePrimary;
+          assert.equal(config.env.T3_EASYTIER_DISABLE, "1");
+          assert.equal(config.env.T3_EASYTIER_BUNDLE_DIR, easyTierDir);
+        }).pipe(
+          Effect.provide(
+            layerBackendConfiguration().pipe(
+              Layer.provideMerge(layerServerExposure),
+              Layer.provideMerge(DesktopAppSettings.layerTest()),
+              Layer.provideMerge(DesktopWslServerTree.layerTest()),
+              Layer.provideMerge(DesktopWslEnvironment.layerTest()),
+              Layer.provideMerge(
+                layerEnvironment(baseDir, {
+                  appPath: `${resourcesPath}/app.asar`,
+                  dirname: `${resourcesPath}/app.asar/apps/desktop/dist-electron`,
+                  isPackaged: true,
+                  resourcesPath,
+                }),
+              ),
+            ),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it("resolvePrimaryLabel is runSync-safe against the real WSL availability probe", async () => {

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /** Runtime archives must run without host Node, npm, or compilers. */
+import { prepareEasyTier } from "./lib/easytier-bundle.ts";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Config from "effect/Config";
@@ -432,7 +433,9 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
         entry.endsWith(".node") ||
         entry.endsWith(".dylib") ||
         entry.endsWith("spawn-helper") ||
-        entry.endsWith("t3-resource-monitor"),
+        entry.endsWith("t3-resource-monitor") ||
+        entry === "easytier/easytier-core" ||
+        entry === "easytier/easytier-cli",
     )
     .map((entry) => path.join(input.contentDir, entry));
 
@@ -460,9 +463,9 @@ export const signMacArchiveContents = Effect.fn("signMacArchiveContents")(functi
     return;
   }
   // notarytool requires an archive; bare executables rely on online tickets because they cannot be stapled.
-  const notarizeZip = path.join(path.dirname(input.executablePath), ".notarize-t3.zip");
+  const notarizeZip = path.join(path.dirname(input.contentDir), ".notarize-t3.zip");
   yield* runCommand(
-    ChildProcess.make("ditto", ["-c", "-k", "--keepParent", input.executablePath, notarizeZip]),
+    ChildProcess.make("ditto", ["-c", "-k", "--keepParent", input.contentDir, notarizeZip]),
     "ditto (notarization zip)",
   );
   const submission = yield* notarytool(
@@ -636,6 +639,12 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   yield* fs.copyFile(builtExecutable, path.join(contentDir, executableName));
   yield* stageWebClient(webClient, path.join(contentDir, "client"));
   yield* fs.copy(resourceMonitorDir, path.join(contentDir, "resource-monitor"));
+  const easyTierDir = yield* Effect.tryPromise({
+    try: () => prepareEasyTier(repoRoot, cliArchivePlatformKey(input.platform, input.arch)),
+    catch: (cause) =>
+      new CliArchiveInputMissingError({ inputPath: "EasyTier", hint: String(cause) }),
+  });
+  yield* fs.copy(easyTierDir, path.join(contentDir, "easytier"));
   yield* stageRuntimeExternals({
     repoRoot,
     stageDir: contentDir,
@@ -646,6 +655,11 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
 
   const executablePath = path.join(contentDir, executableName);
   if (input.platform === "linux") {
+    yield* fs.copyFile(
+      path.join(repoRoot, "scripts", "deploy-mesh-node.sh"),
+      path.join(contentDir, "deploy-mesh-node.sh"),
+    );
+    yield* fs.chmod(path.join(contentDir, "deploy-mesh-node.sh"), 0o755);
     yield* bundleLinuxLibatomic({ repoRoot, contentDir, executablePath });
   }
   // TEMPORARY one-time Node fix. Remove when fixed: https://github.com/nodejs/node/issues/67048

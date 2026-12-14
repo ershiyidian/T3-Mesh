@@ -11,6 +11,24 @@ import {
 } from "./EasyTierSupervisor.ts";
 
 describe("Server EasyTierSupervisor", () => {
+  it("pairs the packaged CLI and core with only the selected node configuration", () => {
+    const paths = (missing: string) =>
+      resolveEasyTierPaths("node", {
+        platform: "win32",
+        bundledDir: "bundle",
+        existsSync: (file) =>
+          !file.endsWith(missing) && (file.startsWith("bundle") || file.endsWith(".toml")),
+      });
+    expect(paths("absent")).toMatchObject({
+      cliPath: expect.stringMatching(/bundle[\\/]easytier-cli.exe$/),
+      corePath: expect.stringMatching(/bundle[\\/]easytier-core.exe$/),
+      tomlPath: expect.stringMatching(/node[\\/]easytier[\\/]easytier.toml$/),
+    });
+    expect(paths(".toml")).toBeNull();
+    expect(paths("core.exe")).toBeNull();
+    expect(paths("cli.exe")).toBeNull();
+  });
+
   it("parses [[peer]] uri entries while ignoring comments and unrelated sections", () => {
     const toml = `
 instance_name = "laptop"
@@ -86,18 +104,15 @@ uri = 'udp://139.196.215.153:11010'
   it("isolates custom --base-dir instances from host ~/.t3-mesh/easytier config", () => {
     const isWin = HostProcess.Platform.defaultValue() === "win32";
     const fakeHome = isWin ? "C:\\Users\\alice" : "/home/alice";
-    const hostEasyTierDir =
-      isWin
-        ? "C:\\Users\\alice\\.t3-mesh\\easytier"
-        : "/home/alice/.t3-mesh/easytier";
+    const hostEasyTierDir = isWin
+      ? "C:\\Users\\alice\\.t3-mesh\\easytier"
+      : "/home/alice/.t3-mesh/easytier";
     const existsSync = (p: string) => p.startsWith(hostEasyTierDir);
 
-    const isolatedDir =
-      isWin ? "C:\\Temp\\t3-isolated-ui" : "/tmp/t3-isolated-ui";
+    const isolatedDir = isWin ? "C:\\Temp\\t3-isolated-ui" : "/tmp/t3-isolated-ui";
     expect(resolveEasyTierPaths(isolatedDir, { homeDir: fakeHome, existsSync })).toBeNull();
 
-    const defaultBaseDir =
-      isWin ? "C:\\Users\\alice\\.t3-mesh" : "/home/alice/.t3-mesh";
+    const defaultBaseDir = isWin ? "C:\\Users\\alice\\.t3-mesh" : "/home/alice/.t3-mesh";
     expect(resolveEasyTierPaths(defaultBaseDir, { homeDir: fakeHome, existsSync })).not.toBeNull();
     expect(
       resolveEasyTierPaths(defaultBaseDir, { homeDir: fakeHome, disabled: true, existsSync }),

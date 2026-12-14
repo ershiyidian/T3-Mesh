@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalDateInEffect:off tryCatchInEffectGen:off
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeSea from "node:sea";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as Duration from "effect/Duration";
@@ -37,9 +38,7 @@ export function shouldAttemptEasyTierStart(input: {
   const threshold = input.reason === "startup" ? 1 : CONSECUTIVE_ZERO_PEER_THRESHOLD;
   if (input.consecutiveProbeFailures < threshold) return false;
   const cooldownMs = input.cooldownMs ?? START_COOLDOWN_MS;
-  return (
-    input.lastStartAttemptAtMs <= 0 || input.nowMs - input.lastStartAttemptAtMs >= cooldownMs
-  );
+  return input.lastStartAttemptAtMs <= 0 || input.nowMs - input.lastStartAttemptAtMs >= cooldownMs;
 }
 
 export function resolveEasyTierStartCommand(
@@ -191,6 +190,7 @@ export function resolveEasyTierPaths(
   baseDir: string,
   options?: {
     readonly homeDir?: string;
+    readonly bundledDir?: string;
     readonly disabled?: boolean;
     readonly platform?: NodeJS.Platform;
     readonly existsSync?: (candidatePath: string) => boolean;
@@ -198,6 +198,7 @@ export function resolveEasyTierPaths(
 ): {
   readonly cliPath: string;
   readonly tomlPath: string;
+  readonly corePath?: string;
 } | null {
   const disabled = options?.disabled ?? process.env.T3_EASYTIER_DISABLE === "1";
   if (disabled) {
@@ -218,6 +219,15 @@ export function resolveEasyTierPaths(
   for (const dir of candidateDirs) {
     const cliPath = NodePath.join(dir, cliName);
     const tomlPath = NodePath.join(dir, "easytier.toml");
+    if (options?.bundledDir && exists(tomlPath)) {
+      const bundledCli = NodePath.join(options.bundledDir, cliName);
+      const corePath = NodePath.join(
+        options.bundledDir,
+        platform === "win32" ? "easytier-core.exe" : "easytier-core",
+      );
+      if (exists(bundledCli) && exists(corePath))
+        return { cliPath: bundledCli, corePath, tomlPath };
+    }
     if (exists(cliPath) && exists(tomlPath)) {
       return { cliPath, tomlPath };
     }
@@ -242,11 +252,39 @@ export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const platform = yield* HostProcess.Platform;
-    const resolved = resolveEasyTierPaths(config.baseDir, { platform });
+    const resolved = resolveEasyTierPaths(config.baseDir, {
+      platform,
+      ...(NodeSea.isSea()
+        ? { bundledDir: NodePath.join(NodePath.dirname(process.execPath), "easytier") }
+        : {}),
+    });
     if (!resolved) {
       return;
     }
-    const { cliPath, tomlPath } = resolved;
+    const { cliPath, tomlPath, corePath } = resolved;
+    let owned: NodeChildProcess.ChildProcess | undefined;
+    const startBundled = (file: string) =>
+      new Promise<boolean>((resolve) => {
+        if (owned) return resolve(false);
+        const child = NodeChildProcess.spawn(
+          file,
+          ["--config-file", tomlPath, "--disable-env-parsing"],
+          {
+            cwd: NodePath.dirname(tomlPath),
+            windowsHide: true,
+            stdio: "ignore",
+          },
+        );
+        owned = child;
+        child.once("spawn", () => resolve(true));
+        child.on("error", () => {
+          if (!child.pid && owned === child) owned = undefined;
+          resolve(false);
+        });
+        child.once("exit", () => {
+          if (owned === child) owned = undefined;
+        });
+      });
     const scope = yield* Effect.scope;
     const gate = yield* Semaphore.make(1);
     const consecutiveZeroRef = yield* Ref.make(0);
@@ -266,12 +304,15 @@ export const layer = Layer.effectDiscard(
               return;
             }
             const desiredUris = parseEasyTierPeerUris(tomlText);
-            if (desiredUris.length === 0) return;
+            if (desiredUris.length === 0 && !corePath) return;
+            const portal = /^\s*rpc_portal\s*=\s*["']127\.0\.0\.1:(\d+)["']/m.exec(tomlText)?.[1];
+            const cli = (args: ReadonlyArray<string>) =>
+              runEasyTierCli(cliPath, portal ? ["-p", "127.0.0.1:" + portal, ...args] : args);
 
             const [connectorRes, peerRes] = yield* Effect.promise(() =>
               Promise.all([
-                runEasyTierCli(cliPath, ["-o", "json", "connector", "list"]),
-                runEasyTierCli(cliPath, ["-o", "json", "peer", "list"]),
+                cli(["-o", "json", "connector", "list"]),
+                cli(["-o", "json", "peer", "list"]),
               ]),
             );
 
@@ -282,9 +323,9 @@ export const layer = Layer.effectDiscard(
               );
               const nowMs = Date.now();
               const lastStartAttemptAtMs = yield* Ref.get(lastStartAttemptAtRef);
-              const startCmd = resolveEasyTierStartCommand(platform);
+              const startCmd = corePath ? null : resolveEasyTierStartCommand(platform);
               if (
-                startCmd &&
+                (startCmd || (corePath && !owned && !connectorRes.ok && !peerRes.ok)) &&
                 shouldAttemptEasyTierStart({
                   reason,
                   consecutiveProbeFailures: failureCount,
@@ -293,15 +334,20 @@ export const layer = Layer.effectDiscard(
                 })
               ) {
                 yield* Ref.set(lastStartAttemptAtRef, nowMs);
-                const startRes = yield* Effect.promise(() =>
-                  runEasyTierCli(startCmd.file, startCmd.args),
+                const startOk = startCmd
+                  ? (yield* Effect.promise(() => runEasyTierCli(startCmd.file, startCmd.args))).ok
+                  : corePath
+                    ? yield* Effect.promise(() => startBundled(corePath))
+                    : false;
+                yield* Effect.logWarning(
+                  "server easytier rpc unavailable; attempted daemon start",
+                  {
+                    reason,
+                    failureCount,
+                    startOk,
+                    command: startCmd?.file ?? corePath,
+                  },
                 );
-                yield* Effect.logWarning("server easytier rpc unavailable; attempted daemon start", {
-                  reason,
-                  failureCount,
-                  startOk: startRes.ok,
-                  command: startCmd.file,
-                });
               } else if (failureCount === CONSECUTIVE_ZERO_PEER_THRESHOLD) {
                 yield* Effect.logWarning("server easytier rpc health checks repeatedly failed", {
                   reason,
@@ -313,6 +359,7 @@ export const layer = Layer.effectDiscard(
               return;
             }
 
+            if (corePath && !owned) return;
             const previousProbeFailures = yield* Ref.getAndSet(consecutiveProbeFailureRef, 0);
             if (previousProbeFailures >= CONSECUTIVE_ZERO_PEER_THRESHOLD) {
               yield* Effect.logInfo("server easytier rpc health check recovered", { reason });
@@ -343,7 +390,7 @@ export const layer = Layer.effectDiscard(
                 missingUris: plan.missingUris,
               });
               for (const uri of plan.missingUris) {
-                yield* Effect.promise(() => runEasyTierCli(cliPath, ["connector", "add", uri]));
+                yield* Effect.promise(() => cli(["connector", "add", uri]));
               }
               return;
             }
@@ -356,11 +403,11 @@ export const layer = Layer.effectDiscard(
                 uris: plan.uris,
               });
               for (const uri of plan.uris) {
-                yield* Effect.promise(() => runEasyTierCli(cliPath, ["connector", "remove", uri]));
+                yield* Effect.promise(() => cli(["connector", "remove", uri]));
               }
               yield* Effect.sleep(Duration.millis(500));
               for (const uri of plan.uris) {
-                yield* Effect.promise(() => runEasyTierCli(cliPath, ["connector", "add", uri]));
+                yield* Effect.promise(() => cli(["connector", "add", uri]));
               }
             }
           }),
@@ -380,6 +427,7 @@ export const layer = Layer.effectDiscard(
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
         activeNudgeHandler = null;
+        if (owned && owned.exitCode === null && owned.signalCode === null) owned.kill();
       }),
     );
 

@@ -1,12 +1,17 @@
 import { describe, expect, it } from "@effect/vitest";
 
 import {
+  buildEasyTierCliArgs,
   countRemotePeers,
   parseConnectorUrls,
   parseEasyTierPeerUris,
+  parseEasyTierRpcPortal,
   planEasyTierRepair,
+  resolveBundledEasyTierDir,
+  resolveDesktopEasyTierRuntime,
   resolveEasyTierStartCommand,
   shouldAttemptEasyTierStart,
+  shouldRepairEasyTierConnectors,
 } from "./DesktopEasyTierSupervisor.ts";
 
 describe("DesktopEasyTierSupervisor", () => {
@@ -155,5 +160,130 @@ uri = "tcp://139.196.215.153:11010"
       }),
     ).toBe(false);
     expect(resolveEasyTierStartCommand("win32")?.args).toEqual(["/Run", "/TN", "T3-Mesh-EasyTier"]);
+  });
+
+  it("prefers bundled EasyTier over user home binaries without PATH and stays idle without easytier.toml", () => {
+    const existing = new Set([
+      "/app/resources/easytier/easytier-core",
+      "/app/resources/easytier/easytier-cli",
+      "/home/alice/.t3-mesh/easytier/easytier-core",
+      "/home/alice/.t3-mesh/easytier/easytier-cli",
+    ]);
+    const existsSync = (candidate: string) => existing.has(candidate.replaceAll("\\", "/"));
+
+    const bundledDir = resolveBundledEasyTierDir({
+      platform: "linux",
+      processArch: "x64",
+      isPackaged: true,
+      isDevelopment: false,
+      resourcesPath: "/app/resources",
+      rootDir: "/repo",
+      resolveResourcePathCandidates: (fileName) => [`/app/resources/${fileName}`],
+      existsSync,
+    });
+    expect(bundledDir?.replaceAll("\\", "/")).toBe("/app/resources/easytier");
+
+    expect(
+      resolveDesktopEasyTierRuntime({
+        platform: "linux",
+        homeDir: "/home/alice",
+        baseDir: "/home/alice/.t3-mesh",
+        bundledDir,
+        existsSync,
+      }),
+    ).toBeNull();
+
+    existing.add("/home/alice/.t3-mesh/easytier/easytier.toml");
+    const runtime = resolveDesktopEasyTierRuntime({
+      platform: "linux",
+      homeDir: "/home/alice",
+      baseDir: "/home/alice/.t3-mesh",
+      bundledDir,
+      existsSync,
+    });
+    expect(runtime?.corePath?.replaceAll("\\", "/")).toBe("/app/resources/easytier/easytier-core");
+    expect(runtime?.cliPath.replaceAll("\\", "/")).toBe("/app/resources/easytier/easytier-cli");
+    expect(runtime?.tomlPath.replaceAll("\\", "/")).toBe(
+      "/home/alice/.t3-mesh/easytier/easytier.toml",
+    );
+
+    expect(
+      resolveDesktopEasyTierRuntime({
+        platform: "linux",
+        homeDir: "/home/alice",
+        baseDir: "/home/alice/.t3-mesh",
+        bundledDir,
+        disabled: true,
+        existsSync,
+      }),
+    ).toBeNull();
+  });
+
+  it("resolves dev .t3/bundle/<platform>-<arch>/easytier and launches bundled core directly", () => {
+    const existing = new Set([
+      "/repo/.t3/bundle/win32-x64/easytier/easytier-core.exe",
+      "/repo/.t3/bundle/win32-x64/easytier/easytier-cli.exe",
+    ]);
+    const bundledDir = resolveBundledEasyTierDir({
+      platform: "win32",
+      processArch: "x64",
+      isPackaged: false,
+      isDevelopment: true,
+      resourcesPath: "/app/resources",
+      rootDir: "/repo",
+      resolveResourcePathCandidates: (fileName) => [`/app/resources/${fileName}`],
+      existsSync: (candidate) => existing.has(candidate.replaceAll("\\", "/")),
+    });
+    expect(bundledDir?.replaceAll("\\", "/")).toBe("/repo/.t3/bundle/win32-x64/easytier");
+
+    const startCmd = resolveEasyTierStartCommand("win32", {
+      corePath: "/repo/.t3/bundle/win32-x64/easytier/easytier-core.exe",
+      tomlPath: "/home/alice/.t3-mesh/easytier/easytier.toml",
+    });
+    expect(startCmd).toEqual({
+      file: "/repo/.t3/bundle/win32-x64/easytier/easytier-core.exe",
+      args: [
+        "--config-file",
+        "/home/alice/.t3-mesh/easytier/easytier.toml",
+        "--disable-env-parsing",
+      ],
+      cwd: "/repo/.t3/bundle/win32-x64/easytier",
+      mode: "bundled-core",
+    });
+  });
+
+  it("parses non-default local rpc_portal and avoids repairing external processes in bundled mode", () => {
+    expect(parseEasyTierRpcPortal('rpc_portal = "127.0.0.1:15889"\n[flags]\n')).toBe(
+      "127.0.0.1:15889",
+    );
+    expect(parseEasyTierRpcPortal('rpc_portal = "15890" # custom port\n')).toBe("127.0.0.1:15890");
+    expect(parseEasyTierRpcPortal('rpc_portal = "[::1]:15891"\n')).toBe("[::1]:15891");
+    expect(parseEasyTierRpcPortal('rpc_portal = "0.0.0.0:15888"\n')).toBeNull();
+    expect(parseEasyTierRpcPortal('instance_name = "x"\n')).toBeNull();
+
+    expect(buildEasyTierCliArgs(["-o", "json", "peer", "list"], "127.0.0.1:15889")).toEqual([
+      "-p",
+      "127.0.0.1:15889",
+      "-o",
+      "json",
+      "peer",
+      "list",
+    ]);
+    expect(buildEasyTierCliArgs(["-o", "json", "peer", "list"], null)).toEqual([
+      "-o",
+      "json",
+      "peer",
+      "list",
+    ]);
+
+    expect(shouldRepairEasyTierConnectors({ isBundledCoreMode: true, ownsProcess: false })).toBe(
+      false,
+    );
+    expect(shouldRepairEasyTierConnectors({ isBundledCoreMode: true, ownsProcess: true })).toBe(
+      true,
+    );
+    expect(shouldRepairEasyTierConnectors({ isBundledCoreMode: false, ownsProcess: false })).toBe(
+      true,
+    );
   });
 });

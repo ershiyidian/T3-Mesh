@@ -199,3 +199,53 @@ export async function verifyMeshBundle(bundleDir: string): Promise<BundleVerific
 
   return { ok: failures.length === 0, manifest, failures };
 }
+
+type BundleAsset = { readonly name: string; readonly sha256: string };
+
+export function verifyBundleAsset(data: Buffer, asset: BundleAsset) {
+  if (NodeCrypto.createHash("sha256").update(data).digest("hex") !== asset.sha256)
+    throw new Error(`SHA-256 mismatch for ${asset.name}`);
+}
+
+export async function readBundleAsset(
+  repoRoot: string,
+  asset: BundleAsset,
+  download: () => Promise<Buffer>,
+) {
+  const cache = NodePath.join(repoRoot, ".t3", "bundle", "cache");
+  await NodeFSP.mkdir(cache, { recursive: true });
+  const file = NodePath.join(cache, asset.name);
+  const cached = await NodeFSP.readFile(file).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  const data = cached ?? (await download());
+  verifyBundleAsset(data, asset);
+  if (!cached) {
+    const tmp = file + "." + NodeCrypto.randomUUID();
+    await NodeFSP.writeFile(tmp, data);
+    await NodeFSP.rename(tmp, file);
+  }
+  return data;
+}
+
+export async function stageBundleFiles(
+  repoRoot: string,
+  platformKey: string,
+  component: string,
+  files: Record<string, Buffer>,
+) {
+  const dir = NodePath.join(repoRoot, ".t3", "bundle", platformKey, component);
+  await NodeFSP.mkdir(dir, { recursive: true });
+  for (const entry of await NodeFSP.readdir(dir)) {
+    if (!Object.hasOwn(files, entry))
+      throw new Error(`Unexpected file in bundle directory: ${entry}`);
+  }
+  for (const [name, data] of Object.entries(files)) {
+    const file = NodePath.join(dir, name);
+    const tmp = NodePath.join(NodePath.dirname(dir), NodeCrypto.randomUUID());
+    await NodeFSP.writeFile(tmp, data, { mode: name.startsWith(component + "-") ? 0o755 : 0o644 });
+    await NodeFSP.rename(tmp, file);
+  }
+  return dir;
+}
