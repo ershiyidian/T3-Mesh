@@ -493,8 +493,8 @@ export const inspectThreadDrainStateInTransaction = Effect.fn(
   `;
   const seqRows = yield* sql<{ readonly max_seq: number | null }>`
     SELECT MAX(sequence) AS max_seq
-    FROM orchestration_v2_events
-    WHERE thread_id = ${threadId}
+    FROM orchestration_events
+    WHERE application_event_version=2 AND aggregate_kind='thread' AND stream_id = ${threadId}
   `;
 
   const processBoundEffectIds: Array<string> = [];
@@ -656,8 +656,8 @@ export const getSubscriptionCursorResetInTransaction = Effect.fn(
   const currentGeneration = handoff?.writerGeneration ?? 0;
   const seqRows = yield* sql<{ readonly max_seq: number | null }>`
     SELECT MAX(sequence) AS max_seq
-    FROM orchestration_v2_events
-    WHERE thread_id = ${input.threadId}
+    FROM orchestration_events
+    WHERE application_event_version=2 AND aggregate_kind='thread' AND stream_id = ${input.threadId}
   `;
   const latestLocalSeq = seqRows[0]?.max_seq ?? 0;
   const snapshotSequence = handoff?.targetSnapshotSequence ?? latestLocalSeq;

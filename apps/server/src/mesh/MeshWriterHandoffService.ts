@@ -484,50 +484,13 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
     }
 
     const now = yield* Clock.currentTimeMillis;
-    const nowIso = DateTime.formatIso(DateTime.makeUnsafe(now));
-
     const targetSnapshotSequence = yield* sql
       .withTransaction(
         Effect.gen(function* () {
-          const eventId = `handoff-stage:${request.handoffId}`;
-          const inserted = yield* sql<{ readonly sequence: number }>`
-              INSERT INTO orchestration_v2_events (
-                event_id,
-                command_id,
-                thread_id,
-                run_id,
-                node_id,
-                provider,
-                raw_event_id,
-                event_type,
-                occurred_at,
-                payload_json,
-                driver,
-                provider_instance_id
-              )
-              VALUES (
-                ${eventId},
-                NULL,
-                ${request.threadId},
-                ${request.boundary.runId},
-                NULL,
-                ${request.t3History.modelSelection.instanceId},
-                NULL,
-                'mesh.writer-handoff.staged',
-                ${nowIso},
-                ${encodeUnknownJson({
-                  handoffId: request.handoffId,
-                  sourceEnvironmentId: request.sourceEnvironmentId,
-                  writerGeneration: request.writerGeneration,
-                  boundary: request.boundary,
-                  messageCount: request.t3History.messages.length,
-                })},
-                'codex',
-                ${request.t3History.modelSelection.instanceId}
-              )
-              RETURNING sequence
-            `;
-          const snapshotSeq = inserted[0]!.sequence;
+          const [snapshot] = yield* sql<{ readonly sequence: number }>`
+            SELECT COALESCE(MAX(sequence),0) AS sequence FROM orchestration_events
+          `;
+          const snapshotSeq = snapshot!.sequence;
 
           for (const receipt of request.commandReceipts) {
             yield* recordImportedCommandReceiptInTransaction(sql, {
@@ -1467,38 +1430,11 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
             localEnvironmentId: config.localEnvironmentId,
             writeKind: "internal_callback",
           });
-          const seqRows = yield* sql<{ readonly sequence: number }>`
-            INSERT INTO orchestration_v2_events (
-              event_id,
-              command_id,
-              thread_id,
-              run_id,
-              node_id,
-              provider,
-              raw_event_id,
-              event_type,
-              occurred_at,
-              payload_json,
-              driver,
-              provider_instance_id
-            )
-            VALUES (
-              ${`reconcile:${input.commandId}`},
-              ${input.commandId},
-              ${input.threadId},
-              NULL,
-              NULL,
-              'codex',
-              NULL,
-              'mesh.runtime-completion.reconciled',
-              ${nowIso},
-              ${encodeUnknownJson(outcome)},
-              'codex',
-              'codex'
-            )
-            RETURNING sequence
+          const [latest] = yield* sql<{ readonly sequence: number }>`
+            SELECT COALESCE(MAX(sequence),0) AS sequence FROM orchestration_events
+            WHERE aggregate_kind='thread' AND application_event_version=2 AND stream_id=${input.threadId}
           `;
-          const seq = seqRows[0]!.sequence;
+          const seq = latest!.sequence;
           yield* sql`
             INSERT INTO orchestration_command_receipts (
               command_id,

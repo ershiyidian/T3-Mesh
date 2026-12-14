@@ -1,3 +1,6 @@
+import * as ApplicationEvents from "../persistence/OrchestrationEventStore.ts";
+import * as DateTime from "effect/DateTime";
+import { EventId, type OrchestrationV2AppThread } from "@t3tools/contracts";
 import {
   CommandId,
   EnvironmentId,
@@ -204,6 +207,55 @@ function makeT3History(input: {
   };
 }
 
+const appendThreadEvent = Effect.fn("test.appendThreadEvent")(function* (
+  sql: SqlClient.SqlClient,
+  threadId: ThreadId,
+  commandId?: CommandId,
+) {
+  const now = DateTime.makeUnsafe("2026-12-14T12:00:00.000Z");
+  const payload: OrchestrationV2AppThread = {
+    id: threadId,
+    projectId: projectA,
+    title: "Test",
+    providerInstanceId: MESH_CODEX.instanceId,
+    modelSelection: { instanceId: MESH_CODEX.instanceId, model: "gpt-5.4" },
+    createdBy: "user",
+    creationSource: "web",
+    runtimeMode: "approval-required",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+    forkedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null,
+    deletedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    lastVisitedAt: now,
+  };
+  return yield* Effect.gen(function* () {
+    const store = yield* ApplicationEvents.OrchestrationEventStore;
+    const [event] = yield* store.appendAgentEvents({
+      ...(commandId ? { commandId } : {}),
+      events: [
+        {
+          id: EventId.make(`evt-${++nextTestEventSeq}`),
+          threadId,
+          occurredAt: now,
+          type:
+            (yield* store.latestAgentSequence(threadId)) === 0
+              ? "thread.created"
+              : "thread.visited",
+          payload,
+        },
+      ],
+    });
+    return event!.sequence;
+  }).pipe(Effect.provide(ApplicationEvents.layer), Effect.provideService(SqlClient.SqlClient, sql));
+});
 const seedEventsUpTo = Effect.fn("test.seedEventsUpTo")(function* (input: {
   readonly sql: SqlClient.SqlClient;
   readonly count: number;
@@ -215,38 +267,7 @@ const seedEventsUpTo = Effect.fn("test.seedEventsUpTo")(function* (input: {
   for (let i = 1; i <= input.count; i += 1) {
     const isLast = i === input.count;
     const cmdId = isLast && input.commandIdAtEnd !== undefined ? input.commandIdAtEnd : null;
-    const rows = yield* input.sql<{ readonly sequence: number }>`
-      INSERT INTO orchestration_v2_events (
-        event_id,
-        command_id,
-        thread_id,
-        run_id,
-        node_id,
-        provider,
-        raw_event_id,
-        event_type,
-        occurred_at,
-        payload_json,
-        driver,
-        provider_instance_id
-      )
-      VALUES (
-        ${`seed-evt-${input.threadId}-${i}-${String(++nextTestEventSeq)}`},
-        ${cmdId},
-        ${input.threadId},
-        NULL,
-        NULL,
-        'codex',
-        NULL,
-        'thread.seeded',
-        ${iso},
-        ${JSON.stringify({ index: i })},
-        'codex',
-        'codex'
-      )
-      RETURNING sequence
-    `;
-    lastSeq = rows[0]!.sequence;
+    lastSeq = yield* appendThreadEvent(input.sql, input.threadId, cmdId ?? undefined);
   }
   if (input.commandIdAtEnd !== undefined) {
     yield* input.sql`
@@ -305,38 +326,7 @@ const dispatchSimulatedCommand = Effect.fn("test.dispatchSimulatedCommand")(func
         };
       }
       const iso = "2026-12-14T12:05:00.000Z";
-      const rows = yield* input.sql<{ readonly sequence: number }>`
-        INSERT INTO orchestration_v2_events (
-          event_id,
-          command_id,
-          thread_id,
-          run_id,
-          node_id,
-          provider,
-          raw_event_id,
-          event_type,
-          occurred_at,
-          payload_json,
-          driver,
-          provider_instance_id
-        )
-        VALUES (
-          ${`cmd-evt:${input.commandId}`},
-          ${input.commandId},
-          ${input.threadId},
-          NULL,
-          NULL,
-          'codex',
-          NULL,
-          'message.dispatched',
-          ${iso},
-          ${JSON.stringify({ commandId: input.commandId })},
-          'codex',
-          'codex'
-        )
-        RETURNING sequence
-      `;
-      const seq = rows[0]!.sequence;
+      const seq = yield* appendThreadEvent(input.sql, input.threadId, input.commandId);
       yield* input.sql`
         INSERT INTO orchestration_command_receipts (
           command_id,
@@ -373,8 +363,8 @@ const dispatchSimulatedCommand = Effect.fn("test.dispatchSimulatedCommand")(func
 const countThreadEvents = (sql: SqlClient.SqlClient, threadId: ThreadId) =>
   sql<{ readonly count: number }>`
     SELECT COUNT(*) AS count
-    FROM orchestration_v2_events
-    WHERE thread_id = ${threadId}
+    FROM orchestration_events
+    WHERE application_event_version=2 AND aggregate_kind='thread' AND stream_id = ${threadId}
   `.pipe(Effect.map((rows) => rows[0]?.count ?? 0));
 describe("MeshWriterHandoffService (C2)", () => {
   it.effect(
@@ -645,6 +635,7 @@ describe("MeshWriterHandoffService (C2)", () => {
             expect(notifications).toHaveLength(1);
 
             const aRecord = yield* nodeA1.service.getHandoffRecord(threadShared);
+            expect(aRecord?.sourceFinalSequence).toBe(10);
             expect(aRecord?.state).toBe("completed");
             expect(aRecord?.yieldProof).not.toBeNull();
 
