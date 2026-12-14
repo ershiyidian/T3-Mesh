@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off extendsNativeError:off globalTimers:off
 import * as NodeCrypto from "node:crypto";
-import * as NodeFS from "node:fs/promises";
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import {
   EnvironmentId,
@@ -24,10 +24,7 @@ export class MeshMediaError extends Error {
     | "invalid_file"
     | "internal_error";
 
-  constructor(
-    code: MeshMediaError["code"],
-    message: string,
-  ) {
+  constructor(code: MeshMediaError["code"], message: string) {
     super(message);
     this.name = "MeshMediaError";
     this.code = code;
@@ -141,7 +138,10 @@ function sha256Hex(bytes: Uint8Array): string {
   return NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 }
 
-function resolveMediaPaths(rootDir: string, mediaId: MeshMediaId): {
+function resolveMediaPaths(
+  rootDir: string,
+  mediaId: MeshMediaId,
+): {
   readonly hex: string;
   readonly blobDir: string;
   readonly blobPath: string;
@@ -215,7 +215,10 @@ export async function ingestMeshMediaBuffer(input: {
   }
   const hex = sha256Hex(input.bytes);
   if (input.declaredSha256) {
-    const normalizedDeclared = input.declaredSha256.trim().toLowerCase().replace(/^sha256-/, "");
+    const normalizedDeclared = input.declaredSha256
+      .trim()
+      .toLowerCase()
+      .replace(/^sha256-/, "");
     if (normalizedDeclared !== hex) {
       throw new MeshMediaError(
         "digest_mismatch",
@@ -226,13 +229,13 @@ export async function ingestMeshMediaBuffer(input: {
   const mediaId = MeshMediaId.make(`sha256-${hex}`);
   const paths = resolveMediaPaths(root, mediaId);
   await Promise.all([
-    NodeFS.mkdir(paths.blobDir, { recursive: true }),
-    NodeFS.mkdir(paths.metaDir, { recursive: true }),
-    NodeFS.mkdir(paths.tmpDir, { recursive: true }),
+    NodeFSP.mkdir(paths.blobDir, { recursive: true }),
+    NodeFSP.mkdir(paths.metaDir, { recursive: true }),
+    NodeFSP.mkdir(paths.tmpDir, { recursive: true }),
   ]);
 
   let deduplicated = false;
-  const existingBlob = await NodeFS.stat(paths.blobPath).catch(() => null);
+  const existingBlob = await NodeFSP.stat(paths.blobPath).catch(() => null);
   if (existingBlob?.isFile() && existingBlob.size === input.bytes.byteLength) {
     deduplicated = true;
   } else {
@@ -241,25 +244,25 @@ export async function ingestMeshMediaBuffer(input: {
       `${hex}.${process.pid}.${Date.now()}.${NodeCrypto.randomBytes(6).toString("hex")}.tmp`,
     );
     try {
-      await NodeFS.writeFile(tmpBlob, input.bytes);
-      await NodeFS.rename(tmpBlob, paths.blobPath).catch(async (error: NodeJS.ErrnoException) => {
+      await NodeFSP.writeFile(tmpBlob, input.bytes);
+      await NodeFSP.rename(tmpBlob, paths.blobPath).catch(async (error: NodeJS.ErrnoException) => {
         if (error.code === "EEXIST" || error.code === "EPERM") {
-          const raced = await NodeFS.stat(paths.blobPath).catch(() => null);
+          const raced = await NodeFSP.stat(paths.blobPath).catch(() => null);
           if (raced?.isFile() && raced.size === input.bytes.byteLength) {
             deduplicated = true;
-            await NodeFS.rm(tmpBlob, { force: true });
+            await NodeFSP.rm(tmpBlob, { force: true });
             return;
           }
         }
         throw error;
       });
     } catch (error) {
-      await NodeFS.rm(tmpBlob, { force: true }).catch(() => undefined);
+      await NodeFSP.rm(tmpBlob, { force: true }).catch(() => undefined);
       throw error;
     }
   }
 
-  const existingMetaRaw = await NodeFS.readFile(paths.metaPath, "utf8").catch(() => null);
+  const existingMetaRaw = await NodeFSP.readFile(paths.metaPath, "utf8").catch(() => null);
   const existingMeta = existingMetaRaw
     ? (JSON.parse(existingMetaRaw) as Partial<MeshMediaDescriptor>)
     : null;
@@ -283,10 +286,10 @@ export async function ingestMeshMediaBuffer(input: {
     `${hex}.meta.${process.pid}.${Date.now()}.${NodeCrypto.randomBytes(4).toString("hex")}.tmp`,
   );
   try {
-    await NodeFS.writeFile(tmpMeta, JSON.stringify(descriptor, null, 2), "utf8");
+    await NodeFSP.writeFile(tmpMeta, JSON.stringify(descriptor, null, 2), "utf8");
     for (let attempt = 0; attempt < 8; attempt += 1) {
       try {
-        await NodeFS.rename(tmpMeta, paths.metaPath);
+        await NodeFSP.rename(tmpMeta, paths.metaPath);
         break;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException)?.code;
@@ -298,7 +301,7 @@ export async function ingestMeshMediaBuffer(input: {
       }
     }
   } catch (error) {
-    await NodeFS.rm(tmpMeta, { force: true }).catch(() => undefined);
+    await NodeFSP.rm(tmpMeta, { force: true }).catch(() => undefined);
     throw error;
   }
 
@@ -346,10 +349,17 @@ export async function ingestMeshMediaFile(input: {
   readonly source?: string | null;
   readonly rootDir?: string;
   readonly maxBytes?: number;
+  readonly signal?: AbortSignal;
 }): Promise<IngestMeshMediaResult> {
-  const stat = await NodeFS.stat(input.filePath).catch(() => null);
+  if (input.signal?.aborted) {
+    throw input.signal.reason instanceof Error ? input.signal.reason : new Error("Aborted");
+  }
+  const stat = await NodeFSP.stat(input.filePath).catch(() => null);
   if (!stat?.isFile()) {
-    throw new MeshMediaError("invalid_file", `Media file not found or not a regular file: ${input.filePath}`);
+    throw new MeshMediaError(
+      "invalid_file",
+      `Media file not found or not a regular file: ${input.filePath}`,
+    );
   }
   const limit = input.maxBytes ?? maxMediaBytes;
   if (stat.size === 0) {
@@ -361,7 +371,10 @@ export async function ingestMeshMediaFile(input: {
       `Media file exceeds limit (${stat.size} > ${limit} bytes): ${input.filePath}`,
     );
   }
-  const bytes = await NodeFS.readFile(input.filePath);
+  const bytes = await NodeFSP.readFile(
+    input.filePath,
+    input.signal ? { signal: input.signal } : undefined,
+  );
   return ingestMeshMediaBuffer({
     bytes,
     ownerEnvironmentId: input.ownerEnvironmentId,
@@ -380,7 +393,10 @@ export interface StoredMeshMedia {
 
 export async function readMeshMedia(
   rawMediaId: string,
-  options?: { readonly rootDir?: string },
+  options?: {
+    readonly rootDir?: string;
+    readonly expectedOwnerEnvironmentId?: EnvironmentId;
+  },
 ): Promise<StoredMeshMedia | null> {
   if (!isMeshMediaId(rawMediaId)) {
     throw new MeshMediaError("invalid_media_id", `Invalid MeshMediaId: ${rawMediaId}`);
@@ -388,14 +404,20 @@ export async function readMeshMedia(
   const root = requireMediaRoot(options?.rootDir);
   const paths = resolveMediaPaths(root, rawMediaId);
   const [blobStat, metaRaw] = await Promise.all([
-    NodeFS.stat(paths.blobPath).catch(() => null),
-    NodeFS.readFile(paths.metaPath, "utf8").catch(() => null),
+    NodeFSP.stat(paths.blobPath).catch(() => null),
+    NodeFSP.readFile(paths.metaPath, "utf8").catch(() => null),
   ]);
   if (!blobStat?.isFile() || metaRaw === null) {
     return null;
   }
   const descriptor = JSON.parse(metaRaw) as MeshMediaDescriptor;
   if (descriptor.mediaId !== rawMediaId || blobStat.size !== descriptor.byteLength) {
+    return null;
+  }
+  if (
+    options?.expectedOwnerEnvironmentId !== undefined &&
+    descriptor.ownerEnvironmentId !== options.expectedOwnerEnvironmentId
+  ) {
     return null;
   }
   return {
@@ -405,11 +427,34 @@ export async function readMeshMedia(
   };
 }
 
-// ---------------------------------------------------------------------------
+export async function readMeshMediaBytes(
+  rawMediaId: string,
+  options?: {
+    readonly rootDir?: string;
+    readonly expectedOwnerEnvironmentId?: EnvironmentId;
+    readonly signal?: AbortSignal;
+  },
+): Promise<{ readonly stored: StoredMeshMedia; readonly bytes: Uint8Array } | null> {
+  if (options?.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
+  }
+  const stored = await readMeshMedia(rawMediaId, {
+    ...(options?.rootDir === undefined ? {} : { rootDir: options.rootDir }),
+    ...(options?.expectedOwnerEnvironmentId === undefined
+      ? {}
+      : { expectedOwnerEnvironmentId: options.expectedOwnerEnvironmentId }),
+  });
+  if (!stored) return null;
+  const bytes = await NodeFSP.readFile(
+    stored.blobPath,
+    options?.signal ? { signal: options.signal } : undefined,
+  );
+  return { stored, bytes: new Uint8Array(bytes) };
+}
+
 // Observed media registry (tracks images explicitly read via view_image on a
 // node so Markdown references to /tmp/... or relative paths can be rewritten
 // cleanly to node-equal /api/mesh/media/<mediaId>?owner=<envId> URLs).
-// ---------------------------------------------------------------------------
 
 export interface ObservedMeshMediaEntry {
   readonly scopeKey: string;
@@ -426,7 +471,10 @@ const MAX_SCOPES = 200;
 const MAX_ENTRIES_PER_SCOPE = 64;
 
 export function normalizeObservedMediaPath(rawPath: string): string {
-  const cleaned = rawPath.trim().replace(/^file:\/\//i, "").replace(/\\/g, "/");
+  const cleaned = rawPath
+    .trim()
+    .replace(/^file:\/\//i, "")
+    .replace(/\\/g, "/");
   return cleaned.replace(/\/+/g, "/").replace(/\/$/, "").toLowerCase();
 }
 
@@ -459,7 +507,11 @@ export function recordObservedMeshMedia(input: {
     list = [];
     observedByScope.set(input.scopeKey, list);
   }
-  const existingIdx = list.findIndex((item) => item.normalizedPath === normalizedPath);
+  const existingIdx = list.findIndex(
+    (item) =>
+      item.ownerEnvironmentId === input.ownerEnvironmentId &&
+      item.normalizedPath === normalizedPath,
+  );
   if (existingIdx >= 0) {
     list[existingIdx] = entry;
   } else {
@@ -471,6 +523,62 @@ export function recordObservedMeshMedia(input: {
 
 export function listObservedMeshMedia(scopeKey: string): ReadonlyArray<ObservedMeshMediaEntry> {
   return observedByScope.get(scopeKey) ?? [];
+}
+
+export type ObservedMeshMediaResolution =
+  | { readonly status: "matched"; readonly entry: ObservedMeshMediaEntry }
+  | { readonly status: "ambiguous"; readonly candidates: ReadonlyArray<ObservedMeshMediaEntry> }
+  | { readonly status: "not_found" };
+
+function resolveSingleObservedCandidate(
+  candidates: ReadonlyArray<ObservedMeshMediaEntry> | undefined,
+): ObservedMeshMediaResolution | null {
+  if (!candidates || candidates.length === 0) return null;
+  if (candidates.length === 1) {
+    return { status: "matched", entry: candidates[0]! };
+  }
+  const first = candidates[0]!;
+  const allSame = candidates.every(
+    (candidate) =>
+      candidate.mediaId === first.mediaId &&
+      candidate.ownerEnvironmentId === first.ownerEnvironmentId,
+  );
+  return allSame ? { status: "matched", entry: first } : { status: "ambiguous", candidates };
+}
+
+export function resolveObservedMeshMedia(input: {
+  readonly scopeKey: string;
+  readonly filePath: string;
+  readonly ownerEnvironmentId?: EnvironmentId;
+  readonly cwd?: string | null;
+}): ObservedMeshMediaResolution {
+  const rawEntries = listObservedMeshMedia(input.scopeKey);
+  const entries =
+    input.ownerEnvironmentId === undefined
+      ? rawEntries
+      : rawEntries.filter((entry) => entry.ownerEnvironmentId === input.ownerEnvironmentId);
+  if (entries.length === 0) {
+    return { status: "not_found" };
+  }
+  const trimmed = input.filePath.trim();
+  if (!trimmed) return { status: "not_found" };
+  const normalized = normalizeObservedMediaPath(trimmed);
+  const direct = resolveSingleObservedCandidate(
+    entries.filter((entry) => entry.normalizedPath === normalized),
+  );
+  if (direct) return direct;
+  if (input.cwd && !trimmed.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    const joined = normalizeObservedMediaPath(
+      NodePath.posix.join(input.cwd.replace(/\\/g, "/"), trimmed),
+    );
+    const fromCwd = resolveSingleObservedCandidate(
+      entries.filter((entry) => entry.normalizedPath === joined),
+    );
+    if (fromCwd) return fromCwd;
+  }
+  const base = NodePath.basename(normalized);
+  const byBase = resolveSingleObservedCandidate(entries.filter((entry) => entry.baseName === base));
+  return byBase ?? { status: "not_found" };
 }
 
 export function resetObservedMeshMediaForTests(): void {
@@ -486,40 +594,54 @@ export function resetObservedMeshMediaForTests(): void {
 export function rewriteObservedMediaMarkdown(
   markdown: string,
   entries: ReadonlyArray<ObservedMeshMediaEntry>,
-  options?: { readonly cwd?: string | null },
+  options?: {
+    readonly cwd?: string | null;
+    readonly ownerEnvironmentId?: EnvironmentId;
+  },
 ): string {
   if (!markdown || entries.length === 0) return markdown;
-  const byPath = new Map<string, ObservedMeshMediaEntry>();
+  const scopedEntries =
+    options?.ownerEnvironmentId === undefined
+      ? entries
+      : entries.filter((entry) => entry.ownerEnvironmentId === options.ownerEnvironmentId);
+  if (scopedEntries.length === 0) return markdown;
+  const byPath = new Map<string, Array<ObservedMeshMediaEntry>>();
   const byBaseName = new Map<string, Array<ObservedMeshMediaEntry>>();
-  for (const entry of entries) {
-    byPath.set(entry.normalizedPath, entry);
-    const bucket = byBaseName.get(entry.baseName) ?? [];
-    bucket.push(entry);
-    byBaseName.set(entry.baseName, bucket);
+  for (const entry of scopedEntries) {
+    const pathBucket = byPath.get(entry.normalizedPath) ?? [];
+    pathBucket.push(entry);
+    byPath.set(entry.normalizedPath, pathBucket);
+    const baseBucket = byBaseName.get(entry.baseName) ?? [];
+    baseBucket.push(entry);
+    byBaseName.set(entry.baseName, baseBucket);
   }
 
   const resolveTarget = (rawDest: string): ObservedMeshMediaEntry | null => {
-    const unwrapped = rawDest.startsWith("<") && rawDest.endsWith(">")
-      ? rawDest.slice(1, -1).trim()
-      : rawDest.trim();
+    const unwrapped =
+      rawDest.startsWith("<") && rawDest.endsWith(">")
+        ? rawDest.slice(1, -1).trim()
+        : rawDest.trim();
     if (
       !unwrapped ||
       /^(?:https?:|data:|blob:|\/api\/mesh\/media\/|t3-mesh-media:\/\/)/i.test(unwrapped)
     ) {
       return null;
     }
-    const direct = byPath.get(normalizeObservedMediaPath(unwrapped));
-    if (direct) return direct;
+    const normalized = normalizeObservedMediaPath(unwrapped);
+    const direct = resolveSingleObservedCandidate(byPath.get(normalized));
+    if (direct) return direct.status === "matched" ? direct.entry : null;
     if (options?.cwd && !unwrapped.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(unwrapped)) {
-      const joined = normalizeObservedMediaPath(NodePath.posix.join(options.cwd.replace(/\\/g, "/"), unwrapped));
-      const fromCwd = byPath.get(joined);
-      if (fromCwd) return fromCwd;
+      const joined = normalizeObservedMediaPath(
+        NodePath.posix.join(options.cwd.replace(/\\/g, "/"), unwrapped),
+      );
+      const fromCwd = resolveSingleObservedCandidate(byPath.get(joined));
+      if (fromCwd) return fromCwd.status === "matched" ? fromCwd.entry : null;
     }
     // Unambiguous basename match (e.g., `![fig2_v2.png](fig2_v2.png)` after viewing `/tmp/.../fig2_v2.png`)
-    const base = NodePath.basename(normalizeObservedMediaPath(unwrapped));
-    const candidates = byBaseName.get(base);
-    if (candidates && candidates.length === 1) {
-      return candidates[0]!;
+    const base = NodePath.basename(normalized);
+    const byBase = resolveSingleObservedCandidate(byBaseName.get(base));
+    if (byBase) {
+      return byBase.status === "matched" ? byBase.entry : null;
     }
     return null;
   };
@@ -567,7 +689,12 @@ export function rewriteObservedMediaMarkdown(
             fenceChar = ch;
             fenceLen = runLen;
             fenceQuoteDepth = quoteDepth;
-          } else if (fenceChar === ch && runLen >= fenceLen && quoteDepth === fenceQuoteDepth && markdown.slice(run, lineEnd < 0 ? markdown.length : lineEnd).trim() === "") {
+          } else if (
+            fenceChar === ch &&
+            runLen >= fenceLen &&
+            quoteDepth === fenceQuoteDepth &&
+            markdown.slice(run, lineEnd < 0 ? markdown.length : lineEnd).trim() === ""
+          ) {
             fenceChar = null;
             fenceLen = 0;
             fenceQuoteDepth = 0;

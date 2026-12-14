@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFS from "node:fs/promises";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { EnvironmentId, formatMeshMediaRef, parseMeshMediaRef } from "@t3tools/contracts";
@@ -12,20 +12,18 @@ import {
   ingestMeshMediaFile,
   listObservedMeshMedia,
   readMeshMedia,
+  readMeshMediaBytes,
   recordObservedMeshMedia,
   resetObservedMeshMediaForTests,
+  resolveObservedMeshMedia,
   rewriteObservedMediaMarkdown,
 } from "./MeshMediaPlane.ts";
 
 const PNG_BYTES = Uint8Array.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-  0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-  0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
-  0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
-  0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
-  0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
-  0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+  0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+  0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
   0x44, 0xae, 0x42, 0x60, 0x82,
 ]);
 
@@ -34,17 +32,18 @@ const JPEG_BYTES = Uint8Array.from([
 ]);
 
 const envS1 = EnvironmentId.make("env-s1");
+const envS2 = EnvironmentId.make("env-s2");
 let stateDir: string;
 
 beforeEach(async () => {
-  stateDir = await NodeFS.mkdtemp(NodePath.join(NodeOS.tmpdir(), "mesh-media-test-"));
+  stateDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "mesh-media-test-"));
   configureMeshMediaPlane(stateDir);
   resetObservedMeshMediaForTests();
 });
 
 afterEach(async () => {
   resetObservedMeshMediaForTests();
-  await NodeFS.rm(stateDir, { recursive: true, force: true });
+  await NodeFSP.rm(stateDir, { recursive: true, force: true });
 });
 
 describe("MeshMediaPlane", () => {
@@ -66,9 +65,9 @@ describe("MeshMediaPlane", () => {
       mediaId: first.descriptor.mediaId,
       ownerEnvironmentId: envS1,
     });
-    expect(formatMeshMediaRef({ mediaId: first.descriptor.mediaId, ownerEnvironmentId: envS1 })).toBe(
-      first.url,
-    );
+    expect(
+      formatMeshMediaRef({ mediaId: first.descriptor.mediaId, ownerEnvironmentId: envS1 }),
+    ).toBe(first.url);
 
     const second = await ingestMeshMediaBase64({
       base64: `data:image/png;base64,${Buffer.from(PNG_BYTES).toString("base64")}`,
@@ -91,7 +90,9 @@ describe("MeshMediaPlane", () => {
       ingestMeshMediaBuffer({ bytes: PNG_BYTES, ownerEnvironmentId: envS1, maxBytes: 10 }),
     ).rejects.toMatchObject({ code: "payload_too_large" });
 
-    const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+    const svgBytes = new TextEncoder().encode(
+      '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+    );
     expect(detectAllowedImageMime(svgBytes)).toBeNull();
     await expect(
       ingestMeshMediaBuffer({
@@ -117,17 +118,19 @@ describe("MeshMediaPlane", () => {
       }),
     ).rejects.toMatchObject({ code: "digest_mismatch" });
 
-    const tmpEntries = await NodeFS.readdir(NodePath.join(stateDir, "mesh-media", "tmp")).catch(() => []);
+    const tmpEntries = await NodeFSP.readdir(NodePath.join(stateDir, "mesh-media", "tmp")).catch(
+      () => [],
+    );
     expect(tmpEntries).toEqual([]);
   });
 
   it("ingests files from /tmp and rewrites only observed Markdown image references (including spaces and parens)", async () => {
-    const tmpImgDir = await NodeFS.mkdtemp(NodePath.join(NodeOS.tmpdir(), "vicor-tikz-"));
+    const tmpImgDir = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "vicor-tikz-"));
     const figPath = NodePath.join(tmpImgDir, "fig2 (v2) preview.png");
     const unviewedPath = NodePath.join(tmpImgDir, "unviewed.jpg");
     try {
-      await NodeFS.writeFile(figPath, PNG_BYTES);
-      await NodeFS.writeFile(unviewedPath, JPEG_BYTES);
+      await NodeFSP.writeFile(figPath, PNG_BYTES);
+      await NodeFSP.writeFile(unviewedPath, JPEG_BYTES);
 
       const ingested = await ingestMeshMediaFile({
         filePath: figPath,
@@ -155,7 +158,7 @@ describe("MeshMediaPlane", () => {
       expect(rewritten).toContain(`![unviewed](<${unviewedPath}>)`);
       expect(rewritten).toContain(`![external](https://example.com/ok.png)`);
     } finally {
-      await NodeFS.rm(tmpImgDir, { recursive: true, force: true });
+      await NodeFSP.rm(tmpImgDir, { recursive: true, force: true });
     }
   });
 
@@ -178,7 +181,10 @@ describe("MeshMediaPlane", () => {
   it("rejects HTML active content and enforces the real 25 MiB default size limit", async () => {
     await expect(
       ingestMeshMediaBuffer({
-        bytes: Buffer.from("<!doctype html><html><body><script>alert(1)</script></body></html>", "utf8"),
+        bytes: Buffer.from(
+          "<!doctype html><html><body><script>alert(1)</script></body></html>",
+          "utf8",
+        ),
         ownerEnvironmentId: envS1,
         declaredMimeType: "text/html",
       }),
@@ -289,5 +295,100 @@ describe("MeshMediaPlane", () => {
     const out = rewriteObservedMediaMarkdown(md, observed);
     expect(out).toContain("![still-in-code](/tmp/fig2.png)");
     expect(out).toContain(`Outside: ![outside](${ingested.url})`);
+  });
+
+  it("isolates identical absolute paths across machines by owner and refuses ambiguous rewrites", async () => {
+    const ingestedS1 = await ingestMeshMediaBuffer({
+      bytes: PNG_BYTES,
+      ownerEnvironmentId: envS1,
+      fileName: "screenshot.png",
+    });
+    const ingestedS2 = await ingestMeshMediaBuffer({
+      bytes: JPEG_BYTES,
+      ownerEnvironmentId: envS2,
+      fileName: "screenshot.png",
+    });
+
+    recordObservedMeshMedia({
+      scopeKey: "turn-same-path",
+      filePath: "/workspace/api/screenshot.png",
+      mediaId: ingestedS1.descriptor.mediaId,
+      ownerEnvironmentId: envS1,
+    });
+    recordObservedMeshMedia({
+      scopeKey: "turn-same-path",
+      filePath: "/workspace/api/screenshot.png",
+      mediaId: ingestedS2.descriptor.mediaId,
+      ownerEnvironmentId: envS2,
+    });
+
+    const observed = listObservedMeshMedia("turn-same-path");
+    expect(observed).toHaveLength(2);
+
+    const ambiguous = resolveObservedMeshMedia({
+      scopeKey: "turn-same-path",
+      filePath: "/workspace/api/screenshot.png",
+    });
+    expect(ambiguous.status).toBe("ambiguous");
+
+    const resolvedS1 = resolveObservedMeshMedia({
+      scopeKey: "turn-same-path",
+      filePath: "/workspace/api/screenshot.png",
+      ownerEnvironmentId: envS1,
+    });
+    expect(resolvedS1.status).toBe("matched");
+    if (resolvedS1.status === "matched") {
+      expect(resolvedS1.entry.mediaId).toBe(ingestedS1.descriptor.mediaId);
+      expect(resolvedS1.entry.ownerEnvironmentId).toBe(envS1);
+    }
+
+    const resolvedS2 = resolveObservedMeshMedia({
+      scopeKey: "turn-same-path",
+      filePath: "/workspace/api/screenshot.png",
+      ownerEnvironmentId: envS2,
+    });
+    expect(resolvedS2.status).toBe("matched");
+    if (resolvedS2.status === "matched") {
+      expect(resolvedS2.entry.mediaId).toBe(ingestedS2.descriptor.mediaId);
+      expect(resolvedS2.entry.ownerEnvironmentId).toBe(envS2);
+    }
+
+    const md = "![shot](/workspace/api/screenshot.png)";
+    expect(rewriteObservedMediaMarkdown(md, observed)).toBe(md);
+    expect(rewriteObservedMediaMarkdown(md, observed, { ownerEnvironmentId: envS1 })).toBe(
+      `![shot](${ingestedS1.url})`,
+    );
+    expect(rewriteObservedMediaMarkdown(md, observed, { ownerEnvironmentId: envS2 })).toBe(
+      `![shot](${ingestedS2.url})`,
+    );
+  });
+
+  it("enforces expectedOwnerEnvironmentId and AbortSignal in readMeshMediaBytes and ingestMeshMediaFile", async () => {
+    const ingested = await ingestMeshMediaBuffer({
+      bytes: PNG_BYTES,
+      ownerEnvironmentId: envS1,
+      fileName: "owned.png",
+    });
+    expect(
+      await readMeshMedia(ingested.descriptor.mediaId, { expectedOwnerEnvironmentId: envS2 }),
+    ).toBeNull();
+    const loaded = await readMeshMediaBytes(ingested.descriptor.mediaId, {
+      expectedOwnerEnvironmentId: envS1,
+    });
+    expect(loaded?.stored.descriptor.mediaId).toBe(ingested.descriptor.mediaId);
+    expect(Buffer.from(loaded!.bytes).equals(Buffer.from(PNG_BYTES))).toBe(true);
+
+    const aborted = new AbortController();
+    aborted.abort(new Error("cancelled"));
+    await expect(
+      readMeshMediaBytes(ingested.descriptor.mediaId, { signal: aborted.signal }),
+    ).rejects.toThrow("cancelled");
+    await expect(
+      ingestMeshMediaFile({
+        filePath: ingested.blobPath,
+        ownerEnvironmentId: envS1,
+        signal: aborted.signal,
+      }),
+    ).rejects.toThrow("cancelled");
   });
 });

@@ -235,3 +235,7 @@ A Git checkpoint belongs to a scope, node, project and ordinal. Comparing snapsh
 ### Home archive
 
 The archive carries user messages, final answers and deletion markers. Streaming drafts, tool results, attachments and native transcripts stay out of the archive. An archive is suitable for reading a conversation but cannot resume a provider. Existing full-projection cache rows remain available to legacy readers and may be stale. Publication is serialized across reconnect and event notifications so an older flush cannot overwrite a newer outbox cursor.
+
+### Media ownership
+
+Use the content digest and owner together. Identical absolute paths on two nodes can describe different images. A cached address is only a candidate, so verify its environment descriptor before sending a peer request. Shared pulls release the upstream connection only when the last waiter leaves. Materialize inline image bytes only for consumers that request them.
