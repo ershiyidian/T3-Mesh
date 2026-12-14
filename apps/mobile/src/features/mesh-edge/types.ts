@@ -91,6 +91,7 @@ export interface MeshBootstrapGateway {
   readonly baseUrl: string;
   readonly priority: number;
   readonly online: boolean;
+  readonly clusterId?: string;
 }
 
 export interface MeshEdgePersistedConfig {
@@ -115,6 +116,7 @@ export interface MeshEdgeRuntimeSnapshot {
   readonly registered: boolean;
   readonly presence: MeshDevicePresence;
   readonly activeGateway: MeshBootstrapGateway | null;
+  readonly activeClusterId: string | null;
   readonly gateways: ReadonlyArray<MeshBootstrapGateway>;
   readonly grantedScopes: ReadonlyArray<MeshDeviceCapability>;
   readonly pushChannel: MeshDevicePushChannel;

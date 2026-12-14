@@ -1,8 +1,11 @@
 import type { NavigationState, PartialState } from "@react-navigation/native";
+import type { ClusterThreadAliasIndex } from "@t3tools/client-runtime/state/entities";
+import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import { parseThreadLinkHref, resolveThreadLinkRef } from "@t3tools/shared/threadLinks";
 
 /**
  * The Expo dev client launches the app via
- * <scheme>://expo-development-client/?url=<packager> — that URL addresses
+ * <scheme>://expo-development-client/?url=<packager> 鈥?that URL addresses
  * the launcher, not app navigation. Without this filter it falls through
  * to the NotFound wildcard route on every dev launch.
  */
@@ -12,7 +15,7 @@ export function shouldHandleAppLink(url: string, cloudConfigured: boolean): bool
   return (
     !route.includes("expo-development-client") &&
     !route.includes("://expo-sharing") &&
-    !/^t3code(-dev|-preview)?:\/*$/.test(url) &&
+    !/^(?:t3code(?:-dev|-preview)?|t3-thread):\/*$/.test(url) &&
     (cloudConfigured || !CLOUD_ONLY_LINK_PATH.test(route))
   );
 }
@@ -115,4 +118,162 @@ export function updateLinkedRoute(
     }
   }
   return state;
+}
+
+const THREAD_SCOPED_ROUTE_NAMES = new Set([
+  "Thread",
+  "ThreadTerminal",
+  "ThreadDevicePreview",
+  "ThreadBrowserPreview",
+  "ThreadReview",
+  "ThreadReviewComment",
+  "ThreadFiles",
+  "ThreadFile",
+  "ThreadMcpApp",
+  "ThreadAttachment",
+  "GitOverview",
+  "ThreadPullRequests",
+  "GitCommit",
+  "GitBranches",
+  "GitConfirm",
+]);
+
+function readStringParam(value: unknown): string | null {
+  const first = Array.isArray(value) ? value[0] : value;
+  return typeof first === "string" && first.trim().length > 0 ? first.trim() : null;
+}
+
+export function resolveThreadDeepLinkHref(
+  url: string,
+  aliasIndex: ClusterThreadAliasIndex | null | undefined,
+): ScopedThreadRef | null {
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  const direct = parseThreadLinkHref(trimmed);
+  if (direct !== null) {
+    if (!aliasIndex) {
+      return direct.environmentId === null
+        ? null
+        : { environmentId: direct.environmentId, threadId: direct.threadId };
+    }
+    if (direct.environmentId !== null) {
+      return (
+        resolveThreadLinkRef(direct, { resolveAlias: aliasIndex.resolveScopedRef }) ?? {
+          environmentId: direct.environmentId,
+          threadId: direct.threadId,
+        }
+      );
+    }
+    return resolveThreadLinkRef(direct, {
+      knownRefs: aliasIndex.knownLinkRefs(),
+      resolveAlias: aliasIndex.resolveScopedRef,
+    });
+  }
+  const match = /^(?:t3code(?:-dev|-preview)?:\/\/|\/)threads\/([^/?#]+)(?:\/([^/?#]+))?/.exec(
+    trimmed,
+  );
+  if (!match) return null;
+  const first = decodeURIComponent(match[1]!);
+  const second = match[2] !== undefined ? decodeURIComponent(match[2]) : null;
+  if (second === null) {
+    if (!aliasIndex) return null;
+    return resolveThreadLinkRef(
+      { environmentId: null, threadId: ThreadId.make(first) },
+      {
+        knownRefs: aliasIndex.knownLinkRefs(),
+        resolveAlias: aliasIndex.resolveScopedRef,
+      },
+    );
+  }
+  const raw: ScopedThreadRef = {
+    environmentId: EnvironmentId.make(first),
+    threadId: ThreadId.make(second),
+  };
+  if (!aliasIndex) return raw;
+  return resolveThreadLinkRef(raw, { resolveAlias: aliasIndex.resolveScopedRef }) ?? raw;
+}
+
+export function resolveClusterThreadLinkState(
+  state: LinkState | undefined,
+  aliasIndex: ClusterThreadAliasIndex | null | undefined,
+): LinkState | undefined {
+  if (!state || !aliasIndex) return state;
+  let changed = false;
+  const nextRoutes: Array<LinkRoute> = [];
+  for (const route of state.routes) {
+    let updatedRoute = route;
+    if (isLinkState(route.state)) {
+      const nested = resolveClusterThreadLinkState(route.state, aliasIndex);
+      if (nested === undefined) return undefined;
+      if (nested !== route.state) {
+        updatedRoute = { ...route, state: nested };
+        changed = true;
+      }
+    }
+    if (THREAD_SCOPED_ROUTE_NAMES.has(updatedRoute.name)) {
+      const params = updatedRoute.params as Record<string, unknown> | undefined;
+      if (params && !("draft" in params)) {
+        const rawEnv = readStringParam(params.environmentId);
+        const rawThread = readStringParam(params.threadId);
+        if (rawEnv !== null && rawThread !== null) {
+          const resolved = resolveThreadLinkRef(
+            { environmentId: EnvironmentId.make(rawEnv), threadId: ThreadId.make(rawThread) },
+            { resolveAlias: aliasIndex.resolveScopedRef },
+          );
+          if (
+            resolved !== null &&
+            (resolved.environmentId !== rawEnv || resolved.threadId !== rawThread)
+          ) {
+            updatedRoute = {
+              ...updatedRoute,
+              params: {
+                ...params,
+                environmentId: resolved.environmentId,
+                threadId: resolved.threadId,
+              },
+            };
+            changed = true;
+          }
+        } else if (rawEnv !== null && rawThread === null) {
+          const resolved = resolveThreadLinkRef(
+            { environmentId: null, threadId: ThreadId.make(rawEnv) },
+            {
+              knownRefs: aliasIndex.knownLinkRefs(),
+              resolveAlias: aliasIndex.resolveScopedRef,
+            },
+          );
+          if (resolved === null) return undefined;
+          updatedRoute = {
+            ...updatedRoute,
+            params: {
+              ...params,
+              environmentId: resolved.environmentId,
+              threadId: resolved.threadId,
+            },
+          };
+          changed = true;
+        } else if (rawEnv === null && rawThread !== null) {
+          const resolved = resolveThreadLinkRef(
+            { environmentId: null, threadId: ThreadId.make(rawThread) },
+            {
+              knownRefs: aliasIndex.knownLinkRefs(),
+              resolveAlias: aliasIndex.resolveScopedRef,
+            },
+          );
+          if (resolved === null) return undefined;
+          updatedRoute = {
+            ...updatedRoute,
+            params: {
+              ...params,
+              environmentId: resolved.environmentId,
+              threadId: resolved.threadId,
+            },
+          };
+          changed = true;
+        }
+      }
+    }
+    nextRoutes.push(updatedRoute);
+  }
+  return changed ? { ...state, routes: nextRoutes } : state;
 }

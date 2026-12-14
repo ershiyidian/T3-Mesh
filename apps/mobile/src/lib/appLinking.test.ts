@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import type { NavigationState } from "@react-navigation/native";
+import { createClusterThreadAliasIndex } from "@t3tools/client-runtime/state/entities";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import {
   findLinkedRoute,
   findStackRoute,
+  resolveClusterThreadLinkState,
+  resolveThreadDeepLinkHref,
   restoreDraftLinkState,
   shouldHandleAppLink,
   updateLinkedRoute,
@@ -178,5 +182,68 @@ describe("findStackRoute", () => {
     ]);
     expect(findStackRoute(root, "NewTaskProject")?.routeKey).toBe("second");
     expect(findStackRoute(root, "Thread")).toBeUndefined();
+  });
+});
+
+describe("cluster thread deep links", () => {
+  const aliasIndex = createClusterThreadAliasIndex("cluster-alpha", [
+    {
+      clusterId: "cluster-alpha",
+      logicalThreadId: ThreadId.make("logical-1"),
+      legacyRefs: [
+        { environmentId: EnvironmentId.make("env-laptop"), threadId: ThreadId.make("legacy-1") },
+        { environmentId: EnvironmentId.make("env-s1"), threadId: ThreadId.make("legacy-1") },
+      ],
+    },
+    {
+      clusterId: "cluster-alpha",
+      logicalThreadId: ThreadId.make("logical-2"),
+      legacyRefs: [{ environmentId: EnvironmentId.make("env-s1"), threadId: ThreadId.make("dup") }],
+    },
+    {
+      clusterId: "cluster-alpha",
+      logicalThreadId: ThreadId.make("logical-3"),
+      legacyRefs: [{ environmentId: EnvironmentId.make("env-s2"), threadId: ThreadId.make("dup") }],
+    },
+  ]);
+
+  it("canonicalizes legacy scoped and unique v1 deep links while preserving single-node routes", () => {
+    expect(shouldHandleAppLink("t3-thread://v2/env-laptop/legacy-1", false)).toBe(true);
+    expect(shouldHandleAppLink("t3-thread://", false)).toBe(false);
+
+    expect(resolveThreadDeepLinkHref("t3-thread://v2/env-laptop/legacy-1", aliasIndex)).toEqual({
+      environmentId: EnvironmentId.make("cluster-alpha"),
+      threadId: ThreadId.make("logical-1"),
+    });
+    expect(resolveThreadDeepLinkHref("t3-thread://v1/legacy-1", aliasIndex)).toEqual({
+      environmentId: EnvironmentId.make("cluster-alpha"),
+      threadId: ThreadId.make("logical-1"),
+    });
+    expect(resolveThreadDeepLinkHref("t3-thread://v1/dup", aliasIndex)).toBeNull();
+    expect(resolveThreadDeepLinkHref("t3code://threads/solo-env/solo-thread", null)).toEqual({
+      environmentId: EnvironmentId.make("solo-env"),
+      threadId: ThreadId.make("solo-thread"),
+    });
+
+    const legacyState = {
+      routes: [
+        { name: "Home" },
+        { name: "ThreadFiles", params: { environmentId: "env-s1", threadId: "legacy-1" } },
+      ],
+    };
+    expect(resolveClusterThreadLinkState(legacyState, aliasIndex)).toEqual({
+      routes: [
+        { name: "Home" },
+        { name: "ThreadFiles", params: { environmentId: "cluster-alpha", threadId: "logical-1" } },
+      ],
+    });
+    expect(resolveClusterThreadLinkState(legacyState, null)).toBe(legacyState);
+  });
+
+  it("drops ambiguous unscoped deep link states instead of mis-jumping", () => {
+    const ambiguousState = {
+      routes: [{ name: "Home" }, { name: "Thread", params: { environmentId: "dup" } }],
+    };
+    expect(resolveClusterThreadLinkState(ambiguousState, aliasIndex)).toBeUndefined();
   });
 });

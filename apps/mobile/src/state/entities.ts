@@ -12,11 +12,16 @@ import {
   EnvironmentId,
   ThreadId,
   type ComposerContextRecord,
+  type MeshViewSnapshot,
   type ScopedProjectRef,
   type ScopedThreadRef,
   type ServerConfig,
 } from "@t3tools/contracts";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  createClusterThreadAliasIndex,
+  type ClusterThreadAliasIndex,
+} from "@t3tools/client-runtime/state/entities";
 import {
   guessThreadLinkRef,
   hasThreadLinks,
@@ -51,6 +56,30 @@ const EMPTY_SERVER_CONFIG_ATOM = Atom.make<ServerConfig | null>(null).pipe(
 const EMPTY_THREAD_ATOM = Atom.make<EnvironmentThread | null>(null).pipe(
   Atom.withLabel("mobile-thread:empty"),
 );
+
+export const clusterThreadAliasIndexAtom = Atom.make<ClusterThreadAliasIndex | null>(null).pipe(
+  Atom.withLabel("mobile-cluster-thread-alias-index"),
+);
+
+export function createClusterThreadAliasIndexFromSnapshot(
+  snapshot: Pick<MeshViewSnapshot, "threadAliases"> | null | undefined,
+): ClusterThreadAliasIndex | null {
+  const aliases = snapshot?.threadAliases;
+  if (!aliases || aliases.length === 0) return null;
+  const clusterIds = new Set(aliases.map((entry) => entry.clusterId));
+  if (clusterIds.size !== 1) return null;
+  const [clusterId] = clusterIds;
+  if (!clusterId) return null;
+  try {
+    return createClusterThreadAliasIndex(clusterId, aliases);
+  } catch {
+    return null;
+  }
+}
+
+export function setClusterThreadAliasIndex(index: ClusterThreadAliasIndex | null): void {
+  appAtomRegistry.set(clusterThreadAliasIndexAtom, index);
+}
 /** Stands for the localized fallback title, resolved where the link renders. */
 const FALLBACK_THREAD_TITLE = Symbol("fallback-thread-title");
 type ThreadLinkTitle = string | typeof FALLBACK_THREAD_TITLE;
@@ -242,16 +271,22 @@ export function useSideChats(ref: ScopedThreadRef) {
 
 export function useLiveThreadLinkLabels(markdown: string, environmentId: EnvironmentId): string {
   const resolve = useMessages();
+  const aliasIndex = useAtomValue(clusterThreadAliasIndexAtom);
   const titles = useAtomValue(
     hasThreadLinks(markdown)
-      ? threadLinkTitlesAtom(JSON.stringify(threadLinkRefs(markdown, environmentId).map(threadKey)))
+      ? threadLinkTitlesAtom(
+          JSON.stringify(
+            threadLinkRefs(markdown, environmentId, aliasIndex?.resolveScopedRef).map(threadKey),
+          ),
+        )
       : EMPTY_THREAD_LINK_TITLES_ATOM,
   );
   return relabelThreadLinks(
     markdown,
     environmentId,
     (ref) => {
-      const title = titles.get(threadKey(ref));
+      const canonical = aliasIndex?.resolveScopedRef(ref) ?? ref;
+      const title = titles.get(threadKey(canonical)) ?? titles.get(threadKey(ref));
       return title === FALLBACK_THREAD_TITLE
         ? resolve(msg("Thread", { $context: "fallback title of a linked thread" }))
         : title;
@@ -265,8 +300,17 @@ export function resolveThreadLink(
   read: <A>(atom: Atom.Atom<A>) => A,
   link: ThreadLink,
   messageEnvironmentId: EnvironmentId,
+  aliasIndex?: ClusterThreadAliasIndex | null,
 ): ScopedThreadRef | null {
-  const known = threadLinkCandidates(link, messageEnvironmentId).find((ref) => {
+  const effectiveIndex = aliasIndex !== undefined ? aliasIndex : read(clusterThreadAliasIndexAtom);
+  const resolveAlias = effectiveIndex?.resolveScopedRef;
+  if (link.environmentId !== null && resolveAlias) {
+    for (const candidate of threadLinkCandidates(link, messageEnvironmentId)) {
+      const aliased = resolveAlias(candidate);
+      if (aliased !== null) return aliased;
+    }
+  }
+  const known = threadLinkCandidates(link, messageEnvironmentId, resolveAlias).find((ref) => {
     if (read(environmentThreadShells.threadShellAtom(ref)) !== null) return true;
     const metadata = read(
       orchestrationEnvironment.threadLinkMetadata({
@@ -277,9 +321,12 @@ export function resolveThreadLink(
     return AsyncResult.getOrElse(metadata, () => null)?.[ref.threadId] !== undefined;
   });
   if (known) return known;
-  return link.environmentId === null
-    ? guessThreadLinkRef(link, read(environmentThreadShells.threadRefsAtom))
-    : scopeThreadRef(link.environmentId, link.threadId);
+  if (link.environmentId === null) {
+    const shellRefs = read(environmentThreadShells.threadRefsAtom);
+    const refs = effectiveIndex ? [...shellRefs, ...effectiveIndex.knownLinkRefs()] : shellRefs;
+    return guessThreadLinkRef(link, refs, resolveAlias);
+  }
+  return scopeThreadRef(link.environmentId, link.threadId);
 }
 
 export function useThreadChipIcons(

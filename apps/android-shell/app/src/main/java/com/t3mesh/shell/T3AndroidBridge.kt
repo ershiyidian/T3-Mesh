@@ -38,6 +38,7 @@ class T3AndroidBridge(private val context: Context) {
         private const val KEY_DEVICE_TOKEN = "deviceToken"
         private const val KEY_DEVICE_LABEL = "deviceLabel"
         private const val KEY_PUSH_ENDPOINT = "pushEndpoint"
+        private const val KEY_THREAD_ALIASES_JSON = "threadAliasesJson"
     }
 
     data class NativeDeviceCredentials(
@@ -238,6 +239,25 @@ class T3AndroidBridge(private val context: Context) {
 
     @JavascriptInterface
     fun getGatewayPoolJson(): String = NativeGatewayFailoverPool(context, this).json()
+
+    @JavascriptInterface
+    fun syncMeshThreadAliasesJson(rawJson: String): Boolean {
+        val parsed = ClusterThreadAliasIndex.fromJson(rawJson) ?: return false
+        credentialPrefs.edit().putString(KEY_THREAD_ALIASES_JSON, rawJson.trim()).apply()
+        return parsed.clusterId.isNotBlank()
+    }
+
+    @JavascriptInterface
+    fun getMeshThreadAliasesJson(): String? {
+        return credentialPrefs.getString(KEY_THREAD_ALIASES_JSON, null)?.takeIf { it.isNotBlank() }
+            ?: readBootstrapObject()?.let { bootstrap ->
+                if (bootstrap.optJSONArray("threadAliases") != null) bootstrap.toString() else null
+            }
+    }
+
+    fun readThreadAliasIndex(): ClusterThreadAliasIndex? {
+        return ClusterThreadAliasIndex.fromJson(getMeshThreadAliasesJson())
+    }
 
     @JavascriptInterface
     fun requestIgnoreBatteryOptimizations(): Boolean {
