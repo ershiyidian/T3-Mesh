@@ -10,10 +10,16 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
+import { upsertPersistedKnownNode } from "./MeshKnownNodeStore.ts";
 import * as MeshMediaHost from "./MeshMediaHost.ts";
 import { configureMeshMediaPlane, ingestMeshMediaBuffer } from "./MeshMediaPlane.ts";
+import {
+  getMeshMediaTransferStats,
+  resetMeshMediaTransferStatsForTests,
+} from "./MeshMediaTransport.ts";
 
 const PNG_1X1 = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII=",
@@ -27,6 +33,8 @@ function makeTestHandler(options: {
   readonly authMode: "anonymous" | "session" | "mcp-readonly" | "mcp-rw";
   readonly peerBaseUrl?: string;
   readonly peerToken?: string;
+  readonly peerStatus?: "reachable" | "unreachable";
+  readonly stateDir?: string;
 }) {
   const serverEnvLayer = Layer.succeed(ServerEnvironment.ServerEnvironment, {
     getDescriptor: Effect.succeed({
@@ -54,7 +62,7 @@ function makeTestHandler(options: {
   const peerLinksLayer = Layer.succeed(PeerLinks.PeerLinks, {
     list: Effect.succeed(
       options.peerBaseUrl
-        ? [{ environmentId: ENV_REMOTE, status: "reachable" }]
+        ? [{ environmentId: ENV_REMOTE, status: options.peerStatus ?? "reachable" }]
         : [],
     ),
     resolve: (envId: EnvironmentId) =>
@@ -63,8 +71,20 @@ function makeTestHandler(options: {
         : Effect.fail(new Error("unknown peer")),
   } as unknown as PeerLinks.PeerLinks["Service"]);
 
+  const serverConfigLayer = options.stateDir
+    ? Layer.succeed(ServerConfig.ServerConfig, {
+        stateDir: options.stateDir,
+      } as unknown as ServerConfig.ServerConfig["Service"])
+    : Layer.empty;
+
   return HttpRouter.toWebHandler(
-    Layer.mergeAll(MeshMediaHost.layer, serverEnvLayer, envAuthLayer, peerLinksLayer),
+    Layer.mergeAll(
+      MeshMediaHost.layer,
+      serverEnvLayer,
+      envAuthLayer,
+      peerLinksLayer,
+      serverConfigLayer,
+    ),
   );
 }
 
@@ -75,11 +95,13 @@ describe("MeshMediaHost HTTP routes", () => {
   beforeEach(async () => {
     tmpDir = await NodeFS.mkdtemp(NodePath.join(NodeOS.tmpdir(), "mesh-media-host-"));
     configureMeshMediaPlane(tmpDir);
+    resetMeshMediaTransferStatsForTests();
     prevBridgeToken = process.env.T3_MCP_TURN_BINDING_TOKEN;
     process.env.T3_MCP_TURN_BINDING_TOKEN = "bridge-secret-token";
   });
 
   afterEach(async () => {
+    resetMeshMediaTransferStatsForTests();
     if (prevBridgeToken === undefined) delete process.env.T3_MCP_TURN_BINDING_TOKEN;
     else process.env.T3_MCP_TURN_BINDING_TOKEN = prevBridgeToken;
     await NodeFS.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -262,6 +284,7 @@ describe("MeshMediaHost HTTP routes", () => {
         new Request(`http://local.test${remoteIngested.url}`, { method: "GET" }),
       );
       expect(second.status).toBe(200);
+      expect(Buffer.from(await second.arrayBuffer()).equals(PNG_1X1)).toBe(true);
       expect(remoteHits).toBe(1);
     } finally {
       await app.dispose();
@@ -323,6 +346,89 @@ describe("MeshMediaHost HTTP routes", () => {
       expect(chunksProduced).toBeLessThan(35);
     } finally {
       await app.dispose();
+    }
+  });
+
+  it("resolves persisted direct endpoints without Home, records exact HTTP bytes, and releases stream handle on cancel", async () => {
+    const remoteDir = await NodeFS.mkdtemp(NodePath.join(NodeOS.tmpdir(), "mesh-media-direct-"));
+    const largePng = Buffer.alloc(256 * 1024);
+    PNG_1X1.copy(largePng, 0);
+    const remoteIngested = await ingestMeshMediaBuffer({
+      bytes: largePng,
+      ownerEnvironmentId: ENV_REMOTE,
+      fileName: "direct_large.png",
+      rootDir: remoteDir,
+    });
+    let remoteHits = 0;
+    const remoteServer = NodeHttp.createServer(async (req, res) => {
+      remoteHits += 1;
+      expect(req.headers.authorization).toBe("Bearer peer-direct-tok");
+      const raw = await NodeFS.readFile(remoteIngested.blobPath);
+      res.writeHead(200, {
+        "content-type": "image/png",
+        "x-t3-media-owner": ENV_REMOTE,
+      });
+      res.end(raw);
+    });
+    await new Promise<void>((resolve) => remoteServer.listen(0, "127.0.0.1", resolve));
+    const port = (remoteServer.address() as { port: number }).port;
+    const directUrl = `http://127.0.0.1:${port}`;
+    upsertPersistedKnownNode(tmpDir, {
+      environmentId: ENV_REMOTE,
+      endpoints: [directUrl],
+      source: "peer-link",
+    });
+
+    const app = makeTestHandler({
+      authMode: "session",
+      peerBaseUrl: "http://127.0.0.1:1",
+      peerToken: "peer-direct-tok",
+      peerStatus: "unreachable",
+      stateDir: tmpDir,
+    });
+    try {
+      const first = await app.handler(
+        new Request(`http://local.test${remoteIngested.url}`, { method: "GET" }),
+      );
+      expect(first.status).toBe(200);
+      const firstBytes = Buffer.from(await first.arrayBuffer());
+      expect(firstBytes.byteLength).toBe(largePng.byteLength);
+      expect(remoteHits).toBe(1);
+      expect(MeshMediaHost.getOpenMeshMediaDownloadStreamCount()).toBe(0);
+
+      const afterFirst = getMeshMediaTransferStats(ENV_SELF);
+      expect(afterFirst.directOwnerPulls).toBe(1);
+      expect(afterFirst.bytesReceived).toBe(largePng.byteLength);
+      expect(afterFirst.bytesSent).toBe(largePng.byteLength);
+
+      const etag = first.headers.get("etag")!;
+      const notModified = await app.handler(
+        new Request(`http://local.test${remoteIngested.url}`, {
+          method: "GET",
+          headers: { "if-none-match": etag },
+        }),
+      );
+      expect(notModified.status).toBe(304);
+      const headRes = await app.handler(
+        new Request(`http://local.test${remoteIngested.url}`, { method: "HEAD" }),
+      );
+      expect(headRes.status).toBe(200);
+      expect(getMeshMediaTransferStats(ENV_SELF).bytesSent).toBe(largePng.byteLength);
+
+      const partialRes = await app.handler(
+        new Request(`http://local.test${remoteIngested.url}`, { method: "GET" }),
+      );
+      expect(partialRes.status).toBe(200);
+      const reader = partialRes.body!.getReader();
+      const firstChunk = await reader.read();
+      expect(firstChunk.done).toBe(false);
+      await reader.cancel();
+      reader.releaseLock();
+      expect(MeshMediaHost.getOpenMeshMediaDownloadStreamCount()).toBe(0);
+    } finally {
+      await app.dispose();
+      await new Promise<void>((resolve) => remoteServer.close(() => resolve()));
+      await NodeFS.rm(remoteDir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
 });
