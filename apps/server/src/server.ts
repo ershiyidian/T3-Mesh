@@ -126,6 +126,7 @@ import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts
 import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
 import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts";
 import * as ProviderInstallation from "./provider/providerInstallation.ts";
+import * as CodexExecServer from "./provider/CodexExecServer.ts";
 import * as CodexInstallation from "./provider/CodexInstallation.ts";
 import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
@@ -744,6 +745,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ProviderInstallation.layer,
   ReplayMarkers.layer,
   MeshEventReplication.layer.pipe(Layer.provide(layerServerEnvironment)),
+  CodexExecServer.layer,
   ClusterConfigRuntime.layer.pipe(
     Layer.provide(layerServerEnvironment),
     Layer.provide(ServerSecretStore.layer),
@@ -949,10 +951,7 @@ const layerMakeRoutes = Layer.mergeAll(
         Layer.provide(MeshProviderRemoteClient.layer),
         Layer.provide(RuntimeLayer.layerProjectService),
       ),
-    ).pipe(
-      Layer.provideMerge(PeerMcpClient.layer),
-      Layer.provideMerge(PeerLinks.layer),
-    ),
+    ).pipe(Layer.provideMerge(PeerMcpClient.layer), Layer.provideMerge(PeerLinks.layer)),
   ),
   Layer.provide(
     SpeechService.layer.pipe(

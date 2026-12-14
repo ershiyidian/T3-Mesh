@@ -221,3 +221,7 @@ unknown. Do not replay it through the tunnel.
 A node keeps the desired configuration separate from the last successfully applied values. A missing handler leaves its field pending. A failed Codex upgrade keeps the active executable and existing process leases intact. When a node reconnects it reconciles the latest field clocks directly, so intermediate releases need not be installed.
 
 Local prompt edits enter a durable publication queue. Applying a remote edit must never generate a new local clock. A publisher takes a snapshot before network I/O and clears only the clocks it actually delivered. This lets an edit made during a slow upload survive the earlier acknowledgement. The concurrency case lives in [the reconciliation tests](../../apps/server/src/mesh/ClusterConfigSync.test.ts).
+
+### Execution process lifetime
+
+The managed Codex execution server listens on loopback and requires a fresh capability for each process generation. An address alone cannot identify a restarted executor. Keep the capability local to the node and reconnect through the authenticated peer transport. The process holds its installation lease until shutdown so that release cleanup cannot remove a running binary. Standalone Codex 0.177.4 requires remote mode for stdin-based shutdown, so the service scope owns process cleanup.
