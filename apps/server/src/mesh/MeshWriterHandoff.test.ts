@@ -893,6 +893,11 @@ describe("MeshWriterHandoffService (C2)", () => {
               });
               const failed = yield* Effect.result(pair.svcA.executePlannedHandoff(handoffInput));
               expect(Result.isFailure(failed)).toBe(true);
+              if (faultStage !== "after_prepare") {
+                const late = yield* Effect.result(appendThreadEvent(pair.sqlA, threadShared));
+                expect(Result.isFailure(late)).toBe(true);
+                expect(yield* countThreadEvents(pair.sqlA, threadShared)).toBe(4);
+              }
             }),
           );
 

@@ -272,6 +272,7 @@ function mapReplicaError(
     });
 }
 
+const isHandoffError = Schema.is(MeshWriterHandoffError);
 const encodeUnknownJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 const isMeshWriterHandoffError = Schema.is(MeshWriterHandoffError);
 const isMeshWriterNotLocalError = Schema.is(MeshWriterNotLocalError);
@@ -1112,32 +1113,41 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
             });
           }
         }
-        const drainState = yield* inspectThreadDrainStateInTransaction(sql, input.threadId).pipe(
-          Effect.mapError(mapSqlError("drain", input.threadId, handoffId)),
-        );
-        if (!drainState.drained) {
-          const hasUnknown =
-            drainState.processBoundEffectIds.length > 0 || drainState.unknownEffectIds.length > 0;
-          return yield* new MeshWriterHandoffError({
-            stage: "drain",
-            code: hasUnknown ? "unknown_side_effect" : "unconfirmed_in_flight_work",
-            reason: `Thread has unsettled work (activeRuns=${drainState.activeRunIds.length}, processBound=${drainState.processBoundEffectIds.length}, replaySafe=${drainState.replaySafeEffectIds.length}, unknown=${drainState.unknownEffectIds.length}).`,
-            threadId: input.threadId,
-            handoffId,
-          });
-        }
+        const draining = record;
+        record = yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const drainState = yield* inspectThreadDrainStateInTransaction(sql, input.threadId);
+              if (!drainState.drained) {
+                const hasUnknown =
+                  drainState.processBoundEffectIds.length > 0 ||
+                  drainState.unknownEffectIds.length > 0;
+                return yield* new MeshWriterHandoffError({
+                  stage: "drain",
+                  code: hasUnknown ? "unknown_side_effect" : "unconfirmed_in_flight_work",
+                  reason: `Thread has unsettled work (activeRuns=${drainState.activeRunIds.length}, processBound=${drainState.processBoundEffectIds.length}, replaySafe=${drainState.replaySafeEffectIds.length}, unknown=${drainState.unknownEffectIds.length}).`,
+                  threadId: input.threadId,
+                  handoffId,
+                });
+              }
+              const frozen: WriterHandoffRecord = {
+                ...draining,
+                state: "tail_replicating",
+                sourceFinalSequence: drainState.latestEventSequence,
+                updatedAt: yield* Clock.currentTimeMillis,
+              };
+              yield* upsertWriterHandoffInTransaction(sql, frozen);
+              return frozen;
+            }),
+          )
+          .pipe(
+            Effect.mapError((error) =>
+              isHandoffError(error)
+                ? error
+                : mapSqlError("drain", input.threadId, handoffId)(error),
+            ),
+          );
         yield* fireStageHook("after_drain", handoffId, input.threadId);
-
-        const tailTs = yield* Clock.currentTimeMillis;
-        record = {
-          ...record,
-          state: "tail_replicating",
-          sourceFinalSequence: drainState.latestEventSequence,
-          updatedAt: tailTs,
-        };
-        yield* sql
-          .withTransaction(upsertWriterHandoffInTransaction(sql, record))
-          .pipe(Effect.mapError(mapSqlError("tail_replicate", input.threadId, handoffId)));
       }
 
       if (record.state === "tail_replicating") {
