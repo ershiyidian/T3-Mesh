@@ -56,6 +56,40 @@ const failure = (detail: string) =>
 
 const invalidCredential = () => failure("The encrypted API settings do not belong to this device.");
 
+const BASE64URL_SEGMENT = /^[A-Za-z0-9_-]+$/u;
+
+export function stripSealedCodexEnvelopePrefix(value: string): string {
+  return value.startsWith(PREFIX) ? value.slice(PREFIX.length) : value;
+}
+
+export function isSealedCodexEnvelope(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const compact = stripSealedCodexEnvelopePrefix(value.trim());
+  if (!compact) return false;
+  const parts = compact.split(".");
+  if (parts.length !== 5) return false;
+  const [headerPart, encryptedKeyPart, ivPart, ciphertextPart, tagPart] = parts;
+  if (!headerPart || !ivPart || !ciphertextPart || !tagPart) return false;
+  if (!BASE64URL_SEGMENT.test(headerPart)) return false;
+  if (encryptedKeyPart && !BASE64URL_SEGMENT.test(encryptedKeyPart)) return false;
+  if (
+    !BASE64URL_SEGMENT.test(ivPart) ||
+    !BASE64URL_SEGMENT.test(ciphertextPart) ||
+    !BASE64URL_SEGMENT.test(tagPart)
+  ) {
+    return false;
+  }
+  try {
+    const header = JSON.parse(Buffer.from(headerPart, "base64url").toString("utf8")) as Record<
+      string,
+      unknown
+    >;
+    return header.alg === ALGORITHM && header.enc === ENCRYPTION;
+  } catch {
+    return false;
+  }
+}
+
 export function normalizeCodexApiBaseUrl(configured: string | undefined) {
   const url = URL.parse(configured?.trim() || DEFAULT_API_BASE_URL);
   if (
@@ -171,6 +205,32 @@ export const seal = Effect.fn("MeshCodexApi.seal")(function* (
   return { sealed: yield* encrypt(target, baseUrl, apiKey) };
 });
 
+export const sealForRecipients = Effect.fn("MeshCodexApi.sealForRecipients")(function* (
+  environmentId: EnvironmentId,
+  recipients: ReadonlyArray<MeshCodexApiRecipient>,
+) {
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const current = yield* settings.getSettings.pipe(
+    Effect.mapError(() => failure("Could not read Codex API settings.")),
+  );
+  const source = resolveMeshSourceInstance(MESH_CODEX, current.providerInstances);
+  const read = (name: string) =>
+    source.environment?.findLast((variable) => variable.name.toUpperCase() === name)?.value;
+  const key = read(API_KEY_NAME);
+  if (typeof key !== "string" || !key.trim()) {
+    return yield* failure("Save an API key on this device before sharing it.");
+  }
+  const address = read(BASE_URL_NAME);
+  const baseUrl = normalizeCodexApiBaseUrl(typeof address === "string" ? address : undefined);
+  if (!baseUrl) return yield* failure("Set a valid Codex API base URL before sharing it.");
+  const apiKey = yield* resolveApiKey(environmentId, key.trim());
+  const envelopes: Record<string, string> = {};
+  for (const target of recipients) {
+    envelopes[target.environmentId] = PREFIX + (yield* encrypt(target, baseUrl, apiKey));
+  }
+  return envelopes as Readonly<Record<string, string>>;
+});
+
 const save = Effect.fn("MeshCodexApi.save")(function* (next?: { baseUrl: string; sealed: string }) {
   const settings = yield* ServerSettings.ServerSettingsService;
   yield* settings
@@ -200,36 +260,34 @@ export const remove = Effect.fn("MeshCodexApi.remove")(function* () {
   yield* save();
 });
 
-export const publishRecipientToCluster = Effect.fn("MeshCodexApi.publishRecipientToCluster")(function* (
-  environmentId: EnvironmentId,
-) {
-  const rec = yield* recipient(environmentId);
-  publishMeshCodexRecipient(rec.environmentId, rec.publicKey);
-  return rec;
-});
+export const publishRecipientToCluster = Effect.fn("MeshCodexApi.publishRecipientToCluster")(
+  function* (environmentId: EnvironmentId) {
+    const rec = yield* recipient(environmentId);
+    publishMeshCodexRecipient(rec.environmentId, rec.publicKey);
+    return rec;
+  },
+);
 
-const syncUpdatedCredentialsToCluster = Effect.fn("MeshCodexApi.syncUpdatedCredentialsToCluster")(function* (
-  environmentId: EnvironmentId,
-  baseUrl: string,
-  apiKey: string,
-) {
-  const peers = listKnownMeshCodexRecipients().filter((p) => p.environmentId !== environmentId);
-  if (peers.length === 0) return;
-  const envelopes: Record<string, string> = {};
-  for (const peer of peers) {
-    const sealed = yield* encrypt(
-      { environmentId: EnvironmentId.make(peer.environmentId), publicKey: peer.publicKey },
-      baseUrl,
-      apiKey,
-    ).pipe(Effect.option);
-    if (Option.isSome(sealed)) {
-      envelopes[peer.environmentId] = sealed.value;
+const syncUpdatedCredentialsToCluster = Effect.fn("MeshCodexApi.syncUpdatedCredentialsToCluster")(
+  function* (environmentId: EnvironmentId, baseUrl: string, apiKey: string) {
+    const peers = listKnownMeshCodexRecipients().filter((p) => p.environmentId !== environmentId);
+    if (peers.length === 0) return;
+    const envelopes: Record<string, string> = {};
+    for (const peer of peers) {
+      const sealed = yield* encrypt(
+        { environmentId: EnvironmentId.make(peer.environmentId), publicKey: peer.publicKey },
+        baseUrl,
+        apiKey,
+      ).pipe(Effect.option);
+      if (Option.isSome(sealed)) {
+        envelopes[peer.environmentId] = sealed.value;
+      }
     }
-  }
-  if (Object.keys(envelopes).length > 0) {
-    publishSealedCodexEnvelopes(environmentId, envelopes);
-  }
-});
+    if (Object.keys(envelopes).length > 0) {
+      publishSealedCodexEnvelopes(environmentId, envelopes);
+    }
+  },
+);
 
 export const update = Effect.fn("MeshCodexApi.update")(function* (
   environmentId: EnvironmentId,
@@ -258,6 +316,54 @@ export const install = Effect.fn("MeshCodexApi.install")(function* (
   const baseUrl = normalizeCodexApiBaseUrl(address);
   if (!baseUrl) return yield* invalidCredential();
   yield* save({ baseUrl, sealed });
+});
+
+export type MeshCodexApiReconcileResult =
+  | { readonly status: "applied"; readonly baseUrl: string }
+  | { readonly status: "removed" }
+  | { readonly status: "preserved"; readonly reason: string }
+  | { readonly status: "failed"; readonly reason: string };
+
+export const reconcileClusterCodexEnvelopes = Effect.fn(
+  "MeshCodexApi.reconcileClusterCodexEnvelopes",
+)(function* (environmentId: EnvironmentId, envelopes: Readonly<Record<string, string>> | null) {
+  if (envelopes === null) {
+    const removed = yield* remove().pipe(Effect.result);
+    return removed._tag === "Success"
+      ? ({ status: "removed" } satisfies MeshCodexApiReconcileResult)
+      : ({
+          status: "failed",
+          reason: removed.failure.detail,
+        } satisfies MeshCodexApiReconcileResult);
+  }
+  const raw = envelopes[environmentId];
+  if (raw === undefined) {
+    return {
+      status: "preserved",
+      reason: "No sealed credential envelope was published for this node.",
+    } satisfies MeshCodexApiReconcileResult;
+  }
+  if (!isSealedCodexEnvelope(raw)) {
+    return {
+      status: "failed",
+      reason: "Rejected unsealed or invalid Codex credential envelope.",
+    } satisfies MeshCodexApiReconcileResult;
+  }
+  const compact = stripSealedCodexEnvelopePrefix(raw.trim());
+  return yield* Effect.gen(function* () {
+    const { baseUrl: address } = yield* open(environmentId, compact);
+    const baseUrl = normalizeCodexApiBaseUrl(address);
+    if (!baseUrl) return yield* invalidCredential();
+    yield* save({ baseUrl, sealed: compact });
+    return { status: "applied", baseUrl } satisfies MeshCodexApiReconcileResult;
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.succeed({
+        status: "failed",
+        reason: error.detail,
+      } satisfies MeshCodexApiReconcileResult),
+    ),
+  );
 });
 
 export const layerClusterAutoSync = Layer.effectDiscard(
