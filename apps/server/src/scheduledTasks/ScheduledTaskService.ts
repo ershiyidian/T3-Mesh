@@ -93,6 +93,31 @@ export function scheduledOccurrenceLeaseKey(input: {
   const safeOccurrence = (input.nextRunAt ?? "unknown").replace(/[^a-zA-Z0-9_-]/g, "_");
   return `${safeTaskId}.${safeOccurrence}`;
 }
+
+export function scheduledOccurrenceFireKey(input: {
+  readonly id: string;
+  readonly nextRunAt: string;
+}): string {
+  const parsed = DateTime.make(input.nextRunAt);
+  const occurrence = Option.isSome(parsed)
+    ? String(DateTime.toEpochMillis(parsed.value))
+    : input.nextRunAt;
+  return `${input.id}:${occurrence}:scheduled`;
+}
+
+export function scheduledOccurrenceCommandId(input: {
+  readonly id: string;
+  readonly nextRunAt: string;
+}): CommandId {
+  return CommandId.make(`scheduled-task:${scheduledOccurrenceFireKey(input)}`);
+}
+
+export function scheduledOccurrenceMessageId(input: {
+  readonly id: string;
+  readonly nextRunAt: string;
+}): MessageId {
+  return MessageId.make(`scheduled-task-message:${scheduledOccurrenceFireKey(input)}`);
+}
 const isScheduledTaskError = Schema.is(ScheduledTaskError);
 const isOrchestratorDispatchError = Schema.is(OrchestratorDispatchError);
 const PROMPT_TOO_LONG = "The filled-in prompt is too long.";
@@ -214,7 +239,6 @@ const ScheduleLeaseJson = Schema.fromJsonString(
     expiresAt: Schema.Number,
   }),
 );
-const decodeScheduleLease = Schema.decodeOption(ScheduleLeaseJson);
 const encodeScheduleLease = Schema.encodeEffect(ScheduleLeaseJson);
 const encodeHeadersJson = Schema.encodeSync(HeadersJson);
 const encodeMissingFieldsJson = Schema.encodeSync(MissingFieldsJson);
@@ -551,8 +575,14 @@ export const layer = Layer.effect(
         const holderEnvironmentId = getActiveNatsRuntime()?.nodeId ?? "local";
         const occurrenceKey = scheduledOccurrenceLeaseKey(task);
         const leaseExpiresAt = now + SCHEDULE_OCCURRENCE_LEASE_MS;
+        const existingLocal = yield* sql<{ readonly lease_epoch: number }>`
+          SELECT lease_epoch FROM mesh_scheduled_task_leases
+          WHERE task_id = ${occurrenceKey}
+          LIMIT 1
+        `.pipe(NodeSqliteClient.readOnly);
+        if (existingLocal.length > 0) return false;
         const runtime = getActiveNatsRuntime();
-        let leaseEpoch: number;
+        const leaseEpoch = 1;
         if (runtime?.kvScheduleLeases !== null && runtime?.kvScheduleLeases !== undefined) {
           const bucket = runtime.kvScheduleLeases;
           const entry = yield* Effect.tryPromise({
@@ -560,12 +590,7 @@ export const layer = Layer.effect(
             catch: () => "lease-missing" as const,
           }).pipe(Effect.option);
           const kvEntry = entry._tag === "Some" ? entry.value : null;
-          const current =
-            kvEntry !== null
-              ? decodeScheduleLease(scheduleLeaseCodec.decode(kvEntry.value))
-              : Option.none();
-          if (Option.isSome(current) && current.value.expiresAt > now) return false;
-          leaseEpoch = Option.isSome(current) ? current.value.leaseEpoch + 1 : 1;
+          if (kvEntry !== null) return false;
           const value = scheduleLeaseCodec.encode(
             yield* encodeScheduleLease({
               holderEnvironmentId,
@@ -574,38 +599,18 @@ export const layer = Layer.effect(
             }),
           );
           const acquired = yield* Effect.tryPromise({
-            try: () =>
-              kvEntry !== null
-                ? bucket.update(occurrenceKey, value, kvEntry.revision).then(() => true)
-                : bucket.create(occurrenceKey, value).then(() => true),
+            try: () => bucket.create(occurrenceKey, value).then(() => true),
             catch: () => "lease-held" as const,
           }).pipe(Effect.option);
           if (Option.isNone(acquired)) return false;
-        } else {
-          const rows = yield* sql<{ readonly lease_epoch: number }>`
-            INSERT INTO mesh_scheduled_task_leases(task_id, holder_environment_id, lease_epoch, lease_expires_at, updated_at)
-            VALUES (${occurrenceKey}, ${holderEnvironmentId}, 1, ${leaseExpiresAt}, ${now})
-            ON CONFLICT(task_id) DO UPDATE SET
-              holder_environment_id = excluded.holder_environment_id,
-              lease_epoch = mesh_scheduled_task_leases.lease_epoch + 1,
-              lease_expires_at = excluded.lease_expires_at,
-              updated_at = excluded.updated_at
-            WHERE mesh_scheduled_task_leases.lease_expires_at <= ${now}
-            RETURNING lease_epoch
-          `;
-          if (rows.length === 0) return false;
-          leaseEpoch = rows[0]!.lease_epoch;
         }
-        yield* sql`
+        const rows = yield* sql<{ readonly lease_epoch: number }>`
           INSERT INTO mesh_scheduled_task_leases(task_id, holder_environment_id, lease_epoch, lease_expires_at, updated_at)
           VALUES (${occurrenceKey}, ${holderEnvironmentId}, ${leaseEpoch}, ${leaseExpiresAt}, ${now})
-          ON CONFLICT(task_id) DO UPDATE SET
-            holder_environment_id = excluded.holder_environment_id,
-            lease_epoch = MAX(mesh_scheduled_task_leases.lease_epoch, excluded.lease_epoch),
-            lease_expires_at = excluded.lease_expires_at,
-            updated_at = excluded.updated_at
+          ON CONFLICT(task_id) DO NOTHING
+          RETURNING lease_epoch
         `;
-        return true;
+        return rows.length > 0;
       },
     );
 
@@ -1127,6 +1132,10 @@ export const layer = Layer.effect(
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
         }
 
+        if (trigger === "scheduled" && !(yield* acquireScheduledOccurrence(active))) {
+          return { task: active, threadId: null, dispatchFailed: false };
+        }
+
         if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
         else
           yield* sql
@@ -1146,9 +1155,14 @@ export const layer = Layer.effect(
         yield* notifyChanged;
 
         const fireKey =
-          webhook === undefined
-            ? `${active.id}:${DateTime.toEpochMillis(startedAt)}:${trigger}`
-            : `${active.id}:webhook:${webhook.deliveryId}`;
+          webhook !== undefined
+            ? `${active.id}:webhook:${webhook.deliveryId}`
+            : trigger === "scheduled" && Option.isSome(parsedNextRunAt)
+              ? scheduledOccurrenceFireKey({
+                  id: active.id,
+                  nextRunAt: iso(parsedNextRunAt.value),
+                })
+              : `${active.id}:${DateTime.toEpochMillis(startedAt)}:${trigger}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
         const prompt = webhook?.prompt ?? active.prompt;
@@ -1423,10 +1437,7 @@ export const layer = Layer.effect(
                   "missed",
                   "Missed a scheduled run because the server was not running at that time.",
                 )
-              : Effect.gen(function* () {
-                  if (!(yield* acquireScheduledOccurrence(task))) return;
-                  yield* runTask(task, "scheduled");
-                }),
+              : runTask(task, "scheduled"),
           ).pipe(
             Effect.catch((cause) =>
               Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),

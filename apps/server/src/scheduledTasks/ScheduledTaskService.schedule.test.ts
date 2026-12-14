@@ -617,3 +617,182 @@ it.effect(
       expect(morning?.nextRunAt).toBe(DateTime.formatIso(DateTime.toUtc(at(8, 0, 2))));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect(
+  "reuses one occurrence commandId across redelivery, keeps scheduledTaskId, and skips unknown-outcome replay",
+  () =>
+    Effect.gen(function* () {
+      const baseMs = Date.parse("2026-07-01T09:00:00.000Z");
+      yield* TestClock.setTime(baseMs);
+      const runDueWork = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+      const sql = yield* SqlClient.SqlClient;
+      const recordedCalls = yield* Ref.make<
+        ReadonlyArray<{
+          readonly commandId: string;
+          readonly messageId: string;
+          readonly scheduledTaskId: string | undefined;
+          readonly threadId: string;
+          readonly projectId: string;
+        }>
+      >([]);
+      const receipts = new Set<string>();
+      const sideEffects = yield* Ref.make(0);
+      const failUnknown = yield* Ref.make(false);
+
+      const layerDependencies = Layer.mergeAll(
+        NodeCrypto.layer,
+        ManagedPolicy.layerTest(),
+        Layer.mock(Scheduler.Scheduler)({
+          register: (name, work) =>
+            name !== "scheduled-tasks"
+              ? Effect.void
+              : Effect.context<Effect.Services<typeof work>>().pipe(
+                  Effect.flatMap((context) =>
+                    Ref.set(runDueWork, work.pipe(Effect.provideContext(context), Effect.ignore)),
+                  ),
+                ),
+        }),
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          namedProjectsRoot: "/projects",
+          isScratchProject: () => Effect.succeed(false),
+        }),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          sendToThread: (input) =>
+            Effect.gen(function* () {
+              yield* Ref.update(recordedCalls, (calls) => [
+                ...calls,
+                {
+                  commandId: String(input.commandId),
+                  messageId: String(input.messageId),
+                  scheduledTaskId:
+                    input.scheduledTaskId === undefined ? undefined : String(input.scheduledTaskId),
+                  threadId: String(input.threadId),
+                  projectId: String(input.projectId),
+                },
+              ]);
+              if (yield* Ref.get(failUnknown)) {
+                return yield* Effect.die(new Error("transport outcome unknown"));
+              }
+              if (!receipts.has(String(input.commandId))) {
+                receipts.add(String(input.commandId));
+                yield* Ref.update(sideEffects, (count) => count + 1);
+              }
+              const run = {
+                id: RunId.make(`run:${input.messageId}`),
+                status: "queued",
+                userMessageId: input.messageId,
+              } as OrchestrationV2Run;
+              const message = {
+                id: input.messageId,
+                threadId: input.threadId,
+                runId: run.id,
+                role: "user",
+                text: input.text,
+                ...(input.scheduledTaskId === undefined
+                  ? {}
+                  : { scheduledTaskId: input.scheduledTaskId }),
+              } as OrchestrationV2ConversationMessage;
+              return {
+                delivery: "queued",
+                run,
+                message,
+              } as ThreadManagementService.ThreadManagementSendResult;
+            }),
+          getThreadRecords: () => Effect.succeed({ runs: [], messages: [] } as never),
+          getThreadShell: () =>
+            Effect.succeed({
+              projectId: "project-migration-dedupe",
+              deletedAt: null,
+              archivedAt: null,
+            } as never),
+        }),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+      );
+
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* decodeUpsertInput({
+            id: "scheduled-task:migration-dedupe",
+            title: "Migration dedupe",
+            prompt: "Run once per occurrence.",
+            enabled: true,
+            schedule: { type: "interval", everyMs: 60_000 },
+            projectId: "project-migration-dedupe",
+            threadId: "thread:migrated",
+            workspaceStrategy: { type: "root" },
+            modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          }),
+        );
+        const occurrence = task.nextRunAt!;
+        const expectedCommandId = String(
+          ScheduledTaskService.scheduledOccurrenceCommandId({
+            id: task.id,
+            nextRunAt: occurrence,
+          }),
+        );
+        const expectedMessageId = String(
+          ScheduledTaskService.scheduledOccurrenceMessageId({
+            id: task.id,
+            nextRunAt: occurrence,
+          }),
+        );
+
+        yield* TestClock.setTime(Date.parse(occurrence) + 5_000);
+        yield* Effect.flatten(Ref.get(runDueWork));
+
+        yield* sql`DELETE FROM mesh_scheduled_task_leases`;
+        yield* sql`UPDATE scheduled_tasks SET next_run_at = ${occurrence}, last_run_status = 'never' WHERE task_id = ${task.id}`;
+        yield* TestClock.setTime(Date.parse(occurrence) + 20_000);
+        yield* Effect.gen(function* () {
+          yield* ScheduledTaskService.ScheduledTaskService;
+          yield* Effect.flatten(Ref.get(runDueWork));
+        }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(layerDependencies))));
+
+        const calls = yield* Ref.get(recordedCalls);
+        expect(calls).toHaveLength(2);
+        expect(calls[0]).toEqual({
+          commandId: expectedCommandId,
+          messageId: expectedMessageId,
+          scheduledTaskId: String(task.id),
+          threadId: "thread:migrated",
+          projectId: "project-migration-dedupe",
+        });
+        expect(calls[1]).toEqual(calls[0]);
+        expect(yield* Ref.get(sideEffects)).toBe(1);
+        yield* service.setEnabled({ id: task.id, enabled: false });
+
+        const { task: unknownTask } = yield* service.upsert(
+          yield* decodeUpsertInput({
+            id: "scheduled-task:unknown-outcome",
+            title: "Unknown outcome",
+            prompt: "Do not blindly replay.",
+            enabled: true,
+            schedule: { type: "interval", everyMs: 60_000 },
+            projectId: "project-migration-dedupe",
+            threadId: "thread:migrated",
+            workspaceStrategy: { type: "root" },
+            modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          }),
+        );
+        const unknownOccurrence = unknownTask.nextRunAt!;
+        yield* Ref.set(failUnknown, true);
+        yield* TestClock.setTime(Date.parse(unknownOccurrence) + 2_000);
+        yield* Effect.flatten(Ref.get(runDueWork));
+        expect(yield* Ref.get(recordedCalls)).toHaveLength(3);
+
+        yield* sql`UPDATE scheduled_tasks SET next_run_at = ${unknownOccurrence}, last_run_status = 'never' WHERE task_id = ${unknownTask.id}`;
+        yield* TestClock.setTime(Date.parse(unknownOccurrence) + 15 * 60_000);
+        yield* Effect.gen(function* () {
+          yield* ScheduledTaskService.ScheduledTaskService;
+          yield* Effect.flatten(Ref.get(runDueWork));
+        }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(layerDependencies))));
+        expect(yield* Ref.get(recordedCalls)).toHaveLength(3);
+      }).pipe(Effect.provide(ScheduledTaskService.layer.pipe(Layer.provide(layerDependencies))));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
