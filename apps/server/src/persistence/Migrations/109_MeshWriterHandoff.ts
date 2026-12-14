@@ -27,6 +27,7 @@ export const MESH_WRITER_HANDOFF_SCHEMA_STATEMENTS = [
     yield_proof_json TEXT,
     native_rollout_path TEXT,
     t3_history_json TEXT,
+    staged_project_id TEXT,
     last_error TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -59,10 +60,25 @@ export default Effect.gen(function* () {
     WHEN NEW.aggregate_kind = 'thread' AND EXISTS (
       SELECT 1 FROM mesh_writer_handoffs
       WHERE thread_id = NEW.stream_id
-        AND state IN ('tail_replicating', 'target_staging', 'yielded', 'completed', 'staged_inactive')
+        AND (state IN ('tail_replicating', 'target_staging', 'yielded', 'completed', 'staged_inactive') OR (role = 'target' AND state = 'aborted'))
     )
     BEGIN
       SELECT RAISE(ABORT, 'Thread writer handoff blocks event append');
+    END`;
+  yield* sql`CREATE TRIGGER mesh_guard_thread_command
+    BEFORE INSERT ON orchestration_command_receipts
+    WHEN NEW.aggregate_kind = 'thread' AND EXISTS (
+      SELECT 1 FROM mesh_writer_handoffs
+      WHERE thread_id = NEW.aggregate_id AND (
+        state IN ('tail_replicating', 'target_staging', 'yielded', 'completed', 'staged_inactive')
+        OR (role = 'target' AND state = 'aborted')
+        OR (state = 'draining' AND NEW.command_type NOT IN (
+          'thread.stop', 'provider-session.detach', 'thread.interrupt.unresponsive', 'thread.background-work.settle'
+        ))
+      )
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'Thread writer handoff blocks command');
     END`;
   yield* sql`CREATE TRIGGER mesh_activate_thread_receipts
     AFTER UPDATE OF state ON mesh_writer_handoffs

@@ -359,7 +359,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         AND NOT EXISTS (
           SELECT 1 FROM mesh_writer_handoffs AS handoff
           WHERE handoff.thread_id = candidate.thread_id
-            AND handoff.state IN ('tail_replicating', 'target_staging', 'yielded', 'completed', 'staged_inactive')
+            AND (handoff.state IN ('tail_replicating', 'target_staging', 'yielded', 'completed', 'staged_inactive') OR (handoff.role = 'target' AND handoff.state = 'aborted'))
         )
         AND NOT EXISTS (
           SELECT 1
