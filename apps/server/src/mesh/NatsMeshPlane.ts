@@ -30,13 +30,8 @@ import {
 } from "../mcp/McpActivityIngress.ts";
 
 /**
- * First-class integrated NATS JetStream control plane for T3-Mesh.
- *
- * Unifies all 5 nodes onto a single R=3 Raft substrate:
- * - Stream `T3_ACTIVITY` (`t3.activity.>`): replicated durable MCP tool activity
- * - KV `t3_turn_bindings`: replicated active Gemini turn bindings (TTL 4h)
- * - KV `t3_nodes`: live 5-node heartbeat roster (TTL 30s)
- * - KV `t3_config`: Raft-backed cluster field config sync
+ * Integrated NATS JetStream control plane (R=3 Raft) for T3-Mesh:
+ * T3_ACTIVITY stream + t3_turn_bindings, t3_nodes, and t3_config KV buckets.
  */
 
 export interface NatsMeshClientConfig {
@@ -69,7 +64,7 @@ export interface NatsMeshStatusSnapshot {
   readonly meshRelease: string;
 }
 
-export const MESH_RELEASE_VERSION = "0.1.14-mesh.14";
+export const MESH_RELEASE_VERSION = "0.1.14-mesh.15";
 
 const sc = StringCodec();
 const ACTIVITY_STREAM = "T3_ACTIVITY";

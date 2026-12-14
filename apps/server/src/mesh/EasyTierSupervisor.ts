@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalDateInEffect:off tryCatchInEffectGen:off
-import * as ChildProcess from "node:child_process";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -9,6 +9,7 @@ import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ServerConfig from "../config.ts";
 
@@ -16,6 +17,7 @@ const CHECK_INTERVAL_MS = 30_000;
 const STARTUP_DELAY_MS = 2_000;
 const CLI_TIMEOUT_MS = 5_000;
 const RECYCLE_COOLDOWN_MS = 60_000;
+const START_COOLDOWN_MS = 60_000;
 const CONSECUTIVE_ZERO_PEER_THRESHOLD = 2;
 
 export type EasyTierCheckReason = "startup" | "periodic" | "nudge";
@@ -24,6 +26,33 @@ export type EasyTierRepairPlan =
   | { readonly action: "noop" }
   | { readonly action: "add-missing"; readonly missingUris: ReadonlyArray<string> }
   | { readonly action: "recycle-connectors"; readonly uris: ReadonlyArray<string> };
+
+export function shouldAttemptEasyTierStart(input: {
+  readonly reason: EasyTierCheckReason;
+  readonly consecutiveProbeFailures: number;
+  readonly nowMs: number;
+  readonly lastStartAttemptAtMs: number;
+  readonly cooldownMs?: number;
+}): boolean {
+  const threshold = input.reason === "startup" ? 1 : CONSECUTIVE_ZERO_PEER_THRESHOLD;
+  if (input.consecutiveProbeFailures < threshold) return false;
+  const cooldownMs = input.cooldownMs ?? START_COOLDOWN_MS;
+  return (
+    input.lastStartAttemptAtMs <= 0 || input.nowMs - input.lastStartAttemptAtMs >= cooldownMs
+  );
+}
+
+export function resolveEasyTierStartCommand(
+  platform: NodeJS.Platform,
+): { readonly file: string; readonly args: ReadonlyArray<string> } | null {
+  if (platform === "win32") {
+    return { file: "schtasks.exe", args: ["/Run", "/TN", "T3-Mesh-EasyTier"] };
+  }
+  if (platform === "linux") {
+    return { file: "systemctl", args: ["--user", "start", "easytier.service"] };
+  }
+  return null;
+}
 
 export function parseEasyTierPeerUris(tomlText: string): ReadonlyArray<string> {
   const uris: Array<string> = [];
@@ -139,7 +168,7 @@ function runEasyTierCli(
   args: ReadonlyArray<string>,
 ): Promise<{ readonly ok: boolean; readonly stdout: string; readonly stderr: string }> {
   return new Promise((resolve) => {
-    ChildProcess.execFile(
+    NodeChildProcess.execFile(
       cliPath,
       [...args],
       {
@@ -163,6 +192,7 @@ export function resolveEasyTierPaths(
   options?: {
     readonly homeDir?: string;
     readonly disabled?: boolean;
+    readonly platform?: NodeJS.Platform;
     readonly existsSync?: (candidatePath: string) => boolean;
   },
 ): {
@@ -175,7 +205,8 @@ export function resolveEasyTierPaths(
   }
   const homeDir = options?.homeDir ?? NodeOS.homedir();
   const exists = options?.existsSync ?? NodeFS.existsSync;
-  const cliName = process.platform === "win32" ? "easytier-cli.exe" : "easytier-cli";
+  const platform = options?.platform ?? HostProcess.Platform.defaultValue();
+  const cliName = platform === "win32" ? "easytier-cli.exe" : "easytier-cli";
   const resolvedBase = NodePath.resolve(baseDir);
   const isDefaultUserHomeBase =
     resolvedBase === NodePath.resolve(homeDir, ".t3-mesh") ||
@@ -210,7 +241,8 @@ export function nudgeServerEasyTierSupervisor(): boolean {
 export const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
-    const resolved = resolveEasyTierPaths(config.baseDir);
+    const platform = yield* HostProcess.Platform;
+    const resolved = resolveEasyTierPaths(config.baseDir, { platform });
     if (!resolved) {
       return;
     }
@@ -220,6 +252,7 @@ export const layer = Layer.effectDiscard(
     const consecutiveZeroRef = yield* Ref.make(0);
     const consecutiveProbeFailureRef = yield* Ref.make(0);
     const lastRecycleAtRef = yield* Ref.make(0);
+    const lastStartAttemptAtRef = yield* Ref.make(0);
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
 
     const runHealthCheck = (reason: EasyTierCheckReason) =>
@@ -247,7 +280,29 @@ export const layer = Layer.effectDiscard(
                 consecutiveProbeFailureRef,
                 (count) => count + 1,
               );
-              if (failureCount === CONSECUTIVE_ZERO_PEER_THRESHOLD) {
+              const nowMs = Date.now();
+              const lastStartAttemptAtMs = yield* Ref.get(lastStartAttemptAtRef);
+              const startCmd = resolveEasyTierStartCommand(platform);
+              if (
+                startCmd &&
+                shouldAttemptEasyTierStart({
+                  reason,
+                  consecutiveProbeFailures: failureCount,
+                  nowMs,
+                  lastStartAttemptAtMs,
+                })
+              ) {
+                yield* Ref.set(lastStartAttemptAtRef, nowMs);
+                const startRes = yield* Effect.promise(() =>
+                  runEasyTierCli(startCmd.file, startCmd.args),
+                );
+                yield* Effect.logWarning("server easytier rpc unavailable; attempted daemon start", {
+                  reason,
+                  failureCount,
+                  startOk: startRes.ok,
+                  command: startCmd.file,
+                });
+              } else if (failureCount === CONSECUTIVE_ZERO_PEER_THRESHOLD) {
                 yield* Effect.logWarning("server easytier rpc health checks repeatedly failed", {
                   reason,
                   failureCount,

@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
 import {
   countRemotePeers,
@@ -5,6 +6,8 @@ import {
   parseEasyTierPeerUris,
   planEasyTierRepair,
   resolveEasyTierPaths,
+  resolveEasyTierStartCommand,
+  shouldAttemptEasyTierStart,
 } from "./EasyTierSupervisor.ts";
 
 describe("Server EasyTierSupervisor", () => {
@@ -81,22 +84,60 @@ uri = 'udp://139.196.215.153:11010'
   });
 
   it("isolates custom --base-dir instances from host ~/.t3-mesh/easytier config", () => {
-    const fakeHome = process.platform === "win32" ? "C:\\Users\\alice" : "/home/alice";
+    const isWin = HostProcess.Platform.defaultValue() === "win32";
+    const fakeHome = isWin ? "C:\\Users\\alice" : "/home/alice";
     const hostEasyTierDir =
-      process.platform === "win32"
+      isWin
         ? "C:\\Users\\alice\\.t3-mesh\\easytier"
         : "/home/alice/.t3-mesh/easytier";
     const existsSync = (p: string) => p.startsWith(hostEasyTierDir);
 
     const isolatedDir =
-      process.platform === "win32" ? "C:\\Temp\\t3-isolated-ui" : "/tmp/t3-isolated-ui";
+      isWin ? "C:\\Temp\\t3-isolated-ui" : "/tmp/t3-isolated-ui";
     expect(resolveEasyTierPaths(isolatedDir, { homeDir: fakeHome, existsSync })).toBeNull();
 
     const defaultBaseDir =
-      process.platform === "win32" ? "C:\\Users\\alice\\.t3-mesh" : "/home/alice/.t3-mesh";
+      isWin ? "C:\\Users\\alice\\.t3-mesh" : "/home/alice/.t3-mesh";
     expect(resolveEasyTierPaths(defaultBaseDir, { homeDir: fakeHome, existsSync })).not.toBeNull();
     expect(
       resolveEasyTierPaths(defaultBaseDir, { homeDir: fakeHome, disabled: true, existsSync }),
     ).toBeNull();
+  });
+
+  it("decides when to start the EasyTier daemon on RPC probe failure with cooldown", () => {
+    expect(
+      shouldAttemptEasyTierStart({
+        reason: "startup",
+        consecutiveProbeFailures: 1,
+        nowMs: 10_000,
+        lastStartAttemptAtMs: 0,
+      }),
+    ).toBe(true);
+    expect(
+      shouldAttemptEasyTierStart({
+        reason: "periodic",
+        consecutiveProbeFailures: 1,
+        nowMs: 10_000,
+        lastStartAttemptAtMs: 0,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAttemptEasyTierStart({
+        reason: "periodic",
+        consecutiveProbeFailures: 2,
+        nowMs: 40_000,
+        lastStartAttemptAtMs: 10_000,
+      }),
+    ).toBe(false);
+    expect(
+      shouldAttemptEasyTierStart({
+        reason: "periodic",
+        consecutiveProbeFailures: 2,
+        nowMs: 75_000,
+        lastStartAttemptAtMs: 10_000,
+      }),
+    ).toBe(true);
+    expect(resolveEasyTierStartCommand("win32")?.file).toBe("schtasks.exe");
+    expect(resolveEasyTierStartCommand("linux")?.file).toBe("systemctl");
   });
 });

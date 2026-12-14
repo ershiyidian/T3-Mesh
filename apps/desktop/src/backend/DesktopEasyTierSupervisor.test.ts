@@ -5,6 +5,8 @@ import {
   parseConnectorUrls,
   parseEasyTierPeerUris,
   planEasyTierRepair,
+  resolveEasyTierStartCommand,
+  shouldAttemptEasyTierStart,
 } from "./DesktopEasyTierSupervisor.ts";
 
 describe("DesktopEasyTierSupervisor", () => {
@@ -133,5 +135,25 @@ uri = "tcp://139.196.215.153:11010"
         lastRecycleAtMs: 130_000,
       }),
     ).toEqual({ action: "recycle-connectors", uris: desiredUris });
+  });
+
+  it("triggers daemon start on startup or power-resume and respects cooldown", () => {
+    expect(
+      shouldAttemptEasyTierStart({
+        reason: "power-resume",
+        consecutiveProbeFailures: 1,
+        nowMs: 10_000,
+        lastStartAttemptAtMs: 0,
+      }),
+    ).toBe(true);
+    expect(
+      shouldAttemptEasyTierStart({
+        reason: "periodic",
+        consecutiveProbeFailures: 2,
+        nowMs: 30_000,
+        lastStartAttemptAtMs: 10_000,
+      }),
+    ).toBe(false);
+    expect(resolveEasyTierStartCommand("win32")?.args).toEqual(["/Run", "/TN", "T3-Mesh-EasyTier"]);
   });
 });

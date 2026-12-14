@@ -74,7 +74,7 @@ function sendResponse(
   );
 }
 
-const DEFAULT_CODEX_RELAY_MAX_BODY_BYTES = 64 * 1024 * 1024;
+const DEFAULT_CODEX_RELAY_MAX_BODY_BYTES = 384 * 1024 * 1024;
 
 function resolveMaxRelayBodyBytes(): number {
   const raw = process.env.T3_CODEX_RELAY_MAX_BODY_BYTES?.trim();

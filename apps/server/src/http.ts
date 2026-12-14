@@ -1,5 +1,5 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off
-import * as crypto from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 import * as Mime from "effect/http/Mime";
 import {
   AuthOrchestrationOperateScope,
@@ -56,6 +56,7 @@ import * as MeshDevicePlane from "./mesh/MeshDevicePlane.ts";
 import * as MeshMediaPlane from "./mesh/MeshMediaPlane.ts";
 import * as MeshMediaHost from "./mesh/MeshMediaHost.ts";
 import * as MeshProviderRemoteHost from "./mesh/MeshProviderRemoteHost.ts";
+import * as GeminiBrokerProxy from "./mesh/GeminiBrokerProxy.ts";
 import {
   configureGeminiTurnBindingsPersistence,
   GeminiTurnBindingConflictError,
@@ -1206,7 +1207,7 @@ const authenticateMcpGatewayBridgeRequest = Effect.fn("http.authenticateMcpGatew
     const hasValidBindingToken =
       expectedBuf.byteLength > 0 &&
       providedBuf.byteLength === expectedBuf.byteLength &&
-      crypto.timingSafeEqual(providedBuf, expectedBuf);
+      NodeCrypto.timingSafeEqual(providedBuf, expectedBuf);
     if (!isLocalSocket && !hasValidBindingToken) {
       yield* authenticateRawRouteWithScope(scope);
     }
@@ -1342,6 +1343,7 @@ export const layerStaticAndDevRoute = Layer.unwrap(
         HttpRouter.add("DELETE", "/api/mcp/turn-bindings", handleMcpTurnBindingsRequest()),
         HttpRouter.add("GET", "/api/mesh/config-sync", handleMeshConfigSyncRequest()),
         HttpRouter.add("POST", "/api/mesh/config-sync", handleMeshConfigSyncRequest()),
+        HttpRouter.add("GET", "/api/mesh/gemini-broker", GeminiBrokerProxy.handleRequest()),
         HttpRouter.add("GET", "/api/mesh/nats-status", handleMeshNatsStatusRequest()),
         HttpRouter.add("POST", "/api/mesh/*", handleMeshDevicePostRequest()),
         HttpRouter.add("GET", "*", handleStaticAndDevRequest(assets)),

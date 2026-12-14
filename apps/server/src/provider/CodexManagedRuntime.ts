@@ -39,6 +39,8 @@ const managedCodexLaunchArgs = (command: string, args: ReadonlyArray<string>) =>
     "features.api_key_model_discovery=true",
     "features.multi_agent=false",
     "features.multi_agent_v2=false",
+    'web_search="live"',
+    "sandbox_workspace_write.network_access=true",
   ]);
 
 const apiLaunchArgs = (baseUrl: string) =>
@@ -48,6 +50,8 @@ const apiLaunchArgs = (baseUrl: string) =>
     "features.api_key_model_discovery=true",
     "features.multi_agent=false",
     "features.multi_agent_v2=false",
+    'web_search="live"',
+    "sandbox_workspace_write.network_access=true",
     `shell_environment_policy.exclude=["${API_KEY_ENV}"]`,
   ]);
 
