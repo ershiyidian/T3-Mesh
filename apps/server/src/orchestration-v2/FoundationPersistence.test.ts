@@ -2727,7 +2727,19 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           request: { type: "provider-turn.start", runId: RunId.make("run:handoff") },
         },
       ]);
+      const workerId = "former-owner";
+      const claimed = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+      assert.isTrue(Option.isSome(yield* outbox.get(claimed.id, { forWorker: workerId })));
       yield* sql`INSERT INTO mesh_thread_ownership_leases VALUES (${thread.id},'other',3,0)`;
+      assert.isTrue(Option.isNone(yield* outbox.get(claimed.id, { forWorker: workerId })));
+      assert.isTrue(
+        yield* outbox.retry({
+          effectId: claimed.id,
+          workerId,
+          error: "ownership changed",
+          delayMs: 0,
+        }),
+      );
       assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt()));
       assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId: "former-owner" })));
       yield* sql`DELETE FROM mesh_thread_ownership_leases WHERE thread_id=${thread.id}`;

@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { getFencedOutThreadOwner } from "../mesh/MeshThreadOwnershipFence.ts";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -927,7 +928,18 @@ export const layerWithOptions = (
               Duration.millis(Math.max(0, claimedAt - eligibleAt)),
             );
             // Recheck durable cancellation after registering the Deferred; cancellation may have committed after claim.
-            if (yield* wasCancelled(effect.id)) {
+            const current = yield* outbox.get(effect.id, { forWorker: workerId });
+            if (Option.isNone(current) || getFencedOutThreadOwner(effect.threadId)) {
+              yield* outbox.retry({
+                effectId: effect.id,
+                workerId,
+                error: "Effect lease or thread ownership changed before execution",
+                delayMs: 60000,
+              });
+              yield* outbox.clearCancellation(effect.id);
+              return true;
+            }
+            if (current.value.status === "cancelled") {
               yield* outbox.clearCancellation(effect.id);
               return true;
             }

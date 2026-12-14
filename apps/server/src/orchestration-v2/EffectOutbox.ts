@@ -224,6 +224,7 @@ export interface EffectOutboxV2Shape {
   ) => Effect.Effect<void, EffectOutboxError>;
   readonly get: (
     effectId: string,
+    options?: { readonly forWorker: string },
   ) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
   readonly listByCommandId: (
     commandId: CommandId,
@@ -457,11 +458,17 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         },
         Effect.mapError((cause) => new EffectOutboxError({ operation: "enqueue", cause })),
       ),
-      get: (effectId) =>
+      get: (effectId, options) =>
         sql<EffectRow>`
           SELECT *
-          FROM orchestration_v2_effect_outbox
+          FROM orchestration_v2_effect_outbox AS candidate
           WHERE effect_id = ${effectId}
+          ${
+            options
+              ? sql`AND status='running' AND lease_owner=${options.forWorker}
+            AND ${localWriterEligible(sql, sql.literal("candidate.thread_id"), localId)}`
+              : sql.literal("")
+          }
           LIMIT 1
         `.pipe(
           NodeSqliteClient.readOnly,
