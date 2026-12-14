@@ -129,6 +129,7 @@ import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts
 import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
 import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts";
 import * as ProviderInstallation from "./provider/providerInstallation.ts";
+import * as MeshWriterHandoffRuntime from "./mesh/MeshWriterHandoffRuntime.ts";
 import * as MeshSessionReplicaHttp from "./mesh/MeshSessionReplicaHttp.ts";
 import * as MeshSessionReplicaRuntime from "./mesh/MeshSessionReplicaRuntime.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
@@ -943,7 +944,7 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ProjectionStoreV2.layer),
   ),
   WorkspaceTransferHttp.layer.pipe(Layer.provide(McpOAuth.layerMcpClientAuthenticator)),
-  Layer.merge(
+  Layer.mergeAll(
     MeshSessionReplicaHttp.layer.pipe(Layer.provide(McpOAuth.layerMcpClientAuthenticator)),
     Layer.effectDiscard(
       Effect.gen(function* () {
@@ -993,7 +994,7 @@ const layerMakeRoutes = Layer.mergeAll(
           );
       }),
     ),
-  ).pipe(Layer.provide(MeshSessionReplicaRuntime.layerMeshSessionReplicaLive())),
+  ),
   MeshContinuationHttp.uploadLayer.pipe(Layer.provide(McpOAuth.layerMcpClientAuthenticator)),
   Layer.effectDiscard(
     MeshCheckpointBackups.MeshCheckpointBackups.pipe(Effect.flatMap((backups) => backups.start)),
@@ -1003,6 +1004,13 @@ const layerMakeRoutes = Layer.mergeAll(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),
   ),
 ).pipe(
+  Layer.provide(
+    MeshWriterHandoffRuntime.layer.pipe(
+      Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+      Layer.provide(RuntimeLayer.layerProjectService),
+      Layer.provideMerge(MeshSessionReplicaRuntime.layerMeshSessionReplicaLive()),
+    ),
+  ),
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
   ),

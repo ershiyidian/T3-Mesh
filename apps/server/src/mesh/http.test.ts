@@ -1,5 +1,8 @@
 import {
   AuthSessionId,
+  AuthAccessWriteScope,
+  AuthFilesystemWriteScope,
+  AuthOrchestrationOperateScope,
   EnvironmentAuthenticatedAuth,
   EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
@@ -41,6 +44,7 @@ import {
   readHomeQaThreadByLegacyRef,
   resolveClusterThreadRef,
 } from "./MeshHomeQaArchive.ts";
+import { MeshPlannedHandoff } from "./MeshPlannedHandoff.ts";
 import * as MeshContinuationHttp from "./http.ts";
 
 const authPrincipal = {
@@ -50,14 +54,34 @@ const authPrincipal = {
   scopes: new Set(["orchestration:read" as const]),
 };
 
-function makeApiHandler(input: { readonly sql: SqlClient.SqlClient; readonly stateDir: string }) {
+function makeApiHandler(input: {
+  readonly sql: SqlClient.SqlClient;
+  readonly stateDir: string;
+  writable?: boolean;
+  planned?: MeshPlannedHandoff["Service"];
+}) {
   const api = HttpApi.make("environment").add(EnvironmentHttpApi.groups.meshContinuation);
   const apiLayer = HttpApiBuilder.layer(api).pipe(
     Layer.provide(MeshContinuationHttp.layer),
+    Layer.provide(input.planned ? Layer.succeed(MeshPlannedHandoff, input.planned) : Layer.empty),
     Layer.provide(HttpServer.layerServices),
     Layer.provide(
       Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
-        effect.pipe(Effect.provideService(EnvironmentAuthenticatedPrincipal, authPrincipal)),
+        effect.pipe(
+          Effect.provideService(
+            EnvironmentAuthenticatedPrincipal,
+            input.writable
+              ? {
+                  ...authPrincipal,
+                  scopes: new Set([
+                    AuthAccessWriteScope,
+                    AuthFilesystemWriteScope,
+                    AuthOrchestrationOperateScope,
+                  ]),
+                }
+              : authPrincipal,
+          ),
+        ),
       ),
     ),
     Layer.provide(
@@ -108,6 +132,72 @@ function makeApiHandler(input: { readonly sql: SqlClient.SqlClient; readonly sta
 it.layer(Layer.merge(SqlitePersistence.layerMemory, NodeServices.layer))(
   "mesh/http replicatedThreadSnapshot Home QA fallback",
   (it) => {
+    it.effect("requires write scopes and fails closed when planned handoff is unavailable", () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const result = {
+          threadId: ThreadId.make("t"),
+          handoffId: "h",
+          sourceEnvironmentId: EnvironmentId.make("a"),
+          targetEnvironmentId: EnvironmentId.make("b"),
+          writerGeneration: 1,
+          sourceFinalSequence: 31,
+          targetSnapshotSequence: 42,
+          alreadyActivated: false,
+        };
+        const planned = MeshPlannedHandoff.of({
+          execute: (input) =>
+            Effect.sync(() => {
+              expect(input.targetProjectId).toBe("p");
+              return result;
+            }),
+          abort: (input) =>
+            Effect.sync(() => {
+              expect(input).toEqual({ threadId: "t", handoffId: "h" });
+            }),
+        });
+        for (const mode of ["unavailable", "denied", "available"]) {
+          const { handler, dispose } = makeApiHandler({
+            sql,
+            stateDir: "unused",
+            writable: mode !== "denied",
+            ...(mode === "unavailable" ? {} : { planned }),
+          });
+          try {
+            for (const action of ["handoff", "handoff/abort"]) {
+              const res = yield* Effect.promise(() =>
+                handler(
+                  new Request(`https://entry.example.test/api/mesh/continuation/${action}`, {
+                    method: "POST",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({
+                      threadId: "t",
+                      handoffId: "h",
+                      targetEnvironmentId: "b",
+                      targetProjectId: "p",
+                    }),
+                  }),
+                  Context.empty() as never,
+                ),
+              );
+              expect(res.status).toBe(
+                mode === "unavailable"
+                  ? 400
+                  : mode === "denied"
+                    ? 403
+                    : action === "handoff"
+                      ? 200
+                      : 204,
+              );
+              if (res.status === 200)
+                expect(yield* Effect.promise(() => res.json())).toEqual(result);
+            }
+          } finally {
+            yield* Effect.promise(() => dispose());
+          }
+        }
+      }),
+    );
     it.effect(
       "serves origin-isolated read-only Home QA archive fallback without forging native resume and blocks revoked origins",
       () =>

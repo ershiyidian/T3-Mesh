@@ -8,6 +8,29 @@ desktop, web, or mobile app. Set up the machine where the agents will work first
 You need an installed, authenticated provider before starting a thread. You can
 launch T3 Code and configure providers afterwards.
 
+## T3 Mesh standalone nodes
+
+Extract the archive for your operating system and processor. Keep the extracted
+directory together and run `./t3 serve` or `.\t3.exe serve` on Windows. The archive
+includes the web client, resource monitor and EasyTier. To join an existing network,
+put the configuration for this node in `easytier/easytier.toml` under the server's
+base directory before starting it. Without that file, T3 Mesh leaves EasyTier off.
+Keep each node's network configuration private.
+
+To move an idle managed Codex thread, first link two compute nodes with full access
+and valid certificates in the same cluster. Enable managed Codex on both nodes and
+prepare the destination project and its files. Wait for the last turn to finish
+and resolve pending requests. Run this on the source node with its server running.
+
+```sh
+t3 checkpoint handoff <thread-id> <target-environment-id> <target-project-id> <handoff-id>
+```
+
+Choose a unique handoff ID and keep it for retries. Before the source gives up
+write access, you can cancel with `t3 checkpoint abort-handoff <thread-id> <handoff-id>`.
+After that point, reconnect the destination and retry with the same arguments.
+Check the history and workspace on the destination before sending another prompt.
+
 ## Command line
 
 ```bash

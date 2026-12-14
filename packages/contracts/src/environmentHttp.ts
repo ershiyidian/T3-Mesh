@@ -64,6 +64,8 @@ import {
   DpopFailureReason,
   EnvironmentId,
   AuthSessionId,
+  ProjectId,
+  NonNegativeInt,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
@@ -1141,6 +1143,42 @@ class EnvironmentMeshContinuationHttpApi extends HttpApiGroup.make("meshContinua
       payload: Schema.Struct({ id: MeshCheckpointBackupId }),
       success: HttpApiSchema.NoContent,
       error: [EnvironmentHttpCommonError, MeshContinuationError.pipe(HttpApiSchema.status(400))],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("executePlannedHandoff", "/api/mesh/continuation/handoff", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({
+        threadId: ThreadId,
+        handoffId: TrimmedNonEmptyString,
+        targetEnvironmentId: EnvironmentId,
+        targetProjectId: ProjectId,
+      }),
+      success: Schema.Struct({
+        threadId: ThreadId,
+        handoffId: TrimmedNonEmptyString,
+        sourceEnvironmentId: EnvironmentId,
+        targetEnvironmentId: EnvironmentId,
+        writerGeneration: NonNegativeInt,
+        sourceFinalSequence: NonNegativeInt,
+        targetSnapshotSequence: NonNegativeInt,
+        alreadyActivated: Schema.Boolean,
+      }),
+      error: [
+        ...EnvironmentHttpCommonError.members,
+        MeshContinuationError.pipe(HttpApiSchema.status(400)),
+      ],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("abortPlannedHandoff", "/api/mesh/continuation/handoff/abort", {
+      headers: OptionalBearerHeaders,
+      payload: Schema.Struct({ threadId: ThreadId, handoffId: TrimmedNonEmptyString }),
+      success: HttpApiSchema.NoContent,
+      error: [
+        ...EnvironmentHttpCommonError.members,
+        MeshContinuationError.pipe(HttpApiSchema.status(400)),
+      ],
     }).middleware(EnvironmentAuthenticatedAuth),
   )
   .add(

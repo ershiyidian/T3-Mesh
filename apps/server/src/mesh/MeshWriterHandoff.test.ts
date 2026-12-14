@@ -31,6 +31,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { describe, expect, it } from "@effect/vitest";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import {
+  RolloutFileName,
   type ReplicaBoundary,
   type ReplicaCandidateNode,
   type ReplicaT3HistoryRecord,
@@ -39,6 +40,7 @@ import { sha256Hex } from "./MeshSessionReplicaRollout.ts";
 import {
   makeMeshSessionReplicaService,
   type MeshSessionReplicaTransport,
+  type ReplicateCompletedTurnInput,
 } from "./MeshSessionReplicaService.ts";
 import { makeMeshSessionReplicaStore } from "./MeshSessionReplicaStore.ts";
 import { clearThreadOwnershipFenceCacheForTests } from "./MeshThreadOwnershipFence.ts";
@@ -1552,6 +1554,355 @@ describe("MeshWriterHandoffService (C2)", () => {
             });
             expect(aReceiptCmd2?.status).toBe("accepted");
             expect(aReceiptCmd2?.writerGeneration).toBe(2);
+          }),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "rejects mismatched stage and activate ack identity or generation before and after yield, and enforces retry safety",
+    () =>
+      Effect.gen(function* () {
+        clearThreadOwnershipFenceCacheForTests();
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-c2-ack-guards-" });
+        const dbPathA = path.join(root, "a.sqlite");
+        const dbPathB = path.join(root, "b.sqlite");
+        const codexHomeA = path.join(root, "codex-a");
+        const codexHomeB = path.join(root, "codex-b");
+        const rolloutPathA = path.join(codexHomeA, "sessions", "2026", "12", "14", rolloutFilename);
+        yield* fs.makeDirectory(path.dirname(rolloutPathA), { recursive: true });
+        yield* fs.writeFileString(rolloutPathA, makeRolloutContent());
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const scope = yield* Effect.scope;
+            const ctxA = yield* Layer.buildWithScope(
+              SqlitePersistence.layerFromPath(dbPathA).pipe(Layer.provide(NodeServices.layer)),
+              scope,
+            );
+            const ctxB = yield* Layer.buildWithScope(
+              SqlitePersistence.layerFromPath(dbPathB).pipe(Layer.provide(NodeServices.layer)),
+              scope,
+            );
+            const sqlA = Context.get(ctxA, SqlClient.SqlClient);
+            const sqlB = Context.get(ctxB, SqlClient.SqlClient);
+            const storeB = yield* makeMeshSessionReplicaStore({
+              rootDir: path.join(root, "rep-b"),
+              localEnvironmentId: envB,
+              localRole: "compute",
+              encryptionKey,
+            });
+            const senderA = yield* makeMeshSessionReplicaService({
+              rootDir: path.join(root, "rep-a"),
+              localEnvironmentId: envA,
+              transport: {
+                sendChunk: (_t, f) => storeB.receiveChunk(f),
+                sendT3History: (_t, r) => storeB.receiveT3History(r),
+              },
+            });
+            const svcB = yield* makeMeshWriterHandoffService({
+              localEnvironmentId: envB,
+              targetCodexHome: codexHomeB,
+              replicaReceiver: storeB,
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sqlB));
+
+            let stageAckMode: "bad_handoff" | "bad_thread" | "bad_generation" | "valid" =
+              "bad_handoff";
+            let activateAckMode:
+              | "bad_handoff"
+              | "bad_thread"
+              | "bad_source"
+              | "bad_target"
+              | "bad_generation"
+              | "valid" = "bad_handoff";
+            let activateCalls = 0;
+            let notifyCalls = 0;
+
+            const svcA = yield* makeMeshWriterHandoffService({
+              localEnvironmentId: envA,
+              targetCodexHome: codexHomeA,
+              replicaSender: senderA,
+              transport: {
+                stageTarget: (_t, req) =>
+                  svcB.stageHandoffTarget(req).pipe(
+                    Effect.map((ack) => {
+                      if (stageAckMode === "bad_handoff") {
+                        return { ...ack, handoffId: "wrong-handoff-id" as typeof ack.handoffId };
+                      }
+                      if (stageAckMode === "bad_thread") {
+                        return { ...ack, threadId: ThreadId.make("thread-wrong") };
+                      }
+                      if (stageAckMode === "bad_generation") {
+                        return { ...ack, writerGeneration: ack.writerGeneration + 1 };
+                      }
+                      return ack;
+                    }),
+                  ),
+                activateTarget: (_t, yr) =>
+                  Effect.sync(() => {
+                    activateCalls += 1;
+                  }).pipe(
+                    Effect.andThen(svcB.activateHandoffTarget(yr)),
+                    Effect.map((ack) => {
+                      if (activateAckMode === "bad_handoff") {
+                        return { ...ack, handoffId: "wrong-handoff-id" as typeof ack.handoffId };
+                      }
+                      if (activateAckMode === "bad_thread") {
+                        return { ...ack, threadId: ThreadId.make("thread-wrong") };
+                      }
+                      if (activateAckMode === "bad_source") {
+                        return { ...ack, sourceEnvironmentId: EnvironmentId.make("env-wrong-src") };
+                      }
+                      if (activateAckMode === "bad_target") {
+                        return { ...ack, targetEnvironmentId: EnvironmentId.make("env-wrong-tgt") };
+                      }
+                      if (activateAckMode === "bad_generation") {
+                        return { ...ack, writerGeneration: ack.writerGeneration + 1 };
+                      }
+                      return ack;
+                    }),
+                  ),
+                abortTarget: (_t, inp) => svcB.abortHandoffTarget(inp),
+                notifyHandoffComplete: () =>
+                  Effect.sync(() => {
+                    notifyCalls += 1;
+                  }),
+              },
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sqlA));
+
+            yield* seedEventsUpTo({ sql: sqlA, count: 4, threadId: threadShared });
+
+            const handoffInput = {
+              handoffId: "handoff-ack-guards-1",
+              threadId: threadShared,
+              projectId: projectB,
+              targetEnvironmentId: envB,
+              nativeThreadId: nativeIdShared,
+              rolloutFilePath: rolloutPathA,
+              candidates: makeCandidates(),
+              buildT3History: (seq: number) =>
+                Effect.succeed(
+                  makeT3History({
+                    sourceEnvironmentId: envA,
+                    eventSequence: seq,
+                    runOrdinal: 1,
+                    runId: RunId.make("run-ack-1"),
+                    commandReceipts: [],
+                  }),
+                ),
+            };
+
+            for (const mode of ["bad_handoff", "bad_thread", "bad_generation"] as const) {
+              stageAckMode = mode;
+              const res = yield* Effect.result(svcA.executePlannedHandoff(handoffInput));
+              expect(Result.isFailure(res)).toBe(true);
+              if (Result.isFailure(res)) {
+                expect(res.failure.stage).toBe("stage_target");
+                expect(res.failure.code).toBe("invalid_state");
+              }
+              expect((yield* svcA.getHandoffRecord(threadShared))?.state).toBe("target_staging");
+              expect(activateCalls).toBe(0);
+              expect(notifyCalls).toBe(0);
+            }
+
+            stageAckMode = "valid";
+
+            for (const mode of [
+              "bad_handoff",
+              "bad_thread",
+              "bad_source",
+              "bad_target",
+              "bad_generation",
+            ] as const) {
+              activateAckMode = mode;
+              const res = yield* Effect.result(svcA.executePlannedHandoff(handoffInput));
+              expect(Result.isFailure(res)).toBe(true);
+              if (Result.isFailure(res)) {
+                expect(res.failure.stage).toBe("activate");
+                expect(res.failure.code).toBe("invalid_state");
+              }
+              expect((yield* svcA.getHandoffRecord(threadShared))?.state).toBe("yielded");
+              expect(notifyCalls).toBe(0);
+            }
+
+            const wrongRetryId = yield* Effect.result(
+              svcA.executePlannedHandoff({
+                ...handoffInput,
+                handoffId: "handoff-other-id",
+              }),
+            );
+            expect(Result.isFailure(wrongRetryId)).toBe(true);
+            if (Result.isFailure(wrongRetryId)) {
+              expect(wrongRetryId.failure.code).toBe("invalid_state");
+            }
+
+            const wrongRetryTarget = yield* Effect.result(
+              svcA.executePlannedHandoff({
+                ...handoffInput,
+                targetEnvironmentId: EnvironmentId.make("env-node-c"),
+              }),
+            );
+            expect(Result.isFailure(wrongRetryTarget)).toBe(true);
+            if (Result.isFailure(wrongRetryTarget)) {
+              expect(wrongRetryTarget.failure.code).toBe("invalid_state");
+            }
+
+            const abortAfterYield = yield* Effect.result(
+              svcA.abortPlannedHandoff({
+                threadId: threadShared,
+                handoffId: handoffInput.handoffId,
+              }),
+            );
+            expect(Result.isFailure(abortAfterYield)).toBe(true);
+            if (Result.isFailure(abortAfterYield)) {
+              expect(abortAfterYield.failure.code).toBe("cannot_abort_after_yield");
+            }
+
+            const resumeWithBadAck = yield* Effect.result(svcA.resumePendingHandoffs());
+            expect(Result.isFailure(resumeWithBadAck)).toBe(true);
+            expect((yield* svcA.getHandoffRecord(threadShared))?.state).toBe("yielded");
+            expect(notifyCalls).toBe(0);
+
+            activateAckMode = "valid";
+            const completed = yield* svcA.executePlannedHandoff(handoffInput);
+            expect(completed.handoffId).toBe(handoffInput.handoffId);
+            expect(completed.alreadyActivated).toBe(true);
+            expect((yield* svcA.getHandoffRecord(threadShared))?.state).toBe("completed");
+            expect(notifyCalls).toBe(1);
+          }),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "resolves targetCodexHome dynamically at runtime with priority over static config and forwards rolloutSnapshot on pre and tail replication",
+    () =>
+      Effect.gen(function* () {
+        clearThreadOwnershipFenceCacheForTests();
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-c2-dynamic-home-snap-" });
+        const dbPathA = path.join(root, "a.sqlite");
+        const dbPathB = path.join(root, "b.sqlite");
+        const staticCodexHomeB = path.join(root, "codex-b-static");
+        const dynamicCodexHomeB = path.join(root, "codex-b-dynamic");
+        const missingRolloutPathA = path.join(root, "nonexistent", rolloutFilename);
+        const snapshotBytes = new TextEncoder().encode(makeRolloutContent());
+        const rolloutSnapshot: NonNullable<ReplicateCompletedTurnInput["rolloutSnapshot"]> = {
+          rolloutFile: RolloutFileName.make(rolloutFilename),
+          bytes: snapshotBytes,
+        };
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const scope = yield* Effect.scope;
+            const ctxA = yield* Layer.buildWithScope(
+              SqlitePersistence.layerFromPath(dbPathA).pipe(Layer.provide(NodeServices.layer)),
+              scope,
+            );
+            const ctxB = yield* Layer.buildWithScope(
+              SqlitePersistence.layerFromPath(dbPathB).pipe(Layer.provide(NodeServices.layer)),
+              scope,
+            );
+            const sqlA = Context.get(ctxA, SqlClient.SqlClient);
+            const sqlB = Context.get(ctxB, SqlClient.SqlClient);
+            const storeB = yield* makeMeshSessionReplicaStore({
+              rootDir: path.join(root, "rep-b"),
+              localEnvironmentId: envB,
+              localRole: "compute",
+              encryptionKey,
+            });
+            const senderA = yield* makeMeshSessionReplicaService({
+              rootDir: path.join(root, "rep-a"),
+              localEnvironmentId: envA,
+              transport: {
+                sendChunk: (_t, f) => storeB.receiveChunk(f),
+                sendT3History: (_t, r) => storeB.receiveT3History(r),
+              },
+            });
+
+            const forwardedSnapshots: Array<ReplicateCompletedTurnInput["rolloutSnapshot"]> = [];
+            let resolvedHome: string | undefined = undefined;
+
+            const svcB = yield* makeMeshWriterHandoffService({
+              localEnvironmentId: envB,
+              resolveTargetCodexHome: Effect.sync(() => resolvedHome),
+              replicaReceiver: storeB,
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sqlB));
+
+            const svcA = yield* makeMeshWriterHandoffService({
+              localEnvironmentId: envA,
+              replicaSender: {
+                replicateCompletedTurn: (inp) =>
+                  Effect.sync(() => {
+                    forwardedSnapshots.push(inp.rolloutSnapshot);
+                  }).pipe(Effect.andThen(senderA.replicateCompletedTurn(inp))),
+              },
+              transport: {
+                stageTarget: (_t, req) => svcB.stageHandoffTarget(req),
+                activateTarget: (_t, yr) => svcB.activateHandoffTarget(yr),
+                abortTarget: (_t, inp) => svcB.abortHandoffTarget(inp),
+              },
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sqlA));
+
+            yield* seedEventsUpTo({ sql: sqlA, count: 4, threadId: threadShared });
+
+            const handoffInput = {
+              handoffId: "handoff-dynamic-home-1",
+              threadId: threadShared,
+              projectId: projectB,
+              targetEnvironmentId: envB,
+              nativeThreadId: nativeIdShared,
+              rolloutFilePath: missingRolloutPathA,
+              rolloutSnapshot,
+              candidates: makeCandidates(),
+              buildT3History: (seq: number) =>
+                Effect.succeed(
+                  makeT3History({
+                    sourceEnvironmentId: envA,
+                    eventSequence: seq,
+                    runOrdinal: 1,
+                    runId: RunId.make("run-dyn-1"),
+                    commandReceipts: [],
+                  }),
+                ),
+            };
+
+            const missingHomeRes = yield* Effect.result(svcA.executePlannedHandoff(handoffInput));
+            expect(Result.isFailure(missingHomeRes)).toBe(true);
+            if (Result.isFailure(missingHomeRes)) {
+              expect(missingHomeRes.failure.stage).toBe("stage_target");
+              expect(missingHomeRes.failure.code).toBe("replica_failed");
+            }
+            expect(forwardedSnapshots).toHaveLength(2);
+            expect(forwardedSnapshots[0]).toBe(rolloutSnapshot);
+            expect(forwardedSnapshots[1]).toBe(rolloutSnapshot);
+
+            resolvedHome = dynamicCodexHomeB;
+            const svcBWithStaticFallback = yield* makeMeshWriterHandoffService({
+              localEnvironmentId: envB,
+              targetCodexHome: staticCodexHomeB,
+              resolveTargetCodexHome: Effect.sync(() => resolvedHome),
+              replicaReceiver: storeB,
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sqlB));
+            const svcAWithFallbackTarget = yield* makeMeshWriterHandoffService({
+              localEnvironmentId: envA,
+              replicaSender: senderA,
+              transport: {
+                stageTarget: (_t, req) => svcBWithStaticFallback.stageHandoffTarget(req),
+                activateTarget: (_t, yr) => svcBWithStaticFallback.activateHandoffTarget(yr),
+                abortTarget: (_t, inp) => svcBWithStaticFallback.abortHandoffTarget(inp),
+              },
+            }).pipe(Effect.provideService(SqlClient.SqlClient, sqlA));
+
+            const completed = yield* svcAWithFallbackTarget.executePlannedHandoff(handoffInput);
+            expect(completed.handoffId).toBe(handoffInput.handoffId);
+            const bRecord = yield* svcBWithStaticFallback.getHandoffRecord(threadShared);
+            expect(bRecord?.nativeRolloutPath?.startsWith(dynamicCodexHomeB)).toBe(true);
+            expect(yield* fs.exists(bRecord!.nativeRolloutPath!)).toBe(true);
+            expect(yield* fs.exists(staticCodexHomeB)).toBe(false);
           }),
         );
       }).pipe(Effect.provide(NodeServices.layer)),

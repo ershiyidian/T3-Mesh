@@ -31,6 +31,8 @@ import * as Continuation from "./MeshContinuationService.ts";
 import { isKnownNodeRevoked } from "./MeshKnownNodeStore.ts";
 import { homeQaRecordToThreadProjection, readOriginHomeQaThread } from "./MeshOfflineQa.ts";
 
+import { MeshPlannedHandoff } from "./MeshPlannedHandoff.ts";
+
 const authorize = Effect.all(
   [
     requireEnvironmentScope(AuthAccessWriteScope),
@@ -44,6 +46,7 @@ export const layer = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "meshContinuation",
   Effect.fnUntraced(function* (handlers) {
+    const planned = yield* Effect.serviceOption(MeshPlannedHandoff);
     const continuation = yield* Continuation.MeshContinuationService;
     const backups = yield* Backups.MeshCheckpointBackups;
     const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
@@ -116,6 +119,34 @@ export const layer = HttpApiBuilder.group(
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* authorize;
           yield* backups.discard(args.payload.id);
+        }),
+      )
+      .handle(
+        "executePlannedHandoff",
+        Effect.fn("environment.mesh.executePlannedHandoff")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.name);
+          yield* authorize;
+          if (Option.isNone(planned))
+            return yield* new MeshContinuationError({ message: "Planned handoff is unavailable." });
+          return yield* startup
+            .enqueueCommand(planned.value.execute(args.payload))
+            .pipe(
+              Effect.mapError((cause) => new MeshContinuationError({ message: cause.message })),
+            );
+        }),
+      )
+      .handle(
+        "abortPlannedHandoff",
+        Effect.fn("environment.mesh.abortPlannedHandoff")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.name);
+          yield* authorize;
+          if (Option.isNone(planned))
+            return yield* new MeshContinuationError({ message: "Planned handoff is unavailable." });
+          return yield* startup
+            .enqueueCommand(planned.value.abort(args.payload))
+            .pipe(
+              Effect.mapError((cause) => new MeshContinuationError({ message: cause.message })),
+            );
         }),
       )
       .handle(

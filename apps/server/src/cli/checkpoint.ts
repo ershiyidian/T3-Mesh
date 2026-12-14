@@ -7,6 +7,7 @@ import {
   MeshContinuationError,
   ProjectId,
   ThreadId,
+  TrimmedNonEmptyString,
 } from "@t3tools/contracts";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
@@ -163,6 +164,52 @@ const discardBackupCommand = Command.make("discard-backup", {
   ),
 );
 
+const handoffCommand = Command.make("handoff", {
+  threadId: Argument.String("thread-id").pipe(Argument.withSchema(ThreadId)),
+  targetEnvironmentId: Argument.String("target-environment-id").pipe(
+    Argument.withSchema(EnvironmentId),
+  ),
+  targetProjectId: Argument.String("target-project-id").pipe(Argument.withSchema(ProjectId)),
+  handoffId: Argument.String("handoff-id").pipe(Argument.withSchema(TrimmedNonEmptyString)),
+  baseDir: baseDirFlag,
+}).pipe(
+  Command.withDescription("Hand off a thread's writer ownership to another linked node."),
+  Command.withHandler((flags) =>
+    print(
+      withServer(flags, (api) =>
+        api.executePlannedHandoff({
+          headers: {},
+          payload: {
+            threadId: flags.threadId,
+            targetEnvironmentId: flags.targetEnvironmentId,
+            targetProjectId: flags.targetProjectId,
+            handoffId: flags.handoffId,
+          },
+        }),
+      ),
+    ),
+  ),
+);
+
+const abortHandoffCommand = Command.make("abort-handoff", {
+  threadId: Argument.String("thread-id").pipe(Argument.withSchema(ThreadId)),
+  handoffId: Argument.String("handoff-id").pipe(Argument.withSchema(TrimmedNonEmptyString)),
+  baseDir: baseDirFlag,
+}).pipe(
+  Command.withDescription("Abort an in-progress planned handoff for a thread."),
+  Command.withHandler((flags) =>
+    withServer(flags, (api) =>
+      api.abortPlannedHandoff({
+        headers: {},
+        payload: {
+          threadId: flags.threadId,
+          handoffId: flags.handoffId,
+        },
+      }),
+    ),
+  ),
+);
+
 export const checkpointCommand = Command.make("checkpoint").pipe(
   Command.withDescription("Move completed Codex checkpoints between T3 Mesh nodes."),
   Command.withSubcommands([
@@ -173,5 +220,7 @@ export const checkpointCommand = Command.make("checkpoint").pipe(
     listBackupsCommand,
     restoreBackupCommand,
     discardBackupCommand,
+    handoffCommand,
+    abortHandoffCommand,
   ]),
 );

@@ -3,6 +3,7 @@ import type {
   MeshCheckpointBackupRestoreInput,
   MeshCheckpointBackupTarget,
   MeshOfflineThreadForkInput,
+  ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
@@ -14,6 +15,18 @@ import { executeConnectedEnvironmentHttpRequest } from "./environmentHttpAuth.ts
 import { createEnvironmentCommand, createEnvironmentQueryAtomFamily } from "./runtime.ts";
 
 const metadataTimeoutMs = 8_000;
+
+export interface MeshPlannedHandoffExecuteInput {
+  readonly threadId: ThreadId;
+  readonly targetEnvironmentId: EnvironmentId;
+  readonly targetProjectId: ProjectId;
+  readonly handoffId: string;
+}
+
+export interface MeshPlannedHandoffAbortInput {
+  readonly threadId: ThreadId;
+  readonly handoffId: string;
+}
 
 export function createMeshCheckpointEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | HttpClient.HttpClient | R, E>,
@@ -74,9 +87,7 @@ export function createMeshCheckpointEnvironmentAtoms<R, E>(
                 MeshContinuationError: (error) => Effect.succeed(Result.fail(error)),
               }),
             ),
-        }).pipe(
-          Effect.flatMap(Effect.fromResult),
-        ),
+        }).pipe(Effect.flatMap(Effect.fromResult)),
     }),
     discard: createEnvironmentCommand(runtime, {
       label: "environment-data:checkpoint:discard",
@@ -106,10 +117,52 @@ export function createMeshCheckpointEnvironmentAtoms<R, E>(
             ),
         }).pipe(Effect.flatMap(Effect.fromResult)),
     }),
+    executePlannedHandoff: createEnvironmentCommand(runtime, {
+      label: "environment-data:checkpoint:execute-planned-handoff",
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.threadId, input.handoffId]),
+      },
+      execute: (payload: MeshPlannedHandoffExecuteInput) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "meshContinuation",
+          method: "POST",
+          url: (urls) => urls.executePlannedHandoff(),
+          timeoutMs: 180_000,
+          request: ({ client, headers }) =>
+            client.executePlannedHandoff({ headers, payload }).pipe(
+              Effect.map(Result.succeed),
+              Effect.catchTags({
+                MeshContinuationError: (error) => Effect.succeed(Result.fail(error)),
+              }),
+            ),
+        }).pipe(Effect.flatMap(Effect.fromResult)),
+    }),
+    abortPlannedHandoff: createEnvironmentCommand(runtime, {
+      label: "environment-data:checkpoint:abort-planned-handoff",
+      execute: (payload: MeshPlannedHandoffAbortInput) =>
+        executeConnectedEnvironmentHttpRequest({
+          group: "meshContinuation",
+          method: "POST",
+          url: (urls) => urls.abortPlannedHandoff(),
+          timeoutMs: 30_000,
+          request: ({ client, headers }) =>
+            client.abortPlannedHandoff({ headers, payload }).pipe(
+              Effect.map(Result.succeed),
+              Effect.catchTags({
+                MeshContinuationError: (error) => Effect.succeed(Result.fail(error)),
+              }),
+            ),
+        }).pipe(Effect.flatMap(Effect.fromResult)),
+    }),
     replicatedThread: createEnvironmentQueryAtomFamily(runtime, {
       label: "environment-data:checkpoint:replicated-thread",
       staleTimeMs: 5_000,
-      execute: (input: { readonly originEnvironmentId: EnvironmentId; readonly threadId: ThreadId }) =>
+      execute: (input: {
+        readonly originEnvironmentId: EnvironmentId;
+        readonly threadId: ThreadId;
+      }) =>
         executeConnectedEnvironmentHttpRequest({
           group: "meshContinuation",
           method: "GET",

@@ -1,3 +1,9 @@
+import {
+  readThreadAliasInTransaction,
+  upsertThreadAliasInTransaction,
+  applyWriterHandoffToThreadAlias,
+} from "./MeshThreadAliasStore.ts";
+import { deriveLegacyLogicalThreadId } from "./MeshHomeQaArchive.ts";
 import * as ApplicationEvents from "../persistence/OrchestrationEventStore.ts";
 import * as Projections from "../orchestration-v2/ProjectionStore.ts";
 import * as Stream from "effect/Stream";
@@ -106,6 +112,12 @@ export class MeshWriterHandoffError extends Schema.TaggedError<MeshWriterHandoff
 }
 
 export const StageHandoffTargetRequest = Schema.Struct({
+  lineage: Schema.optionalKey(
+    Schema.Struct({
+      originEnvironmentId: EnvironmentId,
+      legacyEnvironmentIds: Schema.Array(EnvironmentId),
+    }),
+  ),
   handoffId: TrimmedNonEmptyString,
   threadId: ThreadId,
   projectId: ProjectId,
@@ -162,6 +174,8 @@ export interface ReplicaReceiverPort {
     readonly sourceEnvironmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly targetCodexHome: string;
+    readonly expectedNativeId?: string;
+    readonly expectedBoundary?: ReplicaBoundary;
   }) => Effect.Effect<RecoveredReplicaResult, MeshSessionReplicaError>;
 }
 
@@ -191,6 +205,7 @@ export interface MeshWriterHandoffTransport {
 export interface MeshWriterHandoffServiceConfig {
   readonly localEnvironmentId: EnvironmentId;
   readonly targetCodexHome?: string;
+  readonly resolveTargetCodexHome?: Effect.Effect<string | undefined>;
   readonly replicaSender?: ReplicaSenderPort;
   readonly replicaReceiver?: ReplicaReceiverPort;
   readonly transport?: MeshWriterHandoffTransport;
@@ -199,6 +214,7 @@ export interface MeshWriterHandoffServiceConfig {
   ) => Effect.Effect<boolean, MeshWriterHandoffError>;
   readonly verifyWorkspaceBindings?: (
     bindings: ReplicaT3HistoryRecord["workspaceBindings"],
+    targetProjectId: ProjectId,
   ) => Effect.Effect<boolean, MeshWriterHandoffError>;
   readonly onStageReached?: (
     stage: HandoffFaultStage,
@@ -213,6 +229,7 @@ export interface PlannedHandoffExecutionInput {
   readonly targetEnvironmentId: EnvironmentId;
   readonly nativeThreadId: NativeThreadId;
   readonly rolloutFilePath: string;
+  readonly rolloutSnapshot?: ReplicateCompletedTurnInput["rolloutSnapshot"];
   readonly buildT3History: (
     latestEventSequence: number,
   ) => Effect.Effect<ReplicaT3HistoryRecord, MeshWriterHandoffError>;
@@ -458,6 +475,27 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
       });
     }
 
+    const lineage = request.lineage;
+    const logicalId = deriveLegacyLogicalThreadId(
+      lineage?.originEnvironmentId ?? request.sourceEnvironmentId,
+      request.threadId,
+    );
+    const localAlias = yield* readThreadAliasInTransaction(sql, request.threadId).pipe(
+      Effect.mapError(mapSqlError("stage_target", request.threadId)),
+    );
+    if (
+      (localAlias && (localAlias.conflicted || localAlias.logicalThreadId !== logicalId)) ||
+      (lineage &&
+        (!lineage.legacyEnvironmentIds.includes(request.sourceEnvironmentId) ||
+          !lineage.legacyEnvironmentIds.includes(lineage.originEnvironmentId)))
+    ) {
+      return yield* new MeshWriterHandoffError({
+        stage: "stage_target",
+        code: "invalid_state",
+        reason: "Thread lineage conflicts with target history.",
+        threadId: request.threadId,
+      });
+    }
     const existing = yield* readWriterHandoffInTransaction(sql, request.threadId).pipe(
       Effect.mapError(mapSqlError("stage_target", request.threadId, request.handoffId)),
     );
@@ -513,7 +551,19 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
       }
     }
 
-    if (config.replicaReceiver === undefined || config.targetCodexHome === undefined) {
+    const resolvedTargetCodexHome =
+      config.resolveTargetCodexHome !== undefined
+        ? yield* config.resolveTargetCodexHome
+        : undefined;
+    const targetCodexHome =
+      resolvedTargetCodexHome !== undefined && resolvedTargetCodexHome.trim().length > 0
+        ? resolvedTargetCodexHome
+        : config.targetCodexHome;
+    if (
+      config.replicaReceiver === undefined ||
+      targetCodexHome === undefined ||
+      targetCodexHome.trim().length === 0
+    ) {
       return yield* new MeshWriterHandoffError({
         stage: "stage_target",
         code: "replica_failed",
@@ -552,7 +602,10 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
       });
     }
     if (config.verifyWorkspaceBindings !== undefined) {
-      const bindingsOk = yield* config.verifyWorkspaceBindings(request.t3History.workspaceBindings);
+      const bindingsOk = yield* config.verifyWorkspaceBindings(
+        request.t3History.workspaceBindings,
+        request.projectId,
+      );
       if (!bindingsOk) {
         return yield* new MeshWriterHandoffError({
           stage: "stage_target",
@@ -568,7 +621,9 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
       .recoverReplica({
         sourceEnvironmentId: request.sourceEnvironmentId,
         threadId: request.threadId,
-        targetCodexHome: config.targetCodexHome,
+        targetCodexHome,
+        expectedNativeId: provider.payload.nativeThreadRef.nativeId,
+        expectedBoundary: request.boundary,
       })
       .pipe(Effect.mapError(mapReplicaError("stage_target", request.threadId, request.handoffId)));
 
@@ -642,6 +697,35 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
             yieldedAt: null,
             activatedAt: null,
           };
+          if (lineage) {
+            const prior = yield* readThreadAliasInTransaction(sql, request.threadId);
+            if (
+              prior &&
+              (prior.logicalThreadId !== logicalId ||
+                prior.conflicted ||
+                prior.writerGeneration >= request.writerGeneration)
+            ) {
+              return yield* new MeshWriterHandoffError({
+                stage: "stage_target",
+                code: "invalid_state",
+                reason: "Thread lineage changed during staging.",
+                threadId: request.threadId,
+              });
+            }
+            const stagedAlias = applyWriterHandoffToThreadAlias(prior, stagedRecord);
+            yield* upsertThreadAliasInTransaction(sql, {
+              ...stagedAlias,
+              logicalThreadId: logicalId,
+              originEnvironmentId: lineage.originEnvironmentId,
+              legacyRefs: [
+                ...stagedAlias.legacyRefs,
+                ...lineage.legacyEnvironmentIds.map((environmentId) => ({
+                  environmentId,
+                  threadId: request.threadId,
+                })),
+              ],
+            });
+          }
           yield* upsertWriterHandoffInTransaction(sql, stagedRecord);
           yield* sql`UPDATE mesh_writer_handoffs SET staged_project_id = ${request.projectId} WHERE thread_id = ${request.threadId}`;
           return snapshotSeq;
@@ -945,6 +1029,24 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
         yieldRecord.targetEnvironmentId,
         yieldRecord,
       );
+      if (
+        ack.activated !== true ||
+        ack.handoffId !== yieldRecord.handoffId ||
+        ack.threadId !== yieldRecord.threadId ||
+        ack.sourceEnvironmentId !== yieldRecord.sourceEnvironmentId ||
+        ack.targetEnvironmentId !== yieldRecord.targetEnvironmentId ||
+        ack.writerGeneration !== yieldRecord.writerGeneration ||
+        !Number.isInteger(ack.targetSnapshotSequence) ||
+        ack.targetSnapshotSequence < 0
+      ) {
+        return yield* new MeshWriterHandoffError({
+          stage: "activate",
+          code: "invalid_state",
+          reason: "Activate acknowledgment does not match yield proof identity or generation.",
+          threadId: yieldRecord.threadId,
+          handoffId: yieldRecord.handoffId,
+        });
+      }
       const now = yield* Clock.currentTimeMillis;
       yield* sql
         .withTransaction(
@@ -1009,7 +1111,10 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
 
       if (existing !== null && existing.role === "source") {
         if (existing.state === "completed") {
-          if (input.handoffId === undefined || existing.handoffId === input.handoffId) {
+          if (
+            (input.handoffId === undefined || existing.handoffId === input.handoffId) &&
+            existing.targetEnvironmentId === input.targetEnvironmentId
+          ) {
             return {
               handoffId: existing.handoffId,
               threadId: existing.threadId,
@@ -1030,6 +1135,18 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
           });
         }
         if (existing.state === "yielded") {
+          if (
+            (input.handoffId !== undefined && existing.handoffId !== input.handoffId) ||
+            existing.targetEnvironmentId !== input.targetEnvironmentId
+          ) {
+            return yield* new MeshWriterHandoffError({
+              stage: "activate",
+              code: "invalid_state",
+              reason: "Yielded handoff does not match retry target or handoff identity.",
+              threadId: input.threadId,
+              handoffId: existing.handoffId,
+            });
+          }
           if (existing.yieldProof === null) {
             return yield* new MeshWriterHandoffError({
               stage: "activate",
@@ -1121,6 +1238,9 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
             threadId: input.threadId,
             nativeThreadId: input.nativeThreadId,
             rolloutFilePath: input.rolloutFilePath,
+            ...(input.rolloutSnapshot === undefined
+              ? {}
+              : { rolloutSnapshot: input.rolloutSnapshot }),
             runStatus: "completed",
             t3History: preHistory,
             candidates: input.candidates,
@@ -1234,6 +1354,9 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
             threadId: input.threadId,
             nativeThreadId: input.nativeThreadId,
             rolloutFilePath: input.rolloutFilePath,
+            ...(input.rolloutSnapshot === undefined
+              ? {}
+              : { rolloutSnapshot: input.rolloutSnapshot }),
             runStatus: "completed",
             t3History: tailHistory,
             candidates: input.candidates,
@@ -1290,7 +1413,26 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
         const receipts = yield* loadLocalReceiptsInTransaction(input.threadId).pipe(
           Effect.mapError(mapSqlError("stage_target", input.threadId, handoffId)),
         );
+        const alias = yield* readThreadAliasInTransaction(sql, input.threadId).pipe(
+          Effect.mapError(mapSqlError("stage_target", input.threadId)),
+        );
+        if (
+          !alias ||
+          alias.conflicted ||
+          alias.writerRef?.environmentId !== config.localEnvironmentId
+        ) {
+          return yield* new MeshWriterHandoffError({
+            stage: "stage_target",
+            code: "invalid_state",
+            reason: "No unique source writer for handoff.",
+            threadId: input.threadId,
+          });
+        }
         const stageAck = yield* config.transport.stageTarget(input.targetEnvironmentId, {
+          lineage: {
+            originEnvironmentId: alias.originEnvironmentId,
+            legacyEnvironmentIds: alias.legacyRefs.map((ref) => ref.environmentId),
+          },
           handoffId,
           threadId: input.threadId,
           projectId: input.projectId,
@@ -1308,6 +1450,22 @@ export const makeMeshWriterHandoffService = Effect.fn("MeshWriterHandoffService.
           },
           commandReceipts: receipts,
         });
+        if (
+          stageAck.staged !== true ||
+          stageAck.handoffId !== handoffId ||
+          stageAck.threadId !== input.threadId ||
+          stageAck.writerGeneration !== record.writerGeneration ||
+          !Number.isInteger(stageAck.targetSnapshotSequence) ||
+          stageAck.targetSnapshotSequence < 0
+        ) {
+          return yield* new MeshWriterHandoffError({
+            stage: "stage_target",
+            code: "invalid_state",
+            reason: "Stage acknowledgment does not match handoff identity or generation.",
+            threadId: input.threadId,
+            handoffId,
+          });
+        }
         yield* fireStageHook("after_target_stage", handoffId, input.threadId);
 
         const yieldTs = yield* Clock.currentTimeMillis;
