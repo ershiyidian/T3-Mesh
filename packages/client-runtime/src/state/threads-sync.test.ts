@@ -2612,4 +2612,62 @@ describe("EnvironmentThreads", () => {
       expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE + 4);
     }),
   );
+
+  it.effect(
+    "accepts a lower-sequence snapshot after a writer switch and applies subsequent lower-sequence events",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          cached: BASE_PROJECTION,
+        });
+        yield* Queue.offer(harness.inputs, titleUpdated("Old writer title", 10));
+        yield* Queue.offer(harness.inputs, synchronized());
+        const beforeSwitch = yield* awaitThreadState(
+          harness.observed,
+          (value) =>
+            value.status === "live" &&
+            value.sequence === 10 &&
+            Option.getOrNull(value.data)?.thread.title === "Old writer title",
+        );
+        expect(beforeSwitch.sequence).toBe(10);
+
+        const switchedProjection = {
+          ...BASE_PROJECTION,
+          thread: {
+            ...BASE_PROJECTION.thread,
+            title: "New writer snapshot",
+          },
+        };
+        yield* Queue.offerAll(harness.inputs, [
+          {
+            kind: "snapshot",
+            snapshotSequence: 2,
+            projection: switchedProjection,
+          },
+          titleUpdated("New writer follow-up", 3),
+          synchronized(),
+        ]);
+
+        const afterSwitch = yield* awaitThreadState(
+          harness.observed,
+          (value) =>
+            value.status === "live" &&
+            value.sequence === 3 &&
+            Option.getOrNull(value.data)?.thread.title === "New writer follow-up",
+        );
+        expect(Option.getOrThrow(afterSwitch.data).thread.title).toBe("New writer follow-up");
+
+        yield* TestClock.adjust("500 millis");
+        const saved = yield* Ref.get(harness.savedThreads);
+        expect(saved.at(-1)?.snapshotSequence).toBe(3);
+        expect(saved.at(-1)?.projection.thread.title).toBe("New writer follow-up");
+
+        yield* harness.replaceSession;
+        yield* SubscriptionRef.changes(harness.subscriptionCount).pipe(
+          Stream.filter((count) => count >= 2),
+          Stream.runHead,
+        );
+        expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(3);
+      }),
+  );
 });

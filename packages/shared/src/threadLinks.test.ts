@@ -9,6 +9,8 @@ import {
   guessThreadLinkRef,
   hostedThreadLink,
   parseThreadLinkHref,
+  resolveThreadLinkHref,
+  resolveThreadLinkRef,
   threadLinkCandidates,
   threadLinkRefs,
 } from "./threadLinks.ts";
@@ -296,5 +298,124 @@ describe("hosted thread links", () => {
         expected === undefined ? [] : [ref("there", "t1")],
       );
     }
+  });
+});
+
+describe("cluster logical thread link resolution", () => {
+  const clusterId = EnvironmentId.make("cluster-alpha");
+  const nodeA = EnvironmentId.make("node-a");
+  const nodeB = EnvironmentId.make("node-b");
+  const nodeC = EnvironmentId.make("node-c");
+  const canonicalA = ref("cluster-alpha", "chat-1");
+  const canonicalB = ref("cluster-alpha", "node-b:chat-1");
+  const canonicalEncoded = ref("cluster-alpha", "logical-provider-1");
+  const aliases = new Map<string, ScopedThreadRef>([
+    [`${nodeA}\u0000chat-1`, canonicalA],
+    [`${nodeB}\u0000chat-1`, canonicalB],
+    [`${nodeA}\u0000provider:1`, canonicalEncoded],
+  ]);
+  const resolveAlias = (candidate: ScopedThreadRef): ScopedThreadRef | null =>
+    aliases.get(`${candidate.environmentId}\u0000${candidate.threadId}`) ?? null;
+
+  it("maps legacy v2 and hosted links from colliding origins to distinct logical cluster refs", () => {
+    const knownRefs = [canonicalA, canonicalB, ref("node-a", "chat-1"), ref("node-b", "chat-1")];
+    expect(
+      resolveThreadLinkHref("t3-thread://v2/node-a/chat-1", { knownRefs, resolveAlias }),
+    ).toEqual(canonicalA);
+    expect(
+      resolveThreadLinkHref("t3-thread://v2/node-b/chat-1", { knownRefs, resolveAlias }),
+    ).toEqual(canonicalB);
+    expect(
+      resolveThreadLinkHref("https://app.t3.codes/threads/node-a/chat-1", {
+        knownRefs,
+        resolveAlias,
+      }),
+    ).toEqual(canonicalA);
+    expect(
+      resolveThreadLinkHref("https://app.t3.codes/threads/node-b/chat-1", {
+        knownRefs,
+        resolveAlias,
+      }),
+    ).toEqual(canonicalB);
+    expect(
+      resolveThreadLinkHref("https://app.t3.codes/threads/cluster-alpha/node-b%3Achat-1", {
+        knownRefs,
+        resolveAlias,
+      }),
+    ).toEqual(canonicalB);
+  });
+
+  it("never rewrites an unmapped legacy v2 or hosted link onto another origin or cluster ref", () => {
+    const knownRefs = [canonicalA, canonicalB];
+    expect(
+      resolveThreadLinkHref("t3-thread://v2/node-c/chat-1", { knownRefs, resolveAlias }),
+    ).toBeNull();
+    expect(
+      resolveThreadLinkHref("https://app.t3.codes/threads/node-c/chat-1", {
+        knownRefs,
+        resolveAlias,
+      }),
+    ).toBeNull();
+    expect(resolveThreadLinkHref("t3-thread://v2/node-c/chat-1", { resolveAlias })).toEqual(
+      ref("node-c", "chat-1"),
+    );
+  });
+
+  it("resolves percent-encoded legacy links through decoded aliases", () => {
+    expect(
+      resolveThreadLinkHref("t3-thread://v2/node-a/provider%3A1", {
+        knownRefs: [canonicalEncoded],
+        resolveAlias,
+      }),
+    ).toEqual(canonicalEncoded);
+    expect(resolveThreadLinkHref("t3-thread://v2/node-a/provider%3A1", { resolveAlias })).toEqual(
+      canonicalEncoded,
+    );
+    expect(threadLinkCandidates(ref("node-a", "provider%3A1"), local, resolveAlias)).toEqual([
+      ref("node-a", "provider%3A1"),
+      canonicalEncoded,
+    ]);
+  });
+
+  it("deduplicates alias and canonical refs for unique v1 links while rejecting colliding v1 origins", () => {
+    const uniqueRefs = [canonicalA, ref("node-a", "chat-1")];
+    expect(
+      resolveThreadLinkRef(v1("chat-1"), {
+        messageEnvironmentId: nodeC,
+        knownRefs: uniqueRefs,
+        resolveAlias,
+      }),
+    ).toEqual(canonicalA);
+
+    const collidingRefs = [
+      canonicalA,
+      canonicalB,
+      ref("node-a", "chat-1"),
+      ref("node-b", "chat-1"),
+    ];
+    expect(
+      resolveThreadLinkRef(v1("chat-1"), {
+        messageEnvironmentId: nodeC,
+        knownRefs: collidingRefs,
+        resolveAlias,
+      }),
+    ).toBeNull();
+    expect(
+      resolveThreadLinkRef(v1("chat-1"), {
+        messageEnvironmentId: nodeB,
+        knownRefs: collidingRefs,
+        resolveAlias,
+      }),
+    ).toEqual(canonicalB);
+  });
+
+  it("resolves markdown threadLinkRefs through cluster aliases while keeping standalone behavior intact", () => {
+    const markdown =
+      "<t3-thread://v2/node-a/chat-1> and https://app.t3.codes/threads/node-b/chat-1";
+    expect(threadLinkRefs(markdown, clusterId, resolveAlias)).toEqual([canonicalA, canonicalB]);
+    expect(threadLinkRefs(markdown, local)).toEqual([
+      ref("node-a", "chat-1"),
+      ref("node-b", "chat-1"),
+    ]);
   });
 });

@@ -39,6 +39,17 @@ export interface ThreadLink {
   readonly threadId: ThreadId;
 }
 
+export type ThreadLinkAliasResolver = (ref: ScopedThreadRef) => ScopedThreadRef | null | undefined;
+
+export interface ResolveThreadLinkOptions {
+  readonly messageEnvironmentId?: EnvironmentId | null;
+  readonly knownRefs?: ReadonlyArray<ScopedThreadRef>;
+  readonly resolveAlias?: ThreadLinkAliasResolver;
+}
+
+const scopedThreadRefKey = (ref: ScopedThreadRef): string =>
+  `${ref.environmentId}\u0000${ref.threadId}`;
+
 // Escapes even URL-safe punctuation, so a sentence's closing period never reads as part of an id.
 const hostedSegment = (id: string) =>
   encodeURIComponent(id).replace(
@@ -98,30 +109,103 @@ function percentDecodedThreadLinkId(threadId: ThreadId): ThreadId | null {
 export function threadLinkCandidates(
   link: ThreadLink,
   messageEnvironmentId: EnvironmentId,
+  resolveAlias?: ThreadLinkAliasResolver,
 ): ReadonlyArray<ScopedThreadRef> {
   const environmentId = link.environmentId ?? messageEnvironmentId;
   const decodedId = percentDecodedThreadLinkId(link.threadId);
-  const written = { environmentId, threadId: link.threadId };
-  return decodedId === null ? [written] : [written, { environmentId, threadId: decodedId }];
+  const written: ScopedThreadRef = { environmentId, threadId: link.threadId };
+  const raw = decodedId === null ? [written] : [written, { environmentId, threadId: decodedId }];
+  if (resolveAlias === undefined) return raw;
+  const candidates = new Map<string, ScopedThreadRef>();
+  for (const ref of raw) {
+    const resolved = resolveAlias(ref) ?? ref;
+    candidates.set(scopedThreadRefKey(resolved), resolved);
+  }
+  return [...candidates.values()];
 }
 
 /** A v1 link its message's environment lacks opens a unique match elsewhere; a v2 link never does. */
 export function guessThreadLinkRef(
   link: ThreadLink,
   refs: ReadonlyArray<ScopedThreadRef>,
+  resolveAlias?: ThreadLinkAliasResolver,
 ): ScopedThreadRef | null {
   if (link.environmentId !== null) return null;
   const decodedId = percentDecodedThreadLinkId(link.threadId);
   for (const threadId of decodedId === null ? [link.threadId] : [link.threadId, decodedId]) {
     let match: ScopedThreadRef | null = null;
+    let matchKey: string | null = null;
     for (const ref of refs) {
       if (ref.threadId !== threadId) continue;
-      if (match !== null) return null;
-      match = ref;
+      const resolved = resolveAlias?.(ref) ?? ref;
+      const resolvedKey = scopedThreadRefKey(resolved);
+      if (matchKey !== null && matchKey !== resolvedKey) return null;
+      match = resolved;
+      matchKey = resolvedKey;
     }
     if (match !== null) return match;
   }
   return null;
+}
+
+function resolveScopedCandidates(
+  link: ThreadLink,
+  environmentId: EnvironmentId,
+  resolveAlias?: ThreadLinkAliasResolver,
+  knownByKey?: ReadonlyMap<string, ScopedThreadRef>,
+): ScopedThreadRef | null {
+  const decodedId = percentDecodedThreadLinkId(link.threadId);
+  const written: ScopedThreadRef = { environmentId, threadId: link.threadId };
+  const raw = decodedId === null ? [written] : [written, { environmentId, threadId: decodedId }];
+  if (knownByKey !== undefined) {
+    for (const candidate of raw) {
+      const resolved = resolveAlias?.(candidate) ?? candidate;
+      const found = knownByKey.get(scopedThreadRefKey(resolved));
+      if (found !== undefined) return found;
+    }
+    return null;
+  }
+  if (resolveAlias !== undefined) {
+    for (const candidate of raw) {
+      const resolved = resolveAlias(candidate);
+      if (resolved != null) return resolved;
+    }
+  }
+  return written;
+}
+
+export function resolveThreadLinkRef(
+  link: ThreadLink,
+  options: ResolveThreadLinkOptions = {},
+): ScopedThreadRef | null {
+  const { messageEnvironmentId = null, knownRefs, resolveAlias } = options;
+  let knownByKey: Map<string, ScopedThreadRef> | undefined;
+  if (knownRefs !== undefined) {
+    knownByKey = new Map();
+    for (const ref of knownRefs) {
+      const canonical = resolveAlias?.(ref) ?? ref;
+      knownByKey.set(scopedThreadRefKey(canonical), canonical);
+    }
+  }
+  if (link.environmentId !== null) {
+    return resolveScopedCandidates(link, link.environmentId, resolveAlias, knownByKey);
+  }
+  if (messageEnvironmentId !== null) {
+    const matched = resolveScopedCandidates(link, messageEnvironmentId, resolveAlias, knownByKey);
+    if (matched !== null) return matched;
+  }
+  if (knownRefs !== undefined) {
+    return guessThreadLinkRef(link, knownRefs, resolveAlias);
+  }
+  return null;
+}
+
+export function resolveThreadLinkHref(
+  href: string,
+  options?: ResolveThreadLinkOptions,
+): ScopedThreadRef | null {
+  const link = parseThreadLinkHref(href);
+  return link === null ? null : resolveThreadLinkRef(link, options);
 }
 
 function threadLinkHref(link: ThreadLink): string {
@@ -163,6 +247,7 @@ export function hasThreadLinks(markdown: string): boolean {
 export function threadLinkRefs(
   markdown: string,
   messageEnvironmentId: EnvironmentId,
+  resolveAlias?: ThreadLinkAliasResolver,
 ): ReadonlyArray<ScopedThreadRef> {
   const refs = new Map<string, ScopedThreadRef>();
   // Hermes' matchAll yields matches without `groups`; exec keeps them.
@@ -172,8 +257,8 @@ export function threadLinkRefs(
       match.groups?.angleHref ?? match.groups?.href ?? match.groups?.autolink ?? match.groups?.bare;
     const link = href === undefined ? null : parseThreadLinkHref(href);
     if (link === null) continue;
-    for (const ref of threadLinkCandidates(link, messageEnvironmentId)) {
-      refs.set(`${ref.environmentId}/${ref.threadId}`, ref);
+    for (const ref of threadLinkCandidates(link, messageEnvironmentId, resolveAlias)) {
+      refs.set(scopedThreadRefKey(ref), ref);
     }
   }
   return [...refs.values()];
