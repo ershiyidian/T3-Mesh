@@ -1,5 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodePath from "node:path";
 import {
   MESH_CODEX,
   OrchestratorMcpFailure,
@@ -10,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { ingestMeshMediaFile } from "../../../mesh/MeshMediaPlane.ts";
+import { resolveGenericMediaForConsumer } from "../../../mesh/MeshMediaAdapter.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ProviderInstanceRegistry from "../../../provider/ProviderInstanceRegistry.ts";
 import {
@@ -22,6 +20,7 @@ import { McpInvocationContext, type McpInvocationScope } from "../../McpInvocati
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as MeshFederation from "../../MeshFederation.ts";
 import { readCaller, unavailable } from "../../threadAccess.ts";
+import { mapMeshMediaAdapterError, resolveWorkspaceReadPath } from "./genericExecution.ts";
 import { WorkspaceToolkit } from "./tools.ts";
 
 const workspaceFileFailure = (error: { readonly message: string }) =>
@@ -58,7 +57,7 @@ const requireProjectId = (projectId: ProjectId | undefined) =>
       )
     : Effect.succeed(projectId);
 
-const resolveWorkspaceTools = Effect.fn("mcp.resolveWorkspaceTools")(function* (
+const resolveProjectCwd = Effect.fn("mcp.resolveProjectCwd")(function* (
   projectIdInput: ProjectId | undefined,
 ) {
   const projectId = yield* requireProjectId(projectIdInput);
@@ -70,30 +69,100 @@ const resolveWorkspaceTools = Effect.fn("mcp.resolveWorkspaceTools")(function* (
       code: "invalid_request",
       message: "The project was not found.",
     });
-  return { cwd: project.value.workspaceRoot, tools: yield* managedWorkspaceTools };
+  return { projectId, cwd: project.value.workspaceRoot };
 });
 
-const operateProcess = Effect.fn("mcp.operateWorkspaceProcess")(function* (input: {
-  readonly projectId?: ProjectId;
-  readonly processId: string;
-  readonly operation: WorkspaceProcessAction;
-}) {
+const resolveWorkspaceTools = Effect.fn("mcp.resolveWorkspaceTools")(function* (
+  projectIdInput: ProjectId | undefined,
+) {
+  const { projectId, cwd } = yield* resolveProjectCwd(projectIdInput);
+  return { projectId, cwd, tools: yield* managedWorkspaceTools };
+});
+
+const operateProcess = Effect.fn("mcp.operateWorkspaceProcess")(function* (
+  input: {
+    readonly projectId?: ProjectId;
+    readonly processId: string;
+    readonly operation: WorkspaceProcessAction;
+  },
+  recheck?: Effect.Effect<unknown, OrchestratorMcpFailure, never>,
+) {
   const scope = yield* McpInvocationContext;
   const tools = yield* managedWorkspaceTools;
   const projectId = yield* requireProjectId(input.projectId);
+  if (recheck !== undefined) {
+    yield* recheck;
+  }
   return yield* tools.processes
     .act(processOwner(scope, projectId), input.processId, input.operation)
     .pipe(Effect.mapError(workspaceFileFailure));
 });
 
-const resolveNativeTools = Effect.fn("mcp.resolveNativeTools")(function* (projectId: ProjectId | undefined) {
-  const { cwd, tools } = yield* resolveWorkspaceTools(projectId);
+const resolveNativeTools = Effect.fn("mcp.resolveNativeTools")(function* (
+  projectId: ProjectId | undefined,
+) {
+  const { projectId: resolvedId, cwd, tools } = yield* resolveWorkspaceTools(projectId);
   if (tools.native === undefined)
     return yield* new OrchestratorMcpFailure({
       code: "capability_denied",
       message: "Native Codex tools are unavailable on this environment.",
     });
-  return { cwd, native: tools.native };
+  return { projectId: resolvedId, cwd, native: tools.native };
+});
+
+const extractViewImagePath = (args: unknown): string | null => {
+  if (!args || typeof args !== "object") return null;
+  const argRec = args as Record<string, unknown>;
+  if (typeof argRec.path === "string" && argRec.path.trim().length > 0) {
+    return argRec.path.trim();
+  }
+  if (typeof argRec.file_path === "string" && argRec.file_path.trim().length > 0) {
+    return argRec.file_path.trim();
+  }
+  return null;
+};
+
+const handleDirectViewImage = Effect.fn("mcp.handleDirectViewImage")(function* (input: {
+  readonly projectId?: ProjectId;
+  readonly arguments: unknown;
+}) {
+  const scope = yield* McpInvocationContext;
+  const { cwd } = yield* resolveProjectCwd(input.projectId);
+  const rawPath = extractViewImagePath(input.arguments);
+  if (rawPath === null) {
+    return yield* new OrchestratorMcpFailure({
+      code: "invalid_request",
+      message: "view_image requires a non-empty path.",
+    });
+  }
+  const { realTargetPath, relativePath } = yield* resolveWorkspaceReadPath(cwd, rawPath);
+  const resolved = yield* resolveGenericMediaForConsumer({
+    target: {
+      kind: "workspace-file",
+      ownerEnvironmentId: scope.environmentId,
+      filePath: realTargetPath,
+      source: "view_image",
+    },
+    materializeBytes: false,
+  }).pipe(Effect.mapError(mapMeshMediaAdapterError));
+  return {
+    output: {
+      ok: true,
+      relativePath,
+      mediaRef: resolved.media.url,
+      mimeType: resolved.media.mimeType,
+      byteLength: resolved.media.byteLength,
+    },
+    meshMedia: {
+      mediaId: resolved.media.mediaId,
+      ownerEnvironmentId: resolved.media.ownerEnvironmentId,
+      mimeType: resolved.media.mimeType,
+      byteLength: resolved.media.byteLength,
+      ...(resolved.media.fileName ? { fileName: resolved.media.fileName } : {}),
+      url: resolved.media.url,
+      originalPath: rawPath,
+    },
+  };
 });
 
 export const layer = McpToolAccess.toLayer(WorkspaceToolkit, {
@@ -101,7 +170,9 @@ export const layer = McpToolAccess.toLayer(WorkspaceToolkit, {
     Effect.gen(function* () {
       const federation = yield* MeshFederation.MeshFederation;
       return yield* federation.catalog(
-        input.includeResources === undefined ? undefined : { includeResources: input.includeResources },
+        input.includeResources === undefined
+          ? undefined
+          : { includeResources: input.includeResources },
       );
     }),
   ),
@@ -112,61 +183,39 @@ export const layer = McpToolAccess.toLayer(WorkspaceToolkit, {
       return { tools };
     }),
   ),
-  t3_workspace_codex_call: McpToolAccess.writesEnvironment((input, check) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext;
-      const { cwd, native } = yield* resolveNativeTools(input.projectId);
-      yield* check;
-      const output = yield* native
-        .call({
-          owner: processOwner(scope, yield* requireProjectId(input.projectId)),
-          cwd,
-          sandbox: input.sandbox ?? "full-access",
-          name: input.name,
-          arguments: input.arguments,
-        })
-        .pipe(Effect.mapError(workspaceFileFailure));
-      if (input.name === "view_image" && input.arguments && typeof input.arguments === "object") {
-        const argRec = input.arguments as Record<string, unknown>;
-        const rawPath =
-          typeof argRec.path === "string" && argRec.path.trim().length > 0
-            ? argRec.path.trim()
-            : typeof argRec.file_path === "string" && argRec.file_path.trim().length > 0
-              ? argRec.file_path.trim()
-              : null;
-        if (rawPath) {
-          const resolvedPath = NodePath.isAbsolute(rawPath)
-            ? rawPath
-            : NodePath.resolve(cwd, rawPath);
-          const ingested = yield* Effect.tryPromise({
-            try: () =>
-              ingestMeshMediaFile({
-                filePath: resolvedPath,
-                ownerEnvironmentId: scope.environmentId,
-                source: "view_image",
-              }),
-            catch: () => null,
-          }).pipe(Effect.orElseSucceed(() => null));
-          if (ingested) {
-            return {
-              output,
-              meshMedia: {
-                mediaId: ingested.descriptor.mediaId,
-                ownerEnvironmentId: ingested.descriptor.ownerEnvironmentId,
-                mimeType: ingested.descriptor.mimeType,
-                byteLength: ingested.descriptor.byteLength,
-                ...(ingested.descriptor.fileName
-                  ? { fileName: ingested.descriptor.fileName }
-                  : {}),
-                url: ingested.url,
-                originalPath: rawPath,
-              },
-            };
-          }
+  t3_workspace_codex_call: McpToolAccess.either(
+    (input) => input.name === "view_image",
+    McpToolAccess.reads((input) => handleDirectViewImage(input)),
+    McpToolAccess.writesEnvironment((input, check) =>
+      Effect.gen(function* () {
+        if (input.name === "apply_patch" && typeof input.arguments === "string") {
+          const { cwd, tools } = yield* resolveWorkspaceTools(input.projectId);
+          yield* check;
+          const output = yield* tools
+            .exec({
+              cwd,
+              patch: input.arguments,
+              sandbox: input.sandbox ?? "full-access",
+              timeoutMs: 15_000,
+            })
+            .pipe(Effect.mapError(workspaceFileFailure));
+          return { output };
         }
-      }
-      return { output };
-    }),
+        const scope = yield* McpInvocationContext;
+        const { projectId, cwd, native } = yield* resolveNativeTools(input.projectId);
+        yield* check;
+        const output = yield* native
+          .call({
+            owner: processOwner(scope, projectId),
+            cwd,
+            sandbox: input.sandbox ?? "full-access",
+            name: input.name,
+            arguments: input.arguments,
+          })
+          .pipe(Effect.mapError(workspaceFileFailure));
+        return { output };
+      }),
+    ),
   ),
   t3_workspace_inspect: McpToolAccess.reads((input) =>
     Effect.gen(function* () {
@@ -292,11 +341,11 @@ export const layer = McpToolAccess.toLayer(WorkspaceToolkit, {
       });
     }),
   ),
-  t3_workspace_process_start: McpToolAccess.writesEnvironment(({ projectId, ...input }) =>
+  t3_workspace_process_start: McpToolAccess.writesEnvironment(({ projectId, ...input }, check) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext;
-      const { cwd, tools } = yield* resolveWorkspaceTools(projectId);
-      const resolvedId = yield* requireProjectId(projectId);
+      const { projectId: resolvedId, cwd, tools } = yield* resolveWorkspaceTools(projectId);
+      yield* check;
       return yield* tools.processes
         .start(processOwner(scope, resolvedId), cwd, input)
         .pipe(Effect.mapError(workspaceFileFailure));
@@ -305,6 +354,16 @@ export const layer = McpToolAccess.toLayer(WorkspaceToolkit, {
   t3_workspace_process: McpToolAccess.either(
     (input) => input.operation.action === "read",
     McpToolAccess.reads((input) => readCaller().pipe(Effect.andThen(operateProcess(input)))),
-    McpToolAccess.writesEnvironment(operateProcess),
+    McpToolAccess.writesEnvironment((input, check) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext;
+        const tools = yield* managedWorkspaceTools;
+        const projectId = yield* requireProjectId(input.projectId);
+        yield* check;
+        return yield* tools.processes
+          .act(processOwner(scope, projectId), input.processId, input.operation)
+          .pipe(Effect.mapError(workspaceFileFailure));
+      }),
+    ),
   ),
 });
