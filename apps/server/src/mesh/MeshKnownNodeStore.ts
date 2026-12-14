@@ -244,8 +244,16 @@ function storeFilePath(stateDir: string): string {
   return NodePath.join(NodePath.resolve(stateDir), KNOWN_NODES_FILENAME);
 }
 
+const runtimeStores = new WeakMap<
+  NonNullable<ReturnType<typeof getClusterTrustState>>,
+  PersistedKnownNodeStoreFile
+>();
+
 function readRawStoreFile(stateDir: string): PersistedKnownNodeStoreFile | null {
   try {
+    const runtime = getClusterTrustState(stateDir);
+    const cached = runtime && runtimeStores.get(runtime);
+    if (cached) return cached;
     const filePath = storeFilePath(stateDir);
     if (!NodeFS.existsSync(filePath)) return null;
     const parsed = JSON.parse(NodeFS.readFileSync(filePath, "utf8")) as unknown;
@@ -258,7 +266,9 @@ function readRawStoreFile(stateDir: string): PersistedKnownNodeStoreFile | null 
     ) {
       return null;
     }
-    return record as unknown as PersistedKnownNodeStoreFile;
+    const file = record as unknown as PersistedKnownNodeStoreFile;
+    if (runtime) runtimeStores.set(runtime, file);
+    return file;
   } catch {
     return null;
   }
@@ -272,6 +282,8 @@ function writeStoreFile(stateDir: string, file: PersistedKnownNodeStoreFile): vo
     NodeFS.mkdirSync(NodePath.dirname(filePath), { recursive: true });
     NodeFS.writeFileSync(tmpPath, JSON.stringify(file, null, 2), { mode: 0o600 });
     NodeFS.renameSync(tmpPath, filePath);
+    const runtime = getClusterTrustState(stateDir);
+    if (runtime) runtimeStores.set(runtime, file);
   } catch {
     try {
       if (NodeFS.existsSync(tmpPath)) NodeFS.unlinkSync(tmpPath);

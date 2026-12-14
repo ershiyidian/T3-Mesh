@@ -208,11 +208,9 @@ const resolveGatewayTarget = Effect.fn("MeshGatewayProxy.resolveGatewayTarget")(
     return { status: "revoked" };
   }
   const announcements = listKnownClusterNodeAnnouncements(config.stateDir);
-  syncPersistedKnownNodes(config.stateDir, { announcements });
+  const knownNodes = syncPersistedKnownNodes(config.stateDir);
   const announced = announcements.find((node) => node.environmentId === targetEnvironmentId);
-  const persisted = loadPersistedKnownNodes(config.stateDir).find(
-    (node) => node.environmentId === targetEnvironmentId,
-  );
+  const persisted = knownNodes.find((node) => node.environmentId === targetEnvironmentId);
   const natsStatus = readNatsStatus();
   const natsNode = natsStatus.onlineNodes.find((node) => node.nodeId === targetEnvironmentId);
   if (natsStatus.connected && natsNode === undefined) {
