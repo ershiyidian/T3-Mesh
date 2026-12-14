@@ -1,6 +1,5 @@
 import {
   DEFAULT_SERVER_SETTINGS,
-  type EnvironmentId,
   ModelSelection,
   ProjectId,
   ProjectScript,
@@ -29,10 +28,6 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
-import {
-  buildLocalClusterFieldSyncState,
-  publishLocalClusterConfigSync,
-} from "./mesh/ClusterConfigSync.ts";
 import * as Effect from "effect/Effect";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Exit from "effect/Exit";
@@ -272,8 +267,10 @@ export class ServerSettingsService extends Context.Service<
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    readonly onLocalPromptEdit?: (listener: (patch:ServerSettingsPatch)=>Effect.Effect<void>)=>()=>void;
     readonly updateSettings: (
       patch: ServerSettingsPatch,
+      origin?: "cluster",
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     readonly updateProviderInstance: (
@@ -1227,6 +1224,7 @@ const make = Effect.gen(function* () {
     );
   };
 
+  let notifyEdit: ((patch:ServerSettingsPatch)=>Effect.Effect<void>) | undefined;
   const updateAndPersistSettings = (
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
@@ -1302,24 +1300,6 @@ const make = Effect.gen(function* () {
         const resolved = toEffective(materializedNext);
         materialized = { source: next, value: resolved };
         yield* emitChange(next);
-        yield* Effect.try({
-          try: () => {
-            // @effect-diagnostics-next-line processEnvInEffect:off
-            const clusterId = process.env.T3_MESH_CLUSTER_ID?.trim() || "default";
-            // @effect-diagnostics-next-line processEnvInEffect:off
-            const environmentId = (process.env.T3_ENVIRONMENT_ID?.trim() || "local") as EnvironmentId;
-            const syncState = buildLocalClusterFieldSyncState({
-              clusterId,
-              environmentId,
-              ...(next.systemPrompt !== undefined ? { globalSystemPrompt: next.systemPrompt } : {}),
-              ...(next.providerSystemPrompts !== undefined
-                ? { providerSystemPrompts: next.providerSystemPrompts }
-                : {}),
-            });
-            publishLocalClusterConfigSync(syncState);
-          },
-          catch: () => undefined,
-        }).pipe(Effect.ignore);
         return resolved;
       }),
     );
@@ -1487,12 +1467,19 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
-    updateSettings: (patch) =>
+    onLocalPromptEdit: (listener) => {
+      notifyEdit=listener;
+      return ()=>{if(notifyEdit===listener) notifyEdit=undefined;};
+    },
+    updateSettings: (patch, origin) =>
       updateAndPersistSettings(patch, (current) =>
         ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
           Effect.as(applyServerSettingsPatch(current, patch)),
         ),
-      ),
+      ).pipe(Effect.tap(next=>origin==="cluster" || !notifyEdit || (patch.systemPrompt===undefined && patch.providerSystemPrompts===undefined) ? Effect.void : notifyEdit({
+        ...(patch.systemPrompt!==undefined && {systemPrompt:next.systemPrompt}),
+        ...(patch.providerSystemPrompts!==undefined && {providerSystemPrompts:next.providerSystemPrompts}),
+      }))),
     updateProviderInstance: (change, patch = {}) =>
       updateAndPersistSettings(patch, (current) =>
         Effect.gen(function* () {

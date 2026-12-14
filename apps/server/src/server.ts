@@ -172,6 +172,7 @@ import * as AuthHttp from "./auth/http.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as CodexManagedTokenBroker from "./provider/CodexManagedTokenBroker.ts";
+import * as ClusterConfigRuntime from "./mesh/ClusterConfigRuntime.ts";
 import * as MeshCodexApi from "./provider/MeshCodexApi.ts";
 import * as WebhookRoute from "./scheduledTasks/webhookRoute.ts";
 import * as RelayDeliveryProof from "./scheduledTasks/RelayDeliveryProof.ts";
@@ -743,6 +744,11 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   ProviderInstallation.layer,
   ReplayMarkers.layer,
   MeshEventReplication.layer.pipe(Layer.provide(layerServerEnvironment)),
+  ClusterConfigRuntime.layer.pipe(
+    Layer.provide(layerServerEnvironment),
+    Layer.provide(ServerSecretStore.layer),
+    Layer.provide(layerServerSettings),
+  ),
   MeshCodexApi.layerClusterAutoSync.pipe(
     Layer.provide(layerServerEnvironment),
     Layer.provide(ServerSecretStore.layer),

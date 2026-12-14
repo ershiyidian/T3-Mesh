@@ -215,3 +215,9 @@ descriptor without forwarding the session. A mismatched address can belong to
 a different machine after reassignment. Discard it even if the project names
 match. Once a direct write was attempted, a lost response leaves its outcome
 unknown. Do not replay it through the tunnel.
+
+### Offline configuration
+
+A node keeps the desired configuration separate from the last successfully applied values. A missing handler leaves its field pending. A failed Codex upgrade keeps the active executable and existing process leases intact. When a node reconnects it reconciles the latest field clocks directly, so intermediate releases need not be installed.
+
+Local prompt edits enter a durable publication queue. Applying a remote edit must never generate a new local clock. A publisher takes a snapshot before network I/O and clears only the clocks it actually delivered. This lets an edit made during a slow upload survive the earlier acknowledgement. The concurrency case lives in [the reconciliation tests](../../apps/server/src/mesh/ClusterConfigSync.test.ts).

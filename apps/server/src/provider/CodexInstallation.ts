@@ -42,6 +42,16 @@ const UPSTREAM_RELEASES_URL = "https://github.com/openai/codex/releases/download
 const UPSTREAM_MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
 const Version = Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/u));
 const ActiveRelease = Schema.Struct({ version: Version });
+const DesiredReleaseFailure = Schema.Struct({
+  version: Version,
+  message: Schema.String,
+  failedAt: Schema.Number,
+});
+const DesiredReleaseRecord = Schema.Struct({
+  version: Version,
+  updatedAt: Schema.Number,
+  lastFailure: Schema.optionalKey(Schema.NullOr(DesiredReleaseFailure)),
+});
 const InstalledRelease = Schema.Struct({
   version: Version,
   target: Schema.String,
@@ -57,6 +67,7 @@ const decodeVersion = Schema.decodeUnknownEffect(Version);
 const decodeNpmLatest = Schema.decodeUnknownEffect(Schema.Struct({ version: Version }));
 const encodeRecord = Schema.encodeEffect(Schema.fromJsonString(InstalledRelease));
 const encodeActive = Schema.encodeEffect(Schema.fromJsonString(ActiveRelease));
+const encodeDesired = Schema.encodeEffect(Schema.fromJsonString(DesiredReleaseRecord));
 export interface CodexReleaseAsset {
   readonly version: string;
   readonly target: string;
@@ -134,6 +145,16 @@ export interface CodexExecutable {
   readonly version: string;
   readonly managedVersionDirectory: string | null;
 }
+export interface CodexDesiredVersionState {
+  readonly desiredVersion: string | null;
+  readonly appliedVersion: string | null;
+  readonly status: "unmanaged" | "aligned" | "pending" | "failed";
+  readonly lastFailure: {
+    readonly version: string;
+    readonly message: string;
+    readonly failedAt: number;
+  } | null;
+}
 interface CodexInstallationService {
   readonly managedDirectory: string;
   readonly resolve: () => Effect.Effect<CodexExecutable, CodexInstallationError>;
@@ -152,6 +173,10 @@ interface CodexInstallationService {
    * through `state.version` when it is newer than the managed install.
    */
   readonly checkForUpdate: Effect.Effect<void>;
+  readonly desiredState: Effect.Effect<CodexDesiredVersionState>;
+  readonly reconcileDesiredVersion: (
+    desiredVersion: string | null,
+  ) => Effect.Effect<CodexDesiredVersionState, CodexInstallationError>;
   readonly remove: (
     protectedBinaryPaths?: ReadonlyArray<string>,
   ) => Effect.Effect<void, CodexInstallationError>;
@@ -171,6 +196,9 @@ export class CodexInstallation extends Context.Service<
 export interface CodexInstallationOptions {
   readonly baseDir: string;
   readonly releaseAsset?: CodexReleaseAsset | null;
+  readonly resolveReleaseAsset?: (
+    version: string,
+  ) => Effect.Effect<CodexReleaseAsset | null, CodexInstallationError>;
   readonly validate?: (
     executable: CodexExecutable,
     expectedVersion: string,
@@ -197,6 +225,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       : options.releaseAsset;
   const managedDirectory = path.join(options.baseDir, "tools", "codex");
   const activePath = path.join(managedDirectory, "active.json");
+  const desiredPath = path.join(managedDirectory, "desired.json");
   const executableName = platform === "win32" ? "codex.exe" : "codex";
   const gate = yield* Semaphore.make(1);
   const updateCheckGate = yield* Semaphore.make(1);
@@ -204,6 +233,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   let running: { readonly operationId: string; readonly fiber: Fiber.Fiber<void> } | undefined;
   let upstream: CodexReleaseAsset | null = null;
   let upstreamCheckedAt: number | null = null;
+  let desiredRecord: typeof DesiredReleaseRecord.Type | null = null;
 
   // A local Codex is used as is, so only a managed install is ever updated.
   const managedVersion = (current: ProviderInstallState) =>
@@ -211,12 +241,78 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   // What `start` installs next. Clients compare `version` with
   // `installedVersion` to offer an update.
   const offer = (installedVersion: string | null) => {
+    if (desiredRecord !== null) {
+      return {
+        version: desiredRecord.version,
+        totalBytes: asset?.version === desiredRecord.version ? asset.archiveBytes : null,
+      };
+    }
     const release = selectManagedRelease(installedVersion, asset, upstream);
     return {
       version: release?.version ?? installedVersion,
       totalBytes: release?.archiveBytes ?? null,
     };
   };
+  const buildDesiredState = (current: ProviderInstallState): CodexDesiredVersionState => {
+    const appliedVersion = managedVersion(current);
+    if (desiredRecord === null) {
+      return {
+        desiredVersion: null,
+        appliedVersion,
+        status: "unmanaged",
+        lastFailure: null,
+      };
+    }
+    const lastFailure = desiredRecord.lastFailure ?? null;
+    if (appliedVersion === desiredRecord.version && lastFailure === null) {
+      return {
+        desiredVersion: desiredRecord.version,
+        appliedVersion,
+        status: "aligned",
+        lastFailure: null,
+      };
+    }
+    if (lastFailure !== null && lastFailure.version === desiredRecord.version) {
+      return {
+        desiredVersion: desiredRecord.version,
+        appliedVersion,
+        status: "failed",
+        lastFailure,
+      };
+    }
+    return {
+      desiredVersion: desiredRecord.version,
+      appliedVersion,
+      status: "pending",
+      lastFailure,
+    };
+  };
+  const writeDesiredRecord = Effect.fn("CodexInstallation.writeDesiredRecord")(
+    function* (record: typeof DesiredReleaseRecord.Type | null) {
+      if (record === null) {
+        if (yield* fs.exists(desiredPath)) {
+          yield* fs.remove(desiredPath, { force: true });
+        }
+        desiredRecord = null;
+        return;
+      }
+      yield* fs.makeDirectory(managedDirectory, { recursive: true });
+      const temporary = yield* fs.makeTempDirectoryScoped({
+        directory: managedDirectory,
+        prefix: ".desired-",
+      });
+      const pointer = path.join(temporary, "desired.json");
+      yield* fs.writeFileString(pointer, yield* encodeDesired(record), {
+        mode: 0o600,
+        flag: "wx",
+      });
+      yield* fs.rename(pointer, desiredPath);
+      desiredRecord = record;
+    },
+    Effect.scoped,
+    Effect.uninterruptible,
+    Effect.mapError(wrapFailure("reconcile", "Could not persist the desired Codex version.")),
+  );
 
   const state = yield* SubscriptionRef.make<ProviderInstallState>({
     driver: DRIVER,
@@ -344,6 +440,9 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
   const checkForUpdate = updateCheckGate
     .withPermitsIfAvailable(1)(
       Effect.gen(function* () {
+        if (desiredRecord !== null) {
+          return;
+        }
         if (
           environment.T3_MESH_BUNDLE_LOCK === "1" &&
           environment.T3_ALLOW_UNPINNED_CODEX_UPDATES !== "1"
@@ -703,6 +802,215 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       ),
     ),
   );
+  const lookupVersionRelease = Effect.fn("CodexInstallation.lookupVersionRelease")(function* (
+    targetVersion: string,
+  ) {
+    if (!(yield* isSupported(targetVersion))) {
+      return yield* installationError(
+        "verify",
+        "This Codex release is outside the supported range.",
+      );
+    }
+    if (options.resolveReleaseAsset) {
+      const resolved = yield* options.resolveReleaseAsset(targetVersion);
+      if (resolved) return resolved;
+    }
+    if (asset && asset.version === targetVersion) {
+      return asset;
+    }
+    if (!asset) {
+      return yield* installationError(
+        "resolve",
+        `OpenAI does not publish a Codex runtime for ${platform}-${arch}. Use a supported remote environment or a custom executable.`,
+      );
+    }
+    const releaseUrl = `${UPSTREAM_RELEASES_URL}/rust-v${targetVersion}`;
+    const checksums = yield* http
+      .execute(HttpClientRequest.get(`${releaseUrl}/codex-package_SHA256SUMS`))
+      .pipe(
+        Effect.flatMap(HttpClientResponse.filterStatusOk),
+        Effect.flatMap((response) => response.text),
+        Effect.timeout(UPDATE_CHECK_TIMEOUT),
+        Effect.catchTags({
+          TimeoutError: (cause) =>
+            Effect.fail(
+              installationError(
+                "download",
+                "Timed out fetching Codex release checksums. Keeping the previous runtime.",
+                cause,
+              ),
+            ),
+          HttpClientError: (cause) => {
+            const httpStatus =
+              cause.reason._tag === "StatusCodeError" ? cause.reason.response.status : undefined;
+            return Effect.fail(
+              installationError(
+                "download",
+                httpStatus === undefined
+                  ? "Could not reach the Codex release server. Keeping the previous runtime."
+                  : `The Codex release server returned HTTP ${httpStatus}. Keeping the previous runtime.`,
+                cause,
+              ),
+            );
+          },
+        }),
+        Effect.mapError(
+          wrapFailure(
+            "download",
+            "Could not fetch Codex release checksums. Keeping the previous runtime.",
+          ),
+        ),
+      );
+    const fileName = `codex-package-${asset.target}.tar.gz`;
+    const sha256 = parseChecksums(checksums).get(fileName);
+    if (!sha256) {
+      return yield* installationError(
+        "download",
+        `No published Codex package checksum was found for ${asset.target} (${targetVersion}).`,
+      );
+    }
+    return {
+      version: targetVersion,
+      target: asset.target,
+      url: `${releaseUrl}/${fileName}`,
+      sha256,
+      archiveBytes: null,
+    } satisfies CodexReleaseAsset;
+  });
+  const activateInstalledVersion = Effect.fn("CodexInstallation.activateInstalledVersion")(
+    function* (targetVersion: string) {
+      if (!(yield* isSupported(targetVersion))) {
+        return yield* installationError(
+          "verify",
+          "This Codex release is outside the supported range.",
+        );
+      }
+      const existing = yield* completedRelease(targetVersion);
+      yield* validate(existing, targetVersion).pipe(Effect.scoped, withValidationTimeout);
+      const temporary = yield* fs.makeTempDirectoryScoped({
+        directory: managedDirectory,
+        prefix: ".active-",
+      });
+      const pointer = path.join(temporary, "active.json");
+      yield* fs.writeFileString(pointer, yield* encodeActive({ version: targetVersion }), {
+        mode: 0o600,
+        flag: "wx",
+      });
+      yield* fs.rename(pointer, activePath);
+      yield* pruneInactiveReleases;
+      yield* SubscriptionRef.update(
+        state,
+        (current) =>
+          ({
+            ...current,
+            ...offer(targetVersion),
+            phase: "succeeded",
+            source: "managed",
+            installedVersion: targetVersion,
+            executablePath: existing.executablePath,
+            canRemove: true,
+            message: null,
+          }) satisfies ProviderInstallState,
+      );
+    },
+    Effect.scoped,
+    Effect.uninterruptible,
+  );
+  const reconcileDesiredVersion = Effect.fn("CodexInstallation.reconcileDesiredVersion")(function* (
+    desiredVersion: string | null,
+  ) {
+    return yield* gate.withPermit(
+      Effect.gen(function* () {
+        if (desiredVersion === null) {
+          yield* writeDesiredRecord(null);
+          yield* SubscriptionRef.update(state, (current) => ({
+            ...current,
+            ...offer(managedVersion(current)),
+          }));
+          return buildDesiredState(yield* SubscriptionRef.get(state));
+        }
+        const normalized = yield* decodeVersion(desiredVersion.trim()).pipe(
+          Effect.mapError(
+            wrapFailure("reconcile", "The desired Codex version is not a valid semver string."),
+          ),
+        );
+        const now = yield* Clock.currentTimeMillis;
+        yield* writeDesiredRecord({
+          version: normalized,
+          updatedAt: now,
+          lastFailure: null,
+        });
+        const activeMatch = yield* Effect.gen(function* () {
+          if (!(yield* fs.exists(activePath))) return null;
+          const active = yield* readRecord(activePath, ActiveRelease);
+          if (active.version !== normalized) return null;
+          if (!(yield* isSupported(normalized))) return null;
+          return yield* completedRelease(normalized);
+        }).pipe(Effect.orElseSucceed(() => null));
+        if (activeMatch !== null) {
+          yield* SubscriptionRef.update(
+            state,
+            (current) =>
+              ({
+                ...current,
+                ...offer(normalized),
+                phase: "succeeded",
+                source: "managed",
+                installedVersion: normalized,
+                executablePath: activeMatch.executablePath,
+                canRemove: true,
+                message: null,
+              }) satisfies ProviderInstallState,
+          );
+          return buildDesiredState(yield* SubscriptionRef.get(state));
+        }
+        const attempt = yield* Effect.gen(function* () {
+          const cachedDirectory = path.join(managedDirectory, normalized);
+          const hasCached = yield* fs
+            .exists(cachedDirectory)
+            .pipe(Effect.orElseSucceed(() => false));
+          if (hasCached) {
+            const activated = yield* activateInstalledVersion(normalized).pipe(Effect.result);
+            if (activated._tag === "Success") return;
+          }
+          const release = yield* lookupVersionRelease(normalized);
+          yield* install(release);
+        }).pipe(Effect.result);
+        if (attempt._tag === "Success") {
+          yield* writeDesiredRecord({
+            version: normalized,
+            updatedAt: now,
+            lastFailure: null,
+          });
+          return buildDesiredState(yield* SubscriptionRef.get(state));
+        }
+        const failedAt = yield* Clock.currentTimeMillis;
+        const failureMessage = isInstallationError(attempt.failure)
+          ? attempt.failure.detail
+          : "Could not align the managed Codex runtime to the desired version.";
+        yield* writeDesiredRecord({
+          version: normalized,
+          updatedAt: now,
+          lastFailure: {
+            version: normalized,
+            message: failureMessage,
+            failedAt,
+          },
+        });
+        yield* SubscriptionRef.update(
+          state,
+          (current) =>
+            ({
+              ...current,
+              ...offer(managedVersion(current)),
+              phase: "failed",
+              message: failureMessage,
+            }) satisfies ProviderInstallState,
+        );
+        return buildDesiredState(yield* SubscriptionRef.get(state));
+      }),
+    );
+  });
   const start = gate
     .withPermit(
       Effect.gen(function* () {
@@ -837,7 +1145,12 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
         .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
       const now = yield* Clock.currentTimeMillis;
       for (const entry of entries) {
-        if (!entry.startsWith(".install-") && !entry.startsWith(".active-")) continue;
+        if (
+          !entry.startsWith(".install-") &&
+          !entry.startsWith(".active-") &&
+          !entry.startsWith(".desired-")
+        )
+          continue;
         const target = path.join(managedDirectory, entry);
         const info = yield* fs.stat(target).pipe(Effect.option);
         if (Option.isNone(info)) continue;
@@ -853,10 +1166,33 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
       canRemove = Option.isNone(remaining) || remaining.value.length > 0;
     }
     yield* SubscriptionRef.update(state, (current) => ({ ...current, canRemove }));
-    if (!(yield* fs.exists(activePath))) return;
+    if (yield* fs.exists(desiredPath)) {
+      desiredRecord = yield* readRecord(desiredPath, DesiredReleaseRecord).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+    }
+    if (!(yield* fs.exists(activePath))) {
+      if (desiredRecord !== null) {
+        yield* SubscriptionRef.update(state, (current) => ({
+          ...current,
+          ...offer(null),
+          ...(desiredRecord?.lastFailure &&
+          desiredRecord.lastFailure.version === desiredRecord.version
+            ? { phase: "failed" as const, message: desiredRecord.lastFailure.message }
+            : {}),
+        }));
+      }
+      return;
+    }
     const active = yield* readRecord(activePath, ActiveRelease);
     const installed = yield* completedRelease(active.version);
     const kept = yield* keptInstall(installed.version);
+    const retainedFailure =
+      desiredRecord?.lastFailure &&
+      desiredRecord.lastFailure.version === desiredRecord.version &&
+      installed.version !== desiredRecord.version
+        ? desiredRecord.lastFailure
+        : null;
     yield* SubscriptionRef.update(
       state,
       (current) =>
@@ -866,10 +1202,17 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
           installedVersion: installed.version,
           executablePath: installed.executablePath,
           source: "managed",
+          ...(retainedFailure
+            ? { phase: "failed" as const, message: retainedFailure.message }
+            : {}),
         }) satisfies ProviderInstallState,
     );
     // A supported older runtime still resolves, so a raised pin needs its own update.
-    if (asset && compareSemverVersions(installed.version, asset.version) < 0)
+    if (
+      desiredRecord === null &&
+      asset &&
+      compareSemverVersions(installed.version, asset.version) < 0
+    )
       yield* start.pipe(Effect.ignore);
   }).pipe(
     Effect.catch(() =>
@@ -898,6 +1241,8 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
     state: SubscriptionRef.get(state),
     changes: SubscriptionRef.changes(state),
     checkForUpdate,
+    desiredState: SubscriptionRef.get(state).pipe(Effect.map(buildDesiredState)),
+    reconcileDesiredVersion,
     remove,
   });
 });

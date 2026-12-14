@@ -63,11 +63,8 @@ import {
   registerGeminiTurnBinding,
   unregisterGeminiTurnBinding,
 } from "./mcp/GeminiTurnBindings.ts";
-import {
-  applyIncomingClusterFieldSync,
-  getHubClusterFieldSyncState,
-  type ClusterFieldSyncState,
-} from "./mesh/ClusterConfigSync.ts";
+import { ClusterConfigRuntime } from "./mesh/ClusterConfigRuntime.ts";
+import { isValidFieldSyncState } from "./mesh/ClusterConfigSync.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
@@ -1288,36 +1285,19 @@ const handleMeshConfigSyncRequest = Effect.fn("http.handleMeshConfigSyncRequest"
   if (!isDirectLoopbackRequest(request)) {
     yield* authenticateRawRouteWithScope(AuthOrchestrationOperateScope);
   }
-  if (request.method === "GET") {
-    return HttpServerResponse.jsonUnsafe({
-      ok: true,
-      state: getHubClusterFieldSyncState(),
-    });
+  const available = yield* Effect.serviceOption(ClusterConfigRuntime);
+  if (Option.isNone(available)) return HttpServerResponse.empty({ status: 503 });
+  const runtime = available.value;
+  if (!runtime.matches) return HttpServerResponse.empty({status:409});
+  if(request.method==="GET"){
+    const snapshot=yield* runtime.snapshot();
+    return HttpServerResponse.jsonUnsafe({ok:true,state:snapshot.desired,clusterId:runtime.clusterId,...snapshot});
   }
-  if (request.method === "POST") {
-    const body = yield* request.json.pipe(Effect.orElseSucceed(() => null));
-    const rec = body && typeof body === "object" ? (body as Record<string, unknown>) : null;
-    const fields =
-      rec && typeof rec.fields === "object" && rec.fields !== null && !Array.isArray(rec.fields)
-        ? (rec.fields as Record<string, unknown>)
-        : null;
-    const fieldsValid =
-      fields !== null &&
-      Object.values(fields).every((entry) => {
-        if (entry === undefined) return true;
-        if (!entry || typeof entry !== "object") return false;
-        const e = entry as Record<string, unknown>;
-        const clock =
-          e.clock && typeof e.clock === "object" ? (e.clock as Record<string, unknown>) : null;
-        return clock !== null && typeof clock.nodeId === "string" && typeof clock.rev === "number";
-      });
-    if (rec && rec.version === 2 && typeof rec.clusterId === "string" && fieldsValid) {
-      const merged = applyIncomingClusterFieldSync(body as unknown as ClusterFieldSyncState);
-      return HttpServerResponse.jsonUnsafe({
-        ok: true,
-        changedFields: merged.changedFields,
-        state: merged.state,
-      });
+  if(request.method==="POST"){
+    const body=yield* request.json.pipe(Effect.orElseSucceed(()=>null));
+    if(isValidFieldSyncState(body) && body.clusterId===runtime.clusterId){
+      const result=yield* runtime.accept(body);
+      return HttpServerResponse.jsonUnsafe({ok:result.rejectedFields.length===0,state:result.snapshot.desired,changedFields:result.appliedFields,...result},{status:result.rejectedFields.length ? 400:200});
     }
     return HttpServerResponse.jsonUnsafe(
       { ok: false, error: "Invalid ClusterFieldSyncState payload" },

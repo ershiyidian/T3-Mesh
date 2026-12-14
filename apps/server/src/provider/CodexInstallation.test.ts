@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
@@ -52,8 +53,19 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
   const sha256 = Hex.encode(yield* digest.digest(Digest.sha256, archive).pipe(Effect.orDie));
   let runtimeRenameFailures = input.runtimeRenameFailures ?? 0;
   const failedRenames = yield* Queue.unbounded<void>();
+  const path = yield* Path.Path;
   const lockingFs: FileSystem.FileSystem = {
     ...fs,
+    stat: (targetPath) =>
+      fs
+        .stat(targetPath)
+        .pipe(
+          Effect.map((info) =>
+            path.sep === "\\" && (input.platform ?? "darwin") !== "win32" && info.type === "File"
+              ? { ...info, mode: info.mode | 0o111 }
+              : info,
+          ),
+        ),
     // Suspended so each retry of the same effect is a fresh attempt, like the real rename.
     rename: (from, to) =>
       Effect.suspend(() =>
@@ -136,10 +148,13 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const { installation, fs, baseDir } = yield* makeHarness();
+      const path = yield* Path.Path;
       yield* installation.start;
       expect((yield* terminalState(installation)).phase).toBe("succeeded");
       const executable = yield* installation.resolve();
-      expect(executable.executablePath).toBe(`${baseDir}/tools/codex/0.156.1/bin/codex`);
+      expect(executable.executablePath).toBe(
+        path.join(baseDir, "tools", "codex", "0.156.1", "bin", "codex"),
+      );
       expect(
         yield* fs.readFileString(`${executable.managedVersionDirectory}/bin/codex-code-mode-host`),
       ).toBe("host");
@@ -627,5 +642,100 @@ it.effect.each(["update", "reinstall"] as const)(
         expect((yield* h.installation.state).version).toBe("0.156.1");
         yield* Effect.flip(h.installation.resolve());
       }
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "reconciles persistent desiredVersion, preserves leased previous runtime, and suppresses upstream chasing",
+  () =>
+    Effect.gen(function* () {
+      const digest = yield* Digest.Digest;
+      const checksum = Hex.encode(
+        yield* digest.digest(Digest.sha256, upstreamArchive).pipe(Effect.orDie),
+      );
+      const h = yield* makeHarness({ responses: upstreamResponses(checksum) });
+      yield* h.installation.start;
+      yield* terminalState(h.installation);
+      const leaseScope = yield* Scope.make();
+      const previous = yield* h.installation.acquire().pipe(Scope.provide(leaseScope));
+      expect(previous.version).toBe("0.156.1");
+
+      const reconciled = yield* h.installation.reconcileDesiredVersion(upstreamVersion);
+      expect(reconciled).toMatchObject({
+        desiredVersion: upstreamVersion,
+        appliedVersion: upstreamVersion,
+        status: "aligned",
+        lastFailure: null,
+      });
+      expect((yield* h.installation.resolve()).version).toBe(upstreamVersion);
+      expect(yield* h.fs.exists(previous.managedVersionDirectory!)).toBe(true);
+
+      const downloadsBeforeCheck = h.downloads();
+      yield* h.installation.checkForUpdate;
+      expect(h.downloads()).toBe(downloadsBeforeCheck);
+
+      yield* Scope.close(leaseScope, Exit.void);
+      const restarted = yield* makeHarness({ baseDir: h.baseDir });
+      expect(yield* restarted.installation.desiredState).toMatchObject({
+        desiredVersion: upstreamVersion,
+        appliedVersion: upstreamVersion,
+        status: "aligned",
+        lastFailure: null,
+      });
+      expect((yield* restarted.installation.resolve()).version).toBe(upstreamVersion);
+      expect(restarted.downloads()).toBe(0);
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "keeps last active version on failed desiredVersion upgrade and survives offline cold start",
+  () =>
+    Effect.gen(function* () {
+      const first = yield* makeHarness();
+      yield* first.installation.start;
+      yield* terminalState(first.installation);
+      expect((yield* first.installation.resolve()).version).toBe("0.156.1");
+
+      const leaseScope = yield* Scope.make();
+      const leased = yield* first.installation.acquire().pipe(Scope.provide(leaseScope));
+      expect(leased.version).toBe("0.156.1");
+
+      const failed = yield* first.installation.reconcileDesiredVersion(upstreamVersion);
+      expect(failed.status).toBe("failed");
+      expect(failed.desiredVersion).toBe(upstreamVersion);
+      expect(failed.appliedVersion).toBe("0.156.1");
+      expect(failed.lastFailure?.version).toBe(upstreamVersion);
+      expect((yield* first.installation.resolve()).version).toBe("0.156.1");
+      yield* Scope.close(leaseScope, Exit.void);
+
+      const offlineRestart = yield* makeHarness({
+        baseDir: first.baseDir,
+        downloadStatus: 503,
+      });
+      expect((yield* offlineRestart.installation.resolve()).version).toBe("0.156.1");
+      expect(yield* offlineRestart.installation.desiredState).toMatchObject({
+        desiredVersion: upstreamVersion,
+        appliedVersion: "0.156.1",
+        status: "failed",
+      });
+      expect((yield* offlineRestart.installation.state).phase).toBe("failed");
+      expect(offlineRestart.downloads()).toBe(0);
+
+      const digest = yield* Digest.Digest;
+      const checksum = Hex.encode(
+        yield* digest.digest(Digest.sha256, upstreamArchive).pipe(Effect.orDie),
+      );
+      const recovered = yield* makeHarness({
+        baseDir: first.baseDir,
+        responses: upstreamResponses(checksum),
+      });
+      const aligned = yield* recovered.installation.reconcileDesiredVersion(upstreamVersion);
+      expect(aligned).toMatchObject({
+        desiredVersion: upstreamVersion,
+        appliedVersion: upstreamVersion,
+        status: "aligned",
+        lastFailure: null,
+      });
+      expect((yield* recovered.installation.resolve()).version).toBe(upstreamVersion);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

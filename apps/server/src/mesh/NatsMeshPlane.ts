@@ -13,8 +13,7 @@ import {
   type NatsConnection,
 } from "nats";
 import {
-  applyReplicatedClusterFieldSync,
-  setClusterConfigReplicationHook,
+  isValidFieldSyncState,
   type ClusterFieldSyncState,
 } from "./ClusterConfigSync.ts";
 import {
@@ -364,7 +363,10 @@ function startKvWatchers(nc: NatsConnection): void {
             };
             if (payload.originNodeId === selfNodeId) continue;
             if (payload.state) {
-              applyReplicatedClusterFieldSync(payload.state);
+              if (isValidFieldSyncState(payload.state)) {
+                if (configReceiver) configReceiver(payload.state);
+                else startupConfig.set(rawKey, payload.state);
+              }
             }
           } catch {}
         }
@@ -533,12 +535,6 @@ export function configureNatsMeshPlane(stateDir: string): void {
         },
       });
 
-      setClusterConfigReplicationHook((state) => {
-        if (!kvConfig) return;
-        const body = sc.encode(JSON.stringify({ originNodeId: selfNodeId, state }));
-        void kvConfig.put("cluster_fields", body).catch(() => {});
-      });
-
       startKvWatchers(nc);
       if (selfNodeId) {
         for (const listener of connectionReadyListeners) {
@@ -632,6 +628,21 @@ export function getActiveNatsRuntime(): {
   };
 }
 
+const startupConfig = new Map<string, ClusterFieldSyncState>();
+let configReceiver: ((state:ClusterFieldSyncState)=>void) | undefined;
+export function receiveClusterConfig(listener:(state:ClusterFieldSyncState)=>void) {
+  configReceiver = listener;
+  for (const state of startupConfig.values()) listener(state);
+  startupConfig.clear();
+  return ()=>{if(configReceiver===listener) configReceiver=undefined;};
+}
+
+export async function publishClusterConfig(state:ClusterFieldSyncState) {
+  const bucket=kvConfig;
+  if(!bucket || !selfNodeId || !activeNc || activeNc.isClosed()) throw new Error("Mesh unavailable");
+  await bucket.put("cluster_fields."+sanitizeKvKey(selfNodeId),sc.encode(JSON.stringify({originNodeId:selfNodeId,state})));
+}
+
 export function onNatsMeshReady(
   listener: (ctx: {
     readonly nc: NatsConnection;
@@ -660,7 +671,6 @@ export async function shutdownNatsMeshPlane(): Promise<void> {
   }
   setMcpActivityRemotePublisher(null);
   setGeminiTurnBindingReplicationHooks(null);
-  setClusterConfigReplicationHook(null);
   if (kvNodes && selfNodeId && activeNc && !activeNc.isClosed()) {
     await kvNodes.delete(sanitizeKvKey(selfNodeId)).catch(() => {});
   }
@@ -672,6 +682,7 @@ export async function shutdownNatsMeshPlane(): Promise<void> {
   activeJsm = null;
   kvTurnBindings = null;
   kvNodes = null;
+  startupConfig.clear();
   kvConfig = null;
   kvDevices = null;
   kvDeviceCommands = null;
