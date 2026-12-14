@@ -126,6 +126,8 @@ import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts
 import * as NativeAppIconResolver from "./assets/NativeAppIconResolver.ts";
 import * as AntigravityInstallation from "./provider/AntigravityInstallation.ts";
 import * as ProviderInstallation from "./provider/providerInstallation.ts";
+import * as MeshExecutionHost from "./mesh/MeshExecutionHost.ts";
+import * as MeshExecutionTargets from "./mesh/MeshExecutionTargets.ts";
 import * as CodexExecServer from "./provider/CodexExecServer.ts";
 import * as CodexInstallation from "./provider/CodexInstallation.ts";
 import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
@@ -626,6 +628,14 @@ const layerScheduledTaskWebhookOrigin = Layer.effect(
 );
 
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
+  Layer.provide(
+    MeshExecutionTargets.layer.pipe(
+      Layer.provide(RuntimeLayer.layerProjectService),
+      Layer.provide(PeerLinks.layer),
+      Layer.provide(layerServerEnvironment),
+      Layer.provide(layerServerSettings),
+    ),
+  ),
   Layer.provide(UsageLimitSources.layerResetFallback),
   Layer.provide(layerScheduledTaskWebhookOrigin),
   Layer.provide(layerCheckpointStore),
@@ -901,6 +911,7 @@ const layerMakeRoutes = Layer.mergeAll(
     MeshGatewayProxy.layer,
     ServerHttp.layerMeshProviderRemoteHost,
     ServerHttp.layerMeshMediaHost,
+    MeshExecutionHost.layerRoutes.pipe(Layer.provide(RuntimeLayer.layerProjectService)),
     ServerHttp.layerStaticAndDevRoute,
     Ws.layer,
     speechStreamRouteLayer,

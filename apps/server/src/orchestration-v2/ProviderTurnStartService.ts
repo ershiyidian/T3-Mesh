@@ -911,7 +911,9 @@ export const layer: Layer.Layer<
           projection.thread.additionalWorkspaces?.length)
       ) {
         const targets = yield* Effect.result(
-          resolveExecutionTargets(executionTargets.value, projection.thread, checkpointScope.cwd),
+          resolveExecutionTargets(executionTargets.value, projection.thread, checkpointScope.cwd, {
+            requestedRuntimeMode: resolvedRuntimePolicy.runtimeMode,
+          }),
         );
         if (targets._tag === "Failure") {
           yield* settleStartFailure({
