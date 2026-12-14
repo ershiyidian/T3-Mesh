@@ -29,7 +29,7 @@ vi.mock(import("../native/ProjectChipIconImages"), () => ({
   projectGlyphKey: (() => "") as never,
 }));
 
-import { resolveThreadLink } from "./entities";
+import { createClusterThreadAliasIndexFromSnapshot, resolveThreadLink } from "./entities";
 
 function setup() {
   const reply = Atom.make<
@@ -69,4 +69,76 @@ it("uses confirmed matches instead of provisional titles when resolving legacy l
   } finally {
     release();
   }
+});
+
+it("resolves MeshViewSnapshot threadAliases without mis-jumping on ambiguous v1 links", () => {
+  const { registry } = setup();
+  using _registry = { [Symbol.dispose]: () => registry.dispose() };
+  const aliasIndex = createClusterThreadAliasIndexFromSnapshot({
+    threadAliases: [
+      {
+        clusterId: "cluster-alpha",
+        logicalThreadId: ThreadId.make("logical-1"),
+        legacyRefs: [
+          { environmentId: EnvironmentId.make("env-laptop"), threadId: ThreadId.make("shared-id") },
+          { environmentId: EnvironmentId.make("env-s1"), threadId: ThreadId.make("shared-id") },
+        ],
+      },
+      {
+        clusterId: "cluster-alpha",
+        logicalThreadId: ThreadId.make("logical-2"),
+        legacyRefs: [
+          { environmentId: EnvironmentId.make("env-s1"), threadId: ThreadId.make("ambig-id") },
+        ],
+      },
+      {
+        clusterId: "cluster-alpha",
+        logicalThreadId: ThreadId.make("logical-3"),
+        legacyRefs: [
+          { environmentId: EnvironmentId.make("env-s2"), threadId: ThreadId.make("ambig-id") },
+        ],
+      },
+    ],
+  });
+  expect(aliasIndex).not.toBeNull();
+  const read = registry.get.bind(registry);
+  const canonical1: ScopedThreadRef = {
+    environmentId: EnvironmentId.make("cluster-alpha"),
+    threadId: ThreadId.make("logical-1"),
+  };
+
+  expect(
+    resolveThreadLink(
+      read,
+      { environmentId: EnvironmentId.make("env-laptop"), threadId: ThreadId.make("shared-id") },
+      EnvironmentId.make("cluster-alpha"),
+      aliasIndex,
+    ),
+  ).toEqual(canonical1);
+
+  expect(
+    resolveThreadLink(
+      read,
+      { environmentId: null, threadId: ThreadId.make("shared-id") },
+      EnvironmentId.make("env-other"),
+      aliasIndex,
+    ),
+  ).toEqual(canonical1);
+
+  expect(
+    resolveThreadLink(
+      read,
+      { environmentId: null, threadId: ThreadId.make("ambig-id") },
+      EnvironmentId.make("env-other"),
+      aliasIndex,
+    ),
+  ).toBeNull();
+
+  const unknownOrigin: ScopedThreadRef = {
+    environmentId: EnvironmentId.make("env-unknown"),
+    threadId: ThreadId.make("shared-id"),
+  };
+  expect(
+    resolveThreadLink(read, unknownOrigin, EnvironmentId.make("cluster-alpha"), aliasIndex),
+  ).toEqual(unknownOrigin);
 });

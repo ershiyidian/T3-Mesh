@@ -5,6 +5,7 @@ import {
   mergeBootstrapGateways,
   rankCandidateGateways,
   recordGatewayFailure,
+  resetGatewayCircuits,
   type GatewayHealthEntry,
 } from "./gatewayFailover";
 import { MeshEdgeRuntime, parseSseChunk, type MeshEdgeStreamConnector } from "./edgeRuntime";
@@ -74,8 +75,20 @@ describe("mesh-edge gatewayFailover", () => {
 
   it("automatically fails over to backup gateway when primary throws", async () => {
     const gateways: ReadonlyArray<MeshBootstrapGateway> = [
-      { environmentId: "gw-1", label: "home", baseUrl: "https://gw1.test", priority: 1, online: true },
-      { environmentId: "gw-2", label: "aliyun", baseUrl: "https://gw2.test", priority: 2, online: true },
+      {
+        environmentId: "gw-1",
+        label: "home",
+        baseUrl: "https://gw1.test",
+        priority: 1,
+        online: true,
+      },
+      {
+        environmentId: "gw-2",
+        label: "aliyun",
+        baseUrl: "https://gw2.test",
+        priority: 2,
+        online: true,
+      },
     ];
     const health = new Map<string, GatewayHealthEntry>();
     const tried: Array<string> = [];
@@ -98,11 +111,11 @@ describe("mesh-edge SSE parser", () => {
   it("parses multi-event SSE frames and preserves incomplete remainder", () => {
     const events: Array<{ event: string; data: string }> = [];
     const rem = parseSseChunk(
-      ": ping\n\nevent: command\ndata: {\"commandId\":\"c1\"}\n\nevent: command\ndata: {\"partial",
+      ': ping\n\nevent: command\ndata: {"commandId":"c1"}\n\nevent: command\ndata: {"partial',
       (event, data) => events.push({ event, data }),
     );
-    expect(events).toEqual([{ event: "command", data: "{\"commandId\":\"c1\"}" }]);
-    expect(rem).toBe("event: command\ndata: {\"partial");
+    expect(events).toEqual([{ event: "command", data: '{"commandId":"c1"}' }]);
+    expect(rem).toBe('event: command\ndata: {"partial');
   });
 });
 
@@ -124,8 +137,20 @@ describe("MeshEdgeRuntime Phase 1-3 lifecycle", () => {
             ok: true,
             deviceToken: "secret-device-token",
             gateways: [
-              { environmentId: "gw-1", label: "home", baseUrl: "https://gw1.test", priority: 1, online: true },
-              { environmentId: "gw-2", label: "aliyun", baseUrl: "https://gw2.test", priority: 2, online: true },
+              {
+                environmentId: "gw-1",
+                label: "home",
+                baseUrl: "https://gw1.test",
+                priority: 1,
+                online: true,
+              },
+              {
+                environmentId: "gw-2",
+                label: "aliyun",
+                baseUrl: "https://gw2.test",
+                priority: 2,
+                online: true,
+              },
             ],
           }),
           { status: 200 },
@@ -188,7 +213,11 @@ describe("MeshEdgeRuntime Phase 1-3 lifecycle", () => {
       expect(executor).toHaveBeenCalledTimes(1);
     });
     expect(
-      requests.some((r) => r.url.endsWith("/commands/cmd-1/result") && (r.body as { status: string }).status === "completed"),
+      requests.some(
+        (r) =>
+          r.url.endsWith("/commands/cmd-1/result") &&
+          (r.body as { status: string }).status === "completed",
+      ),
     ).toBe(true);
 
     // 2. Un-granted scope is denied without executing
@@ -201,7 +230,11 @@ describe("MeshEdgeRuntime Phase 1-3 lifecycle", () => {
     await runtime.handleIncomingCommand(ungrantedCmd);
     expect(executor).toHaveBeenCalledTimes(1);
     expect(
-      requests.some((r) => r.url.endsWith("/commands/cmd-2/result") && (r.body as { status: string }).status === "denied"),
+      requests.some(
+        (r) =>
+          r.url.endsWith("/commands/cmd-2/result") &&
+          (r.body as { status: string }).status === "denied",
+      ),
     ).toBe(true);
 
     // 3. High-sensitivity granted command waits for explicit user approval
@@ -219,7 +252,11 @@ describe("MeshEdgeRuntime Phase 1-3 lifecycle", () => {
     runtime.resolveCurrentApproval(false, "Not now");
     await confirmPromise;
     expect(
-      requests.some((r) => r.url.endsWith("/commands/cmd-3/result") && (r.body as { status: string }).status === "denied"),
+      requests.some(
+        (r) =>
+          r.url.endsWith("/commands/cmd-3/result") &&
+          (r.body as { status: string }).status === "denied",
+      ),
     ).toBe(true);
 
     // 4. Transition to background reports asleep-pushable (since unifiedpush is configured)
@@ -275,22 +312,25 @@ describe("MeshEdgeRuntime Phase 1-3 lifecycle", () => {
       /HTTPS/i,
     );
     expect(
-      mergeBootstrapGateways([], [
-        {
-          environmentId: "bad",
-          label: "Bad",
-          baseUrl: "http://remote.example.com",
-          priority: 1,
-          online: true,
-        },
-        {
-          environmentId: "local",
-          label: "Local",
-          baseUrl: "http://127.0.0.1:3773",
-          priority: 2,
-          online: true,
-        },
-      ]).map((g) => g.environmentId),
+      mergeBootstrapGateways(
+        [],
+        [
+          {
+            environmentId: "bad",
+            label: "Bad",
+            baseUrl: "http://remote.example.com",
+            priority: 1,
+            online: true,
+          },
+          {
+            environmentId: "local",
+            label: "Local",
+            baseUrl: "http://127.0.0.1:3773",
+            priority: 2,
+            online: true,
+          },
+        ],
+      ).map((g) => g.environmentId),
     ).toEqual(["local"]);
 
     // Command that expires while awaiting user approval must NOT execute.
@@ -320,5 +360,91 @@ describe("MeshEdgeRuntime Phase 1-3 lifecycle", () => {
           (r.body as { status: string }).status === "failed",
       ),
     ).toBe(true);
+  });
+});
+
+describe("mesh-edge cluster identity and network recovery", () => {
+  it("preserves activeClusterId across gateway failover and recovers after network restoration", async () => {
+    const mem = createMemoryStore({
+      deviceId: "android-entry-only",
+      grantedScopes: [],
+      gateways: [
+        {
+          environmentId: "gw-1",
+          label: "home",
+          baseUrl: "https://gw1.test",
+          priority: 1,
+          online: true,
+          clusterId: "cluster-alpha",
+        },
+        {
+          environmentId: "gw-2",
+          label: "aliyun",
+          baseUrl: "https://gw2.test",
+          priority: 2,
+          online: true,
+          clusterId: "cluster-alpha",
+        },
+      ],
+    });
+    await mem.store.saveDeviceToken("tok-entry");
+
+    let gw1Up = false;
+    let gw2Up = true;
+    const streamUrls: Array<string> = [];
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.startsWith("https://gw1.test") && !gw1Up) {
+        throw new Error("gw1 offline");
+      }
+      if (url.startsWith("https://gw2.test") && !gw2Up) {
+        throw new Error("gw2 offline");
+      }
+      return new Response(JSON.stringify({ ok: true, pendingCommands: [], commands: [] }), {
+        status: 200,
+      });
+    });
+
+    const streamConnector: MeshEdgeStreamConnector = ({ url, onOpen, onError }) => {
+      streamUrls.push(url);
+      if (
+        (url.startsWith("https://gw1.test") && !gw1Up) ||
+        (url.startsWith("https://gw2.test") && !gw2Up)
+      ) {
+        onError(new Error("gateway offline"));
+        return { close: () => {} };
+      }
+      onOpen();
+      return { close: () => {} };
+    };
+
+    const runtime = new MeshEdgeRuntime({
+      store: mem.store,
+      executor: async () => ({ ok: true }),
+      fetchImpl: fetchMock,
+      streamConnector,
+      heartbeatIntervalMs: 60_000,
+    });
+
+    await runtime.init();
+    await runtime.start();
+    expect(runtime.getSnapshot().activeGateway?.baseUrl).toBe("https://gw2.test");
+    expect(runtime.getSnapshot().activeClusterId).toBe("cluster-alpha");
+
+    gw1Up = true;
+    gw2Up = false;
+    await runtime.handleNetworkRecovery();
+    expect(runtime.getSnapshot().activeGateway?.baseUrl).toBe("https://gw1.test");
+    expect(runtime.getSnapshot().activeClusterId).toBe("cluster-alpha");
+    expect(streamUrls.at(-1)).toContain(
+      "https://gw1.test/api/mesh/devices/android-entry-only/stream",
+    );
+
+    const health = new Map<string, GatewayHealthEntry>();
+    recordGatewayFailure(health, "https://gw1.test", "down", 1_000, 30_000);
+    recordGatewayFailure(health, "https://gw1.test", "down", 2_000, 30_000);
+    resetGatewayCircuits(health);
+    expect(health.get("https://gw1.test")?.circuitOpenUntil).toBe(0);
+
+    await runtime.stop();
   });
 });

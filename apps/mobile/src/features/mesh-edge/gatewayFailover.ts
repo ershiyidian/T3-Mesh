@@ -46,7 +46,14 @@ export function mergeBootstrapGateways(
   for (const gw of incoming) {
     const baseUrl = normalizeBaseUrl(gw.baseUrl);
     if (!baseUrl) continue;
-    byUrl.set(baseUrl.toLowerCase(), { ...gw, baseUrl });
+    const key = baseUrl.toLowerCase();
+    const prev = byUrl.get(key);
+    const clusterId = gw.clusterId ?? prev?.clusterId;
+    byUrl.set(key, {
+      ...gw,
+      baseUrl,
+      ...(clusterId !== undefined ? { clusterId } : {}),
+    });
   }
   return [...byUrl.values()].sort((a, b) => {
     if (a.online !== b.online) return a.online ? -1 : 1;
@@ -115,8 +122,7 @@ export function recordGatewayFailure(
   const consecutiveFailures = (prev?.consecutiveFailures ?? 0) + 1;
   healthMap.set(key, {
     consecutiveFailures,
-    circuitOpenUntil:
-      consecutiveFailures >= FAILURE_THRESHOLD_FOR_CIRCUIT ? nowMs + cooldownMs : 0,
+    circuitOpenUntil: consecutiveFailures >= FAILURE_THRESHOLD_FOR_CIRCUIT ? nowMs + cooldownMs : 0,
     lastRttMs: prev?.lastRttMs ?? null,
     lastError: error,
   });
@@ -147,4 +153,15 @@ export async function executeWithGatewayFailover<T>(input: {
     }
   }
   throw lastError;
+}
+
+export function resetGatewayCircuits(healthMap: Map<string, GatewayHealthEntry>): void {
+  for (const [key, entry] of healthMap.entries()) {
+    healthMap.set(key, {
+      ...entry,
+      consecutiveFailures: 0,
+      circuitOpenUntil: 0,
+      lastError: null,
+    });
+  }
 }

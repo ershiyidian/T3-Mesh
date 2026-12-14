@@ -9,7 +9,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 
-class MeshEdgeHeartbeatManager(private val bridge: T3AndroidBridge) {
+class MeshEdgeHeartbeatManager(
+    private val bridge: T3AndroidBridge,
+    private val pool: NativeGatewayFailoverPool? = null,
+) {
 
     private var executor: ScheduledExecutorService? = null
     @Volatile private var streamActive = false
@@ -33,7 +36,7 @@ class MeshEdgeHeartbeatManager(private val bridge: T3AndroidBridge) {
     private fun sendHeartbeatOnce() {
         if (streamActive) return
         val creds = bridge.ensureEnrolledFromBootstrapIfNeeded() ?: return
-        val gatewayUrl = creds.gatewayUrl
+        val gatewayUrl = pool?.selectHealthyGateway() ?: creds.gatewayUrl
         val deviceId = creds.deviceId
         val deviceToken = creds.deviceToken
 
@@ -42,7 +45,7 @@ class MeshEdgeHeartbeatManager(private val bridge: T3AndroidBridge) {
             val body = JSONObject().apply {
                 put("label", creds.label)
                 val pushEndpoint = bridge.readPushEndpoint()
-                val sleeping = !JSONObject(bridge.getDeviceStatusJson()).optBoolean("screenAwake", true)
+                val sleeping = !statusJson.optBoolean("screenAwake", true)
                 put("presence", if (sleeping && !pushEndpoint.isNullOrBlank()) "asleep-pushable" else "online")
                 put("model", Build.MODEL ?: "Android")
                 put("osVersion", Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString())
@@ -76,15 +79,14 @@ class MeshEdgeHeartbeatManager(private val bridge: T3AndroidBridge) {
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             val responseCode = conn.responseCode
             if (responseCode in 200..299) {
-                val response = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
-                val pending = response.optJSONArray("pendingCommands") ?: JSONArray()
-                for (i in 0 until pending.length()) {
-                    // The SSE loop handles commands. Heartbeat only keeps the lease warm.
-                }
+                pool?.reportSuccess(gatewayUrl)
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else {
+                pool?.reportFailure(gatewayUrl)
             }
             conn.disconnect()
         } catch (_: Throwable) {
-            // Silent retry on next scheduled heartbeat.
+            pool?.reportFailure(gatewayUrl)
         }
     }
 }

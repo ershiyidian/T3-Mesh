@@ -1,8 +1,14 @@
 package com.t3mesh.shell
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.webkit.ConsoleMessage
@@ -15,14 +21,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import android.Manifest
-import android.content.pm.PackageManager
-import android.os.Build
-import androidx.core.content.ContextCompat
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewAssetLoader
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.Executors
 
 class T3ShellActivity : AppCompatActivity() {
@@ -41,9 +42,21 @@ class T3ShellActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var bridge: T3AndroidBridge
+    private lateinit var gatewayPool: NativeGatewayFailoverPool
+    private var connectivityManager: ConnectivityManager? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private val uiProbe = Executors.newSingleThreadExecutor()
-    private var loadingRemoteUi = false
+    @Volatile private var loadingRemoteUi = false
+    @Volatile private var activeGatewayBaseUrl: String? = null
+    @Volatile private var activeRoutePath: String = "/"
+    @Volatile private var initialLoadDone = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (!initialLoadDone) return
+            recoverGatewayConnection(forceRefresh = true)
+        }
+    }
 
     private val filePickerLauncher =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -56,6 +69,7 @@ class T3ShellActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         bridge = T3AndroidBridge(this)
+        gatewayPool = NativeGatewayFailoverPool(this, bridge)
         MeshEdgeForegroundService.start(this)
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -91,7 +105,6 @@ class T3ShellActivity : AppCompatActivity() {
                         if (response != null) {
                             return response
                         }
-                        // SPA fallback for client-side routes (e.g. /settings/connections)
                         if (!rawPath.contains('.')) {
                             val fallbackUri = request.url.buildUpon().path("/web/index.html").build()
                             return assetLoader.shouldInterceptRequest(fallbackUri)
@@ -105,24 +118,69 @@ class T3ShellActivity : AppCompatActivity() {
                     request: WebResourceRequest,
                 ): Boolean {
                     val url = request.url.toString()
-                    val host = request.url.host ?: return false
-                    if (host == "appassets.androidplatform.net" || host == "127.0.0.1" || host == "localhost") {
+                    val scheme = request.url.scheme?.lowercase()
+                    if (scheme == "t3-thread" || scheme == "t3code" || scheme == "t3code-dev" || scheme == "t3code-preview") {
+                        return handleDeepLinkUrl(url, navigateImmediately = true)
+                    }
+                    val host = request.url.host?.lowercase() ?: return false
+                    val allowedHosts = collectAllowedHosts()
+                    if (host == "appassets.androidplatform.net" || host == "127.0.0.1" || host == "localhost" || host in allowedHosts) {
+                        val resolved = ClusterThreadRouteResolver.resolveDeepLink(url, bridge.readThreadAliasIndex(), allowedHosts)
+                        if (resolved != null && !resolved.ambiguous && resolved.path.isNotEmpty()) {
+                            activeRoutePath = resolved.path
+                            val currentBase = if (loadingRemoteUi) activeGatewayBaseUrl ?: OFFLINE_UI_URL else OFFLINE_UI_URL
+                            val canonicalUrl = ClusterThreadRouteResolver.buildGatewayUrl(currentBase, resolved.path)
+                            if (resolved.threadRef != null && canonicalUrl != url) {
+                                view.post { view.loadUrl(canonicalUrl) }
+                                return true
+                            }
+                        }
                         return false
                     }
-                    val bootstrapHost = bridge.readBootstrapObject()
-                        ?.optString("gatewayUrl")
-                        ?.takeIf { it.isNotBlank() }
-                        ?.let { Uri.parse(it).host }
-                    if (bootstrapHost != null && host == bootstrapHost) {
-                        return false
+                    if (host == "app.t3.codes" && request.url.path?.startsWith("/threads/") == true) {
+                        return handleDeepLinkUrl(url, navigateImmediately = true)
                     }
                     return bridge.openExternal(url)
                 }
 
+                override fun onPageFinished(view: WebView, url: String?) {
+                    super.onPageFinished(view, url)
+                    val preserved = ClusterThreadRouteResolver.extractPreservedRoute(
+                        url,
+                        bridge.readThreadAliasIndex(),
+                        collectAllowedHosts(),
+                    )
+                    if (preserved != "/" || activeRoutePath == "/") {
+                        activeRoutePath = preserved
+                    }
+                    activeGatewayBaseUrl?.takeIf { loadingRemoteUi }?.let { gatewayPool.reportSuccess(it) }
+                }
+
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
                     if (request.isForMainFrame && loadingRemoteUi) {
-                        loadingRemoteUi = false
-                        view.post { view.loadUrl(OFFLINE_UI_URL) }
+                        val failedGateway = activeGatewayBaseUrl
+                        val preservedRoute = ClusterThreadRouteResolver.extractPreservedRoute(
+                            webView.url ?: request.url.toString(),
+                            bridge.readThreadAliasIndex(),
+                            collectAllowedHosts(),
+                        ).let { if (it == "/" && activeRoutePath != "/") activeRoutePath else it }
+                        activeRoutePath = preservedRoute
+                        uiProbe.execute {
+                            val backup = failedGateway?.let { gatewayPool.reportFailure(it) }
+                                ?: gatewayPool.selectHealthyGateway()
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                if (backup != null) {
+                                    activeGatewayBaseUrl = backup
+                                    loadingRemoteUi = true
+                                    webView.loadUrl(ClusterThreadRouteResolver.buildGatewayUrl(backup, preservedRoute))
+                                } else {
+                                    activeGatewayBaseUrl = null
+                                    loadingRemoteUi = false
+                                    webView.loadUrl(ClusterThreadRouteResolver.buildGatewayUrl(OFFLINE_UI_URL, preservedRoute))
+                                }
+                            }
+                        }
                     }
                     super.onReceivedError(view, request, error)
                 }
@@ -166,16 +224,31 @@ class T3ShellActivity : AppCompatActivity() {
             },
         )
 
-        loadBestAvailableUi()
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        runCatching { connectivityManager?.registerDefaultNetworkCallback(networkCallback) }
+
+        handleDeepLinkUrl(intent?.dataString, navigateImmediately = false)
+        loadBestAvailableUi(activeRoutePath)
         AndroidCommandApproval.presentFromIntent(this, intent)
     }
 
-    override fun onResume() { super.onResume(); AndroidCommandApproval.attach(this) }
-    override fun onPause() { AndroidCommandApproval.detach(this); super.onPause() }
+    override fun onResume() {
+        super.onResume()
+        AndroidCommandApproval.attach(this)
+        if (initialLoadDone) {
+            recoverGatewayConnection(forceRefresh = false)
+        }
+    }
+
+    override fun onPause() {
+        AndroidCommandApproval.detach(this)
+        super.onPause()
+    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleDeepLinkUrl(intent.dataString, navigateImmediately = true)
         AndroidCommandApproval.presentFromIntent(this, intent)
     }
 
@@ -210,34 +283,101 @@ class T3ShellActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun loadBestAvailableUi() {
+    private fun collectAllowedHosts(): Set<String> {
+        val hosts = linkedSetOf<String>()
+        hosts.addAll(gatewayPool.knownHosts())
+        bridge.readBootstrapObject()
+            ?.optString("gatewayUrl")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { Uri.parse(it).host?.lowercase() }
+            ?.let { hosts.add(it) }
+        bridge.readNativeDeviceCredentials()
+            ?.gatewayUrl
+            ?.let { Uri.parse(it).host?.lowercase() }
+            ?.let { hosts.add(it) }
+        return hosts
+    }
+
+    private fun handleDeepLinkUrl(rawUrl: String?, navigateImmediately: Boolean): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        val resolved = ClusterThreadRouteResolver.resolveDeepLink(
+            rawUrl,
+            bridge.readThreadAliasIndex(),
+            collectAllowedHosts(),
+        ) ?: return false
+        if (resolved.ambiguous || resolved.path.isEmpty()) return true
+        activeRoutePath = resolved.path
+        if (navigateImmediately) {
+            val base = if (loadingRemoteUi && !activeGatewayBaseUrl.isNullOrBlank()) {
+                activeGatewayBaseUrl!!
+            } else {
+                OFFLINE_UI_URL
+            }
+            val targetUrl = ClusterThreadRouteResolver.buildGatewayUrl(base, resolved.path)
+            webView.post { webView.loadUrl(targetUrl) }
+        }
+        return true
+    }
+
+    private fun loadBestAvailableUi(routePath: String) {
         val bootstrap = bridge.readBootstrapObject()
         val remoteFirst = bootstrap?.optBoolean("preferRemoteWebUi", false) == true
-        val gateway = bridge.readNativeDeviceCredentials()?.gatewayUrl
-            ?: bootstrap?.optString("gatewayUrl")?.takeIf { it.isNotBlank() }
-        if (!remoteFirst || gateway == null) {
-            webView.loadUrl(OFFLINE_UI_URL)
+        if (!remoteFirst) {
+            activeGatewayBaseUrl = null
+            loadingRemoteUi = false
+            initialLoadDone = true
+            webView.loadUrl(ClusterThreadRouteResolver.buildGatewayUrl(OFFLINE_UI_URL, routePath))
             return
         }
         uiProbe.execute {
-            val reachable = runCatching {
-                val connection = URL("$gateway/").openConnection() as HttpURLConnection
-                connection.connectTimeout = 1500
-                connection.readTimeout = 1500
-                connection.requestMethod = "HEAD"
-                val success = connection.responseCode in 200..399
-                connection.disconnect()
-                success
-            }.getOrDefault(false)
+            val selected = gatewayPool.selectHealthyGateway()
             runOnUiThread {
-                loadingRemoteUi = reachable
-                webView.loadUrl(if (reachable) "$gateway/" else OFFLINE_UI_URL)
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                initialLoadDone = true
+                if (selected != null) {
+                    activeGatewayBaseUrl = selected
+                    loadingRemoteUi = true
+                    webView.loadUrl(ClusterThreadRouteResolver.buildGatewayUrl(selected, routePath))
+                } else {
+                    activeGatewayBaseUrl = null
+                    loadingRemoteUi = false
+                    webView.loadUrl(ClusterThreadRouteResolver.buildGatewayUrl(OFFLINE_UI_URL, routePath))
+                }
+            }
+        }
+    }
+
+    private fun recoverGatewayConnection(forceRefresh: Boolean) {
+        val bootstrap = bridge.readBootstrapObject()
+        val remoteFirst = bootstrap?.optBoolean("preferRemoteWebUi", false) == true
+        if (!remoteFirst) return
+        val currentUrl = runCatching { webView.url }.getOrNull()
+        val preservedRoute = ClusterThreadRouteResolver.extractPreservedRoute(
+            currentUrl,
+            bridge.readThreadAliasIndex(),
+            collectAllowedHosts(),
+        ).let { if (it == "/" && activeRoutePath != "/") activeRoutePath else it }
+        uiProbe.execute {
+            val recovered = if (forceRefresh) {
+                gatewayPool.onNetworkRecovered()
+            } else {
+                gatewayPool.selectHealthyGateway()
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (recovered != null && (!loadingRemoteUi || activeGatewayBaseUrl != recovered)) {
+                    activeGatewayBaseUrl = recovered
+                    loadingRemoteUi = true
+                    activeRoutePath = preservedRoute
+                    webView.loadUrl(ClusterThreadRouteResolver.buildGatewayUrl(recovered, preservedRoute))
+                }
             }
         }
     }
 
     override fun onDestroy() {
         AndroidCommandApproval.detach(this)
+        runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
         filePathCallback?.onReceiveValue(null)
         filePathCallback = null
         uiProbe.shutdownNow()

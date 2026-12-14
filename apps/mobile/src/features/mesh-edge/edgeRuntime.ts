@@ -5,6 +5,7 @@ import {
   rankCandidateGateways,
   recordGatewayFailure,
   recordGatewaySuccess,
+  resetGatewayCircuits,
   type GatewayHealthEntry,
 } from "./gatewayFailover";
 import type { MeshEdgeCapabilityExecutor } from "./capabilities";
@@ -263,6 +264,7 @@ export class MeshEdgeRuntime {
         registered: this.deviceToken !== null,
         presence: this.presence,
         activeGateway: this.activeGateway,
+        activeClusterId: this.resolveActiveClusterId(),
         gateways: this.config.gateways,
         grantedScopes: this.config.grantedScopes,
         pushChannel: this.config.pushChannel,
@@ -445,9 +447,9 @@ export class MeshEdgeRuntime {
         await this.stop();
       }
     } else if (this.started && this.deviceToken) {
-      await this.sendHeartbeat(this.inForeground ? "online" : this.computeBackgroundPresence()).catch(
-        () => {},
-      );
+      await this.sendHeartbeat(
+        this.inForeground ? "online" : this.computeBackgroundPresence(),
+      ).catch(() => {});
     }
   }
 
@@ -514,6 +516,12 @@ export class MeshEdgeRuntime {
     if (!this.started || !this.deviceToken) return;
 
     if (nextForeground) {
+      resetGatewayCircuits(this.healthMap);
+      this.reconnectAttempt = 0;
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
       await this.sendHeartbeat("online").catch(() => {});
       await this.pullPendingCommands().catch(() => {});
       this.openStream();
@@ -526,6 +534,35 @@ export class MeshEdgeRuntime {
       await this.sendHeartbeat(bgPresence).catch(() => {});
       this.emit();
     }
+  }
+
+  async handleNetworkRecovery(): Promise<void> {
+    resetGatewayCircuits(this.healthMap);
+    this.reconnectAttempt = 0;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.emit();
+    if (!this.started || !this.deviceToken || this.config.gateways.length === 0) return;
+    if (this.inForeground) {
+      await this.sendHeartbeat("online").catch(() => {});
+      await this.pullPendingCommands().catch(() => {});
+      this.openStream();
+      this.startHeartbeatLoop();
+    } else {
+      const bgPresence = this.computeBackgroundPresence();
+      await this.sendHeartbeat(bgPresence).catch(() => {});
+    }
+  }
+
+  private resolveActiveClusterId(): string | null {
+    return (
+      this.activeGateway?.clusterId ??
+      this.config.gateways.find((gw) => typeof gw.clusterId === "string" && gw.clusterId.length > 0)
+        ?.clusterId ??
+      null
+    );
   }
 
   async handleWakeNotification(commandId?: string): Promise<void> {
@@ -638,8 +675,16 @@ export class MeshEdgeRuntime {
   private openStream(): void {
     this.closeStream();
     if (!this.started || !this.inForeground || !this.deviceToken) return;
-    const candidates = rankCandidateGateways(this.config.gateways, this.healthMap, this.now());
-    const target = candidates[0];
+    const now = this.now();
+    const candidates = rankCandidateGateways(this.config.gateways, this.healthMap, now);
+    const activeCandidate = this.activeGateway
+      ? candidates.find((gw) => {
+          if (gw.baseUrl.toLowerCase() !== this.activeGateway?.baseUrl.toLowerCase()) return false;
+          const health = this.healthMap.get(gw.baseUrl.toLowerCase());
+          return (health?.consecutiveFailures ?? 0) === 0 && (health?.circuitOpenUntil ?? 0) <= now;
+        })
+      : undefined;
+    const target = activeCandidate ?? candidates[0];
     if (!target) return;
 
     const startedAt = this.now();
