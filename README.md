@@ -6,6 +6,8 @@
 
 基于 [T3 Code](https://github.com/pingdotgg/t3code) 的独立开源衍生项目 · 自托管 · 技术预览
 
+**简体中文** · [English](./README.en.md)
+
 [快速开始](#快速开始) · [设计取舍](#设计取舍) · [会话交接](#会话交接) · [致谢](#致谢)
 
 </div>
